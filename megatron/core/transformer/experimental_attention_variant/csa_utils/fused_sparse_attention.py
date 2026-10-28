@@ -54,7 +54,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety i
 )
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
-from . import csa_indexer_loss_kernels, thd_indexer_kernels, thd_layout_kernels
+from . import csa_indexer_loss_kernels, padding_row_kernels, thd_indexer_kernels, thd_layout_kernels
 from .aligned_hca import aligned_hca_backward
 from .csa_teacher_lse import can_use_fused_csa_teacher_lse, fused_csa_teacher_lse
 
@@ -871,6 +871,33 @@ def _undo_output_rope_for_backward(
     dO_unrot = torch.empty_like(dO_contiguous)
     out_rope.undo(dO_contiguous, out=dO_unrot)
     return o_unrot, dO_unrot
+
+
+def _prepare_masked_backward_inputs(
+    out_rope: Optional[OutputRopeParams],
+    out_flat: Tensor,
+    dO_flat: Tensor,
+    lse: Tensor,
+    padding_row_mask: Optional[Tensor],
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Return the cuDNN backward's ``(O, dO, LSE)`` with padded query rows zeroed.
+
+    With output RoPE, the un-rotation already writes ``dO`` into a buffer owned
+    here, so padded rows are zeroed in place afterwards by a kernel that touches
+    only those rows. This replaces an out-of-place full-tensor ``masked_fill``
+    before the un-rotation; the result is the same because the rotation is
+    row-local and maps zero rows to zero rows.
+    """
+    if padding_row_mask is None:
+        out_flat, dO_flat = _undo_output_rope_for_backward(out_rope, out_flat, dO_flat)
+        return out_flat, dO_flat, lse
+    lse = lse.masked_fill(padding_row_mask[:, None], 0)
+    if out_rope is None:
+        # dO belongs to autograd's caller here, so it must not be mutated.
+        return out_flat, dO_flat.masked_fill(padding_row_mask[:, None, None], 0), lse
+    out_flat, dO_flat = _undo_output_rope_for_backward(out_rope, out_flat, dO_flat)
+    padding_row_kernels.zero_masked_rows_(dO_flat, padding_row_mask)
+    return out_flat, dO_flat, lse
 
 
 def _ensure_dsa_namespace():
@@ -3071,11 +3098,9 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             sq, b, skv = ctx.sq, ctx.b, ctx.skv
             dO_flat = grad_output.reshape(sq * b, np_, d_v)
 
-        if ctx.padding_row_mask is not None:
-            dO_flat = dO_flat.masked_fill(ctx.padding_row_mask[:, None, None], 0)
-            lse = lse.masked_fill(ctx.padding_row_mask[:, None], 0)
-
-        out_flat, dO_flat = _undo_output_rope_for_backward(ctx.out_rope, out_flat, dO_flat)
+        out_flat, dO_flat, lse = _prepare_masked_backward_inputs(
+            ctx.out_rope, out_flat, dO_flat, lse, ctx.padding_row_mask
+        )
 
         attn_bwd = _DSA.sparse_attention_backward_wrapper(
             q_flat,
@@ -3486,11 +3511,9 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
                 grad_k_indexer_rank_major = grad_k_indexer
 
         dO_flat = grad_output.reshape(query.shape[0], query.shape[1], out_flat.shape[-1])
-        if ctx.q_padding_mask is not None:
-            dO_flat = dO_flat.masked_fill(ctx.q_padding_mask[:, None, None], 0)
-            lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
-
-        out_flat, dO_flat = _undo_output_rope_for_backward(ctx.out_rope, out_flat, dO_flat)
+        out_flat, dO_flat, lse = _prepare_masked_backward_inputs(
+            ctx.out_rope, out_flat, dO_flat, lse, ctx.q_padding_mask
+        )
 
         nvtx_range_push("dsv4_cp_sparse_attention_backward")
         attn_bwd = _DSA.sparse_attention_backward_wrapper(
