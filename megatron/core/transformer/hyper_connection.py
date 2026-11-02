@@ -8,6 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
 
+from megatron.core.fusions.fused_stream_broadcast import stream_expand
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import nvtx_decorator
@@ -682,7 +683,7 @@ class HyperConnectionModule(MegatronModule):
         """
         s, b, C = x.shape
         # Replicate input to n streams
-        expanded = x.unsqueeze(2).expand(s, b, n, C).contiguous()
+        expanded = stream_expand(x, n)
         return expanded.view(s, b, n * C)
 
     @staticmethod
