@@ -13,6 +13,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.checkpoint import checkpoint
 
+from megatron.core.fusions.fused_stream_broadcast import stream_expand
 from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.residual_connection import (
@@ -842,7 +843,7 @@ class HyperConnectionModule(MegatronModule):
         """
         s, b, C = x.shape
         # Replicate input to n streams
-        expanded = x.unsqueeze(2).expand(s, b, n, C).contiguous()
+        expanded = stream_expand(x, n)
         return expanded.view(s, b, n * C)
 
     @staticmethod

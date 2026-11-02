@@ -22,6 +22,7 @@ from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.fusions.fused_mtp_prefix import mtp_e2e_prefix_objective
 from megatron.core.fusions.fused_mtp_tv import vocab_parallel_tv_distance
+from megatron.core.fusions.fused_stream_broadcast import stream_broadcast_add
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
@@ -3278,7 +3279,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             # h_proj: applied per-stream on the h dimension
             h_out, _ = self.h_proj(hs_streams)
             s, b, n, _ = h_out.shape
-            hidden_states = e_out.unsqueeze(2) + h_out
+            hidden_states = stream_broadcast_add(e_out, h_out)
             if InferenceMode.is_active():
                 hidden_states = inference_all_gather_from_tensor_model_parallel_region(
                     hidden_states, self.tp_group, self.config, barrier_before=True

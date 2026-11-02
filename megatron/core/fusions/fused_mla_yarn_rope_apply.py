@@ -310,10 +310,20 @@ def _mla_rope_bwd_kernel(
     x_off = head_off + rope_offset
     mask = (pid_head * BLOCK_H + tl.arange(0, BLOCK_H))[:, None] < head_num
     if REMOVE_INTERLEAVING:
-        x_1_off = x_off + tl.arange(0, emb_dim // 2)[None, :] * 2
-        x_2_off = x_1_off + 1
-        x_left = tl.load(DO_IN + x_1_off, mask=mask)
-        x_right = tl.load(DO_IN + x_2_off, mask=mask)
+        # The rotated pairs are interleaved in and out: one contiguous load of the emb_dim
+        # elements, split into the pairs, and one contiguous store, as in the forward kernel.
+        x_emb_off = x_off + tl.arange(0, emb_dim)[None, :]
+        x = tl.load(DO_IN + x_emb_off, mask=mask)
+        x_left, x_right = tl.split(tl.reshape(x, (BLOCK_H, emb_dim // 2, 2)))
+        # Paired into FMAs explicitly, as the stride-2 loads compiled to, so the rounding is
+        # unchanged.
+        x_1 = tl.fma(x_left, cos_left, x_right * sin_right)
+        x_2 = tl.fma(x_right, cos_right, -(x_left * sin_left))
+        if INVERSE:
+            if cos_left.dtype == tl.bfloat16:
+                # With the negated sin and bf16 products, the stride-2 version fused the other product.
+                x_2 = tl.fma(-x_left, sin_left, x_right * cos_right)
+        tl.store(DO_OUT + x_emb_off, tl.interleave(x_1, x_2), mask=mask)
     else:
         x_left_off = x_off + tl.arange(0, emb_dim // 2)[None, :]
         x_right_off = x_left_off + emb_dim // 2
@@ -322,14 +332,13 @@ def _mla_rope_bwd_kernel(
         x_1_off = x_off + tl.arange(0, emb_dim // 2)[None, :] * 2
         x_2_off = x_1_off + 1
 
-    x_1 = x_left * cos_left + x_right * sin_right
-    x_2 = -x_left * sin_left + x_right * cos_right
+        x_1 = x_left * cos_left + x_right * sin_right
+        x_2 = -x_left * sin_left + x_right * cos_right
 
-    if not REMOVE_INTERLEAVING:
         # In-place split/interleaved layouts overlap across warps.
         tl.debug_barrier()
-    tl.store(DO_OUT + x_1_off, x_1, mask=mask)
-    tl.store(DO_OUT + x_2_off, x_2, mask=mask)
+        tl.store(DO_OUT + x_1_off, x_1, mask=mask)
+        tl.store(DO_OUT + x_2_off, x_2, mask=mask)
 
     if COPY_NOPE:
         nope_idx = tl.arange(0, BLOCK_NOPE)[None, :]
@@ -518,7 +527,9 @@ _autotuned_mla_rope_bwd_inplace_kernel = triton.autotune(
         triton.Config({"BLOCK_H": 64}),
         triton.Config({"BLOCK_H": 128}),
     ],
-    key=["emb_dim", "head_num"],
+    # COPY_NOPE is in the key: the copy into a separate output moves the whole head, the in-place
+    # form only the RoPE dims, and they are fastest at different BLOCK_H.
+    key=["emb_dim", "head_num", "COPY_NOPE"],
     restore_value=["DO_OUT"],
 )(_mla_rope_bwd_kernel)
 
