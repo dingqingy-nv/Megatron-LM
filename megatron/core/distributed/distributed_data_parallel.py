@@ -515,8 +515,16 @@ class DistributedDataParallel(_BaseDataParallel):
                     assert (
                         param.grad is not None
                     ), 'param.grad being None is not safe when overlap_grad_reduce is True'
-                if param.grad is not None and (
-                    not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
+                # A ZeroTensor grad (the dummy of a backward that accumulated into main_grad
+                # itself, e.g. the fused embedding wgrad of a zero_out_wgrad weight) adds
+                # nothing, but add_ would still sweep main_grad.
+                if (
+                    param.grad is not None
+                    and not param.grad._is_zerotensor()
+                    and (
+                        not param.grad_added_to_main_grad
+                        or getattr(param, 'zero_out_wgrad', False)
+                    )
                 ):
                     param.main_grad.add_(param.grad.data)
                 param.grad = None
