@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import logging
 import math
 from typing import TYPE_CHECKING, Optional, Tuple
 
@@ -16,6 +17,8 @@ from megatron.core.utils import nvtx_decorator
 if TYPE_CHECKING:
     from megatron.core.tensor_parallel.random import MHCCheckpointManager
     from megatron.core.transformer.mhc_recompute import MHCRecomputeArenaSlot
+
+logger = logging.getLogger(__name__)
 
 _MHC_SINKHORN_EPS = 1e-6
 _MHC_COMPUTE_H_EPS = 1e-6
@@ -188,6 +191,30 @@ class MHCGradAccumulator:
         return grad
 
 
+_UNFOLDED_INPUT_GRAD_WARNED = False
+
+
+def _warn_unfolded_input_grad(num_unfolded: int) -> None:
+    """Warn once that consumers returned their gradient although others were accumulated.
+
+    The gradient is still correct, but the folding kernels have paid for reading the
+    accumulator and BroadcastTensorFused adds the rest in one more pass, which can cost more
+    than the 3-way sum.
+    """
+    global _UNFOLDED_INPUT_GRAD_WARNED
+    if _UNFOLDED_INPUT_GRAD_WARNED:
+        return
+    _UNFOLDED_INPUT_GRAD_WARNED = True
+    logger.warning(
+        f"[mHC] {num_unfolded} of the n-stream input's gradient contributions arrived unfolded "
+        "while the others were accumulated (MHCGradAccumulator); BroadcastTensorFused adds them "
+        "in an extra pass. Expected when the proj_rms backward cannot fold (it needs bf16 "
+        "activations and n*C >= 8192); otherwise the residual reached fused_h_res_h_post_bda "
+        "without its accumulator. MHC_DISABLE_INPUT_GRAD_ACCUMULATION=1 restores the 3-way sum. "
+        "Logged once."
+    )
+
+
 class BroadcastTensorFused(torch.autograd.Function):
     """Split one tensor into 3 autograd-graph children sharing the same storage.
 
@@ -216,6 +243,8 @@ class BroadcastTensorFused(torch.autograd.Function):
         if ctx.grad_accumulator is not None:
             folded = ctx.grad_accumulator.take()
             if folded is not None:
+                if grads:
+                    _warn_unfolded_input_grad(len(grads))
                 grads.append(folded.view(ctx.x_shape))
         if len(grads) == 0:
             return None, None, None
@@ -627,13 +656,17 @@ class HyperConnectionModule(MegatronModule):
         """Accumulator for this forward's input gradient, or None to sum it in BroadcastTensorFused.
 
         Not used under CUDA graph capture: a captured backward would replay
-        against the accumulator state seen at capture time.
+        against the accumulator state seen at capture time. Not used in the capture
+        warmup either, so that the warmup compiles and tunes the kernels the capture runs.
         """
+        from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
         if not (
             self._accumulate_input_grad
             and hidden_states.requires_grad
             and torch.is_grad_enabled()
             and not torch.cuda.is_current_stream_capturing()
+            and not is_graph_capturing()
         ):
             return None
         return MHCGradAccumulator()

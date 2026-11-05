@@ -478,7 +478,7 @@ if _TRITON_AVAILABLE:
     # products as in _ct_h_agg_bwd_kernel. One program owns BLOCK_S tokens and walks C, so g_h needs
     # no cross-program reduction. With HAS_ACC the program adds the mHC input gradient accumulated
     # so far (MHCGradAccumulator) and writes the sum in place of it. On Rubin (sm_107) at sb=4096,
-    # n=4, C=7168: 42.9 us (cuTile 48.3 us), 58.9 us with the accumulator.
+    # n=4, C=7168: 42.9 us (cuTile 48.3 us), 58.9 us with the accumulator. Used on Rubin only.
 
     @triton.jit
     def _triton_h_agg_bwd_kernel(
@@ -511,10 +511,13 @@ if _TRITON_AVAILABLE:
             mask_c = offs_c < C
             mask_2d = mask_s[:, None] & mask_c[None, :]
             mask_3d = mask_sn[:, :, None] & mask_c[None, None, :]
-            go = tl.load(go_ptr + offs_s[:, None] * C + offs_c[None, :], mask=mask_2d, other=0.0).to(
-                tl.float32
+            go_offs = offs_s[:, None] * C + offs_c[None, :]
+            go = tl.load(go_ptr + go_offs, mask=mask_2d, other=0.0).to(tl.float32)
+            x_offs = (
+                offs_s[:, None, None] * (N * C)
+                + offs_n[None, :, None] * C
+                + offs_c[None, None, :]
             )
-            x_offs = offs_s[:, None, None] * (N * C) + offs_n[None, :, None] * C + offs_c[None, None, :]
             x = tl.load(x_ptr + x_offs, mask=mask_3d, other=0.0).to(tl.float32)
             g_x = go[:, None, :] * h[:, :, None]
             if HAS_ACC:
@@ -550,6 +553,10 @@ if _TRITON_AVAILABLE:
         }
     }
 
+    # Unpinned shapes use this config under CUDA graph capture instead of autotuning, which
+    # synchronizes the device (forbidden in a capture).
+    _H_AGG_BWD_CAPTURE_CONFIG = {"BLOCK_S": 1, "num_warps": 4, "num_stages": 3}
+
     def _triton_h_aggregate_bwd(
         grad_output: Tensor, x: Tensor, h_pre: Tensor, acc: Optional[Tensor] = None
     ) -> Tuple[Tensor, Tensor]:
@@ -567,6 +574,8 @@ if _TRITON_AVAILABLE:
         args = (go_flat, x_flat, h_flat, g_x, g_x, g_h, sb, C, n, triton.next_power_of_2(n))
         capability = torch.cuda.get_device_capability(x.device)
         pinned = _H_AGG_BWD_PINNED.get((capability, x.dtype, C, n))
+        if pinned is None and torch.cuda.is_current_stream_capturing():
+            pinned = dict(_H_AGG_BWD_CAPTURE_CONFIG, BLOCK_C=min(1024, triton.next_power_of_2(C)))
         if pinned is not None:
             _triton_h_agg_bwd_kernel[(triton.cdiv(sb, pinned["BLOCK_S"]),)](
                 *args, HAS_ACC=acc is not None, **pinned
@@ -1065,7 +1074,7 @@ if _TRITON_AVAILABLE:
     # tf32 MMA of _ct_proj_rms_fwd_kernel keeps 10 (relative error vs fp64: 3-5e-6 vs 1.9e-4).
     # The partials use _ct_proj_rms_fwd_kernel's layout ([split_k * M, N] and [split_k * M, 1],
     # fp32), so _cutile_reduce_compute_h finishes either kernel. Rubin (sm_107), M=4096,
-    # K=28672, N=24, split_k=16: 36.4 us vs 46.6 us for the cuTile kernel.
+    # K=28672, N=24, split_k=16: 36.4 us vs 46.6 us for the cuTile kernel. Used on Rubin only.
 
     @triton.jit
     def _triton_proj_rms_fwd_kernel(
@@ -1118,7 +1127,10 @@ if _TRITON_AVAILABLE:
         tl.store(norm_ptr + rows, sum_sq, mask=mask_m)
 
     def _triton_proj_rms_fwd(x: Tensor, weight: Tensor) -> Tuple[Tensor, Tensor, int]:
-        """Split-K partials of x @ W.T and sum(x * x): ([split_k * M, N], [split_k * M, 1], split_k)."""
+        """Split-K partials of x @ W.T and sum(x * x).
+
+        Returns ([split_k * M, N], [split_k * M, 1], split_k).
+        """
         M, K = x.shape
         N = weight.shape[0]
         # Best measured on Rubin for the DSv4 Pro shape; split_k is then chosen so that the grid
@@ -2752,11 +2764,12 @@ if _CUTILE_AVAILABLE:
     # i.e. one per SM on Rubin's 212 SMs: a full wave plus a 12-program second wave, at ~20% of
     # DRAM bandwidth (113 us). Splitting M over SPLIT_M programs per K-tile removes the tail; each
     # program writes one grad_weight partial, and the partials are added up afterwards in a fixed
-    # order (_triton_sum_partials, or _ct_sum_split_partials_kernel without Triton). grad_weight uses bf16 MMAs: x is bf16 already and grad_proj is split into
-    # bf16 hi + lo parts, which keeps ~16 mantissa bits of grad_proj where tf32 keeps 10. grad_x
-    # keeps the tf32 MMA and the order of operations of _ct_fused_grad_x_weight_kernel. With
-    # HAS_ACC, grad_x is added to ACC (the accumulated mHC input gradient, MHCGradAccumulator)
-    # and written in its place. Rubin, SPLIT_M=4: 74.5 us plus the partial sum (113.9 us before).
+    # order (_triton_sum_partials, or _ct_sum_split_partials_kernel without Triton). grad_weight
+    # uses bf16 MMAs: x is bf16 already and grad_proj is split into bf16 hi + lo parts, which keeps
+    # ~16 mantissa bits of grad_proj where tf32 keeps 10. grad_x keeps the tf32 MMA and the order
+    # of operations of _ct_fused_grad_x_weight_kernel. With HAS_ACC, grad_x is added to ACC (the
+    # accumulated mHC input gradient, MHCGradAccumulator) and written in its place. Rubin,
+    # SPLIT_M=4: 74.5 us plus the partial sum (113.9 us before). Used on Rubin only.
 
     @ct.kernel(occupancy=2)
     def _ct_fused_grad_x_weight_split_kernel(
@@ -2940,7 +2953,7 @@ if _CUTILE_AVAILABLE:
 
         # The split-M kernel takes bf16 activations (exact as bf16 MMA operands) and can add
         # grad_x into the accumulated mHC input gradient.
-        use_split = K >= 8192 and x.dtype == torch.bfloat16
+        use_split = K >= 8192 and x.dtype == torch.bfloat16 and _rubin_mhc_kernels_enabled(dev)
         acc = None
         if use_split and grad_accumulator is not None and grad_accumulator.grad is not None:
             acc = grad_accumulator.grad.view(M, K)
@@ -3208,8 +3221,9 @@ if _CUTILE_AVAILABLE:
 #   sinkhorn fwd/bwd:       Triton -> cuTile -> torch
 #   h_post_bda fwd/bwd:     Triton -> cuTile -> torch
 #   h_aggregate fwd:        Triton -> cuTile -> torch
-#   h_aggregate bwd:        Triton -> cuTile -> torch
-#   proj_rms/proj_rms_compute_h: cuTile -> torch
+#   h_aggregate bwd:        Triton (Rubin) -> cuTile -> torch
+#   proj_rms/proj_rms_compute_h: cuTile -> torch (on Rubin: Triton forward projection,
+#                                split-M backward for bf16 activations with n*C >= 8192)
 #
 # Runtime CUDA launch failures are intentionally not swallowed; after such an
 # error the CUDA context may not be safely reusable for fallback work.
@@ -3241,8 +3255,8 @@ def _mhc_backend_status() -> Tuple[str, bool]:
     h_post_bda_fwd = _select_triton_cutile_native(_get_triton_h_post_bda_fwd())
     h_post_bda_bwd = _select_triton_cutile_native(_get_triton_h_post_bda_bwd())
     proj_rms_compute_h = "cutile" if is_cutile_available() else "native"
-    if is_cutile_available() and _TRITON_AVAILABLE:
-        proj_rms_compute_h = "cutile(fwd projection: triton)"
+    if is_cutile_available() and _TRITON_AVAILABLE and _rubin_mhc_kernels_enabled():
+        proj_rms_compute_h = "cutile(fwd projection: triton, bwd: split-M)"
     selected = (
         sinkhorn,
         h_aggregate_fwd,
@@ -3307,8 +3321,22 @@ def _get_triton_h_aggregate_fwd():
     return _TRITON_IMPLS["h_aggregate_fwd"]
 
 
-def _get_triton_h_aggregate_bwd():
-    if not _TRITON_AVAILABLE:
+# The Triton h_aggregate backward, the Triton proj_rms projection and the split-M grad_x /
+# grad_weight kernel (and with them the input-gradient accumulation) were measured against the
+# cuTile kernels they replace on Rubin only. Other devices keep the cuTile kernels.
+_MHC_RUBIN_KERNEL_CAPABILITIES = frozenset({(10, 7)})
+
+
+def _rubin_mhc_kernels_enabled(device=None) -> bool:
+    """Whether this device uses the mHC kernels measured on Rubin (sm_107)."""
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device) in _MHC_RUBIN_KERNEL_CAPABILITIES
+    )
+
+
+def _get_triton_h_aggregate_bwd(device=None):
+    if not _TRITON_AVAILABLE or not _rubin_mhc_kernels_enabled(device):
         return None
     return _TRITON_IMPLS["h_aggregate_bwd"]
 
@@ -3319,16 +3347,21 @@ def _get_triton_proj_rms_fwd(x: Tensor, weight: Tensor):
         return None
     if not (x.is_contiguous() and weight.is_contiguous()):
         return None
+    if not _rubin_mhc_kernels_enabled(x.device):
+        return None
     return _TRITON_IMPLS["proj_rms_fwd"]
 
 
 def fused_mhc_input_grad_accumulation_enabled() -> bool:
     """Whether HyperConnectionModule folds its input gradient into the fused backward kernels.
 
-    Set MHC_DISABLE_INPUT_GRAD_ACCUMULATION=1 to sum the three gradients in
-    BroadcastTensorFused's backward instead (the pre-accumulation behavior).
+    Needs the backward kernels that can fold it (Triton h_aggregate, cuTile split-M proj_rms),
+    which are used on Rubin only. Set MHC_DISABLE_INPUT_GRAD_ACCUMULATION=1 to sum the three
+    gradients in BroadcastTensorFused's backward instead (the pre-accumulation behavior).
     """
-    return not _env_flag("MHC_DISABLE_INPUT_GRAD_ACCUMULATION")
+    if _env_flag("MHC_DISABLE_INPUT_GRAD_ACCUMULATION"):
+        return False
+    return _get_triton_h_aggregate_bwd() is not None and is_cutile_available()
 
 
 def _get_triton_h_post_bda_fwd():
@@ -3571,7 +3604,7 @@ def _h_aggregate_bwd(grad_output: Tensor, x: Tensor, h_pre: Tensor, grad_accumul
     With a grad_accumulator and the Triton backend, grad_x is folded into the
     accumulator (see MHCGradAccumulator) and None is returned in its place.
     """
-    triton_bwd = _get_triton_h_aggregate_bwd()
+    triton_bwd = _get_triton_h_aggregate_bwd(x.device)
     if triton_bwd is not None:
         if grad_accumulator is None:
             return triton_bwd(grad_output, x, h_pre)
@@ -3772,7 +3805,16 @@ def fused_proj_rms_compute_h(
     _raise_mhc_backend_validation_error()
     if is_cutile_available():
         return CutileProjRmsComputeH.apply(
-            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps, grad_accumulator
+            x,
+            weight,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            bias,
+            n,
+            eps,
+            compute_h_eps,
+            grad_accumulator,
         )
     return _torch_proj_rms_compute_h(
         x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps

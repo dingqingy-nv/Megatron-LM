@@ -459,6 +459,60 @@ class TestMHCAttentionGraphSplitTHD:
 @pytest.mark.parametrize("packed", [False, True])
 def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
     """Exercise real MLA graphs with two in-flight microbatches and fresh replay inputs."""
+    _run_gpu_mhc_split_replay(hybrid, mla_recompute, packed)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph regression requires a GPU")
+@pytest.mark.parametrize("hybrid", [False, True])
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_gpu_fused_mhc_split_replay_matches_eager(hybrid, accumulate, monkeypatch):
+    """The split replay with the fused mHC backends against eager fused mHC.
+
+    The aggregate direct-writes into the captured attention input (FusedHAggregateInto with an
+    arena slot). With input-gradient accumulation, the post-graph BDA seeds the forward's
+    MHCGradAccumulator and that aggregate folds into it, as the eager reference's do.
+    """
+    from megatron.core.fusions import fused_mhc_kernels
+    from megatron.core.transformer import hyper_connection
+
+    if not (fused_mhc_kernels.is_triton_available() and fused_mhc_kernels.is_cutile_available()):
+        pytest.skip("needs the Triton and cuTile mHC backends")
+    if accumulate and not fused_mhc_kernels.fused_mhc_input_grad_accumulation_enabled():
+        pytest.skip("input-gradient accumulation is used on Rubin only")
+    unfolded = []
+    monkeypatch.setattr(hyper_connection, "_warn_unfolded_input_grad", unfolded.append)
+    num_hyper_connections = _run_gpu_mhc_split_replay(
+        hybrid,
+        mla_recompute=False,
+        packed=False,
+        use_fused_mhc=True,
+        accumulate_input_grad=accumulate,
+    )
+    if accumulate:
+        # One accumulated input gradient per mHC forward (reference and graphed, 2 microbatches,
+        # 3 replays). Only the proj_rms backward returns its gradient (n*C = 128 < 8192); the
+        # residual's and the direct-write aggregate's are folded.
+        assert unfolded == [1] * (2 * num_hyper_connections * 2 * 3)
+    else:
+        assert not unfolded
+
+
+def _run_gpu_mhc_split_replay(
+    hybrid,
+    mla_recompute,
+    packed,
+    use_fused_mhc=False,
+    accumulate_input_grad=False,
+    reference_accumulates_input_grad=None,
+):
+    """Compare split replay with eager layers; return the number of hyper-connection modules.
+
+    With ``use_fused_mhc``, ``accumulate_input_grad`` sets the graphed layers' input-gradient
+    accumulation, and ``reference_accumulates_input_grad`` the eager reference's (default: the
+    same).
+    """
+    if reference_accumulates_input_grad is None:
+        reference_accumulates_input_grad = accumulate_input_grad
     te_graph = pytest.importorskip("transformer_engine.pytorch.graph")
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
@@ -470,6 +524,7 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
     )
     from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
     from megatron.core.transformer.enums import AttnBackend
+    from megatron.core.transformer.hyper_connection import HyperConnectionModule
     from megatron.core.transformer.transformer_config import MLATransformerConfig
     from megatron.core.utils import is_te_min_version
     from tests.unit_tests.test_utilities import Utils
@@ -500,7 +555,11 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
         hidden_dropout=0.0,
         attention_dropout=0.0,
         attention_backend=AttnBackend.fused if packed else AttnBackend.unfused,
-        bf16=packed,
+        bf16=packed or use_fused_mhc,
+        # The fused direct-write aggregate needs the activation dtype of the captured input,
+        # as in training (bf16 activations, fp32 mHC parameters).
+        params_dtype=torch.bfloat16 if use_fused_mhc else torch.float32,
+        use_fused_mhc=use_fused_mhc,
         create_attention_mask_in_dataloader=False,
         gradient_accumulation_fusion=False,
         use_cpu_initialization=True,
@@ -512,7 +571,7 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
         pad_packed_seq_alignment="max" if packed else None,
     )
 
-    def build_layers(layer_config):
+    def build_layers(layer_config, accumulate=False):
         submodules = get_gpt_layer_with_transformer_engine_submodules(
             multi_latent_attention=True, enable_hyper_connection=not hybrid
         )
@@ -536,6 +595,10 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
                         layer_config, submodules, layer_number=index + 1
                     )
                 )
+        if use_fused_mhc:
+            for module in layers.modules():
+                if isinstance(module, HyperConnectionModule):
+                    module._accumulate_input_grad = accumulate
         return layers.cuda()
 
     try:
@@ -545,9 +608,10 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
                 cuda_graph_impl="none",
                 cuda_graph_modules=[],
                 mhc_recompute_attn_cuda_graph_split=False,
-            )
+            ),
+            accumulate=reference_accumulates_input_grad,
         )
-        graphed = build_layers(config)
+        graphed = build_layers(config, accumulate=accumulate_input_grad)
         graphed.load_state_dict(reference.state_dict())
         callables = list(graphed[::2]) if hybrid else list(graphed)
         seq_length = 64 if packed else 8
@@ -593,7 +657,7 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
                 output.backward(grad)
             return outputs, inputs
 
-        tolerance = dict(atol=1e-2, rtol=1e-2) if packed else dict(atol=1e-5, rtol=1e-4)
+        tolerance = dict(atol=1e-2, rtol=1e-2) if config.bf16 else dict(atol=1e-5, rtol=1e-4)
         for replay_index in range(3):
             data = [
                 torch.randn(seq_length, 1, 128, device="cuda", dtype=config.params_dtype)
@@ -630,5 +694,6 @@ def test_gpu_mhc_split_replay_matches_eager(hybrid, mla_recompute, packed):
                 assert (got.grad is None) == (want.grad is None), name
                 if want.grad is not None:
                     torch.testing.assert_close(got.grad, want.grad, msg=name, **tolerance)
+        return sum(isinstance(module, HyperConnectionModule) for module in graphed.modules())
     finally:
         Utils.destroy_model_parallel()

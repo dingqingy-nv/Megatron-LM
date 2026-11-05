@@ -955,10 +955,6 @@ class TestCheckpointRecomputeUnderFullGraphCapture:
                 torch.testing.assert_close(got, want)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 class TestHyperConnectionInputGradAccumulation:
     """With the fused backends the mHC input gradient is accumulated by the consumers' backward
     kernels (MHCGradAccumulator) instead of a 3-way sum in BroadcastTensorFused's backward."""
@@ -972,10 +968,14 @@ class TestHyperConnectionInputGradAccumulation:
 
     @pytest.mark.parametrize("use_manager", [False, True])
     def test_accumulated_grad_matches_three_way_sum(self, use_manager, monkeypatch):
-        from megatron.core.fusions.fused_mhc_kernels import is_cutile_available, is_triton_available
+        from megatron.core.fusions.fused_mhc_kernels import (
+            fused_mhc_input_grad_accumulation_enabled,
+        )
+        from megatron.core.transformer import hyper_connection
 
-        if not (is_cutile_available() and is_triton_available()):
-            pytest.skip("needs the Triton and cuTile mHC backends")
+        monkeypatch.delenv("MHC_DISABLE_INPUT_GRAD_ACCUMULATION", raising=False)
+        if not fused_mhc_input_grad_accumulation_enabled():
+            pytest.skip("input-gradient accumulation needs Triton and cuTile on Rubin")
         hidden_size, num_streams, seq_len, batch_size = 2048, 4, 64, 2
         config = TransformerConfig(
             num_layers=2,
@@ -988,7 +988,6 @@ class TestHyperConnectionInputGradAccumulation:
             mhc_init_gating_factor=0.01,
             use_fused_mhc=True,
         )
-        monkeypatch.delenv("MHC_DISABLE_INPUT_GRAD_ACCUMULATION", raising=False)
         accumulated = HyperConnectionModule(config=config, layer_number=1).cuda()
         monkeypatch.setenv("MHC_DISABLE_INPUT_GRAD_ACCUMULATION", "1")
         summed = HyperConnectionModule(config=config, layer_number=1).cuda()
@@ -1019,7 +1018,11 @@ class TestHyperConnectionInputGradAccumulation:
             output.backward(grad_output)
             return x.grad, {name: p.grad for name, p in module.named_parameters()}
 
+        unfolded = []
+        monkeypatch.setattr(hyper_connection, "_warn_unfolded_input_grad", unfolded.append)
         grad_acc, param_grads_acc = run(accumulated)
+        # bf16 activations with n*C = 8192: all three consumers fold their gradient.
+        assert not unfolded
         grad_sum, param_grads_sum = run(summed)
         # Only the rounding of the partial sums differs (bf16 accumulator vs one fp32 3-way add).
         diff = (grad_acc.double() - grad_sum.double()).norm() / grad_sum.double().norm()
@@ -1027,3 +1030,7 @@ class TestHyperConnectionInputGradAccumulation:
         # Parameter gradients come from the same kernels either way.
         for name, grad in param_grads_sum.items():
             assert torch.equal(param_grads_acc[name], grad), name
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
