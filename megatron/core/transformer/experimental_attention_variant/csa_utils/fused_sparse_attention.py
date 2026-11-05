@@ -54,7 +54,13 @@ from megatron.core.transformer.experimental_attention_variant.dsa_fused_safety i
 )
 from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
-from . import csa_indexer_loss_kernels, padding_row_kernels, thd_indexer_kernels, thd_layout_kernels
+from . import (
+    csa_indexer_loss_kernels,
+    indexer_qpath_kernels,
+    padding_row_kernels,
+    thd_indexer_kernels,
+    thd_layout_kernels,
+)
 from .aligned_hca import aligned_hca_backward
 from .csa_teacher_lse import can_use_fused_csa_teacher_lse, fused_csa_teacher_lse
 
@@ -2326,9 +2332,17 @@ def _kl_loss_from_target_predict(
 
 
 def _scale_indexer_grads(grad_loss: Tensor, *grads: Tensor) -> Tuple[Tensor, ...]:
-    """Scale independent indexer gradients with one foreach launch per dtype group."""
+    """Scale independent indexer gradients by the 0-dim ``grad_loss``.
+
+    Up to three contiguous CUDA gradients take one vectorized Triton launch;
+    otherwise there is one foreach launch per dtype group. Both are bitwise
+    equal to ``grad * grad_loss``.
+    """
     if not grads:
         return ()
+    scaled = indexer_qpath_kernels.scale_by_device_scalar(grad_loss, grads)
+    if scaled is not None:
+        return scaled
 
     grouped_grads: dict[
         tuple[torch.device, torch.dtype, torch.layout], list[tuple[int, Tensor]]
@@ -3507,7 +3521,14 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             ) = ctx.saved_tensors
 
         cp_group = ctx.cp_group
-        grad_k_indexer = saved_grad_k_indexer * grad_loss
+        # One launch scales all three indexer gradients ahead of the attention
+        # backward: dK feeds the Indexer-K reduce-scatter, and none of them is
+        # left to compete with the reduce-scatters once both have launched.
+        nvtx_range_push("dsv4_cp_local_indexer_grads")
+        grad_q_indexer, grad_k_indexer, grad_weights = _scale_indexer_grads(
+            grad_loss, saved_grad_q_indexer, saved_grad_k_indexer, saved_grad_weights
+        )
+        nvtx_range_pop("dsv4_cp_local_indexer_grads")
         grad_k_indexer_rank_major = None
         if cp_group is not None:
             if ctx.indexer_grad_is_sequence_major:
@@ -3582,15 +3603,6 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             if ctx.compressed_kv_reduce_scatter_state is not None:
                 ctx.compressed_kv_reduce_scatter_state.handle = compressed_kv_reduce_scatter
                 grad_local_compressed_kv = compressed_kv_reduce_scatter.tensor
-
-        # These local branches do not consume either reduce-scatter result.
-        # Queue them before either branch-local consumer wait. K stays in the
-        # earlier scaling launch so its reduce-scatter is not delayed.
-        nvtx_range_push("dsv4_cp_local_indexer_grads")
-        grad_q_indexer, grad_weights = _scale_indexer_grads(
-            grad_loss, saved_grad_q_indexer, saved_grad_weights
-        )
-        nvtx_range_pop("dsv4_cp_local_indexer_grads")
 
         if cp_group is not None:
             if ctx.indexer_k_reduce_scatter_state is None:
