@@ -17,7 +17,11 @@ from megatron.core.dist_checkpointing.mapping import (
 )
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
-from megatron.core.fusions.fused_q_norm_rope import fused_q_norm_rope, fused_q_norm_rope_supported
+from megatron.core.fusions.fused_q_norm_rope import (
+    fused_q_norm_rope,
+    fused_q_norm_rope_disabled,
+    fused_q_norm_rope_supported,
+)
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
     YarnRotaryEmbedding,
@@ -902,11 +906,15 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
             cp_size = cp_group.size()
             # The THD CP path normalizes and rotates q in one kernel (forward, recompute and
-            # backward).
+            # backward), unless DSV4_DISABLE_FUSED_Q_NORM_ROPE=1. The kernel rotates the trailing
+            # qk_pos_emb_head_dim channels of each head, which the unfused path rotates from
+            # qk_head_dim.
             fuse_q_norm_rope = (
                 self.config.apply_rope_fusion
                 and cp_size > 1
                 and packed_seq
+                and not fused_q_norm_rope_disabled()
+                and self.config.qk_head_dim + self.config.qk_pos_emb_head_dim == self.q_head_dim
                 and fused_q_norm_rope_supported(self.q_head_dim, self.config.qk_pos_emb_head_dim)
             )
             if fuse_q_norm_rope:
