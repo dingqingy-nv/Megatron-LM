@@ -2,6 +2,7 @@
 
 """THD context-parallel route helpers."""
 
+import functools
 import warnings
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -142,7 +143,70 @@ def _build_thd_layout_side_route(
 
     if all(row == index for index, row in enumerate(row_order)):
         return None, split_sizes
-    return torch.tensor(row_order, device=device, dtype=torch.long), split_sizes
+    index = torch.tensor(row_order, dtype=torch.long)
+    if device.type == "cuda":
+        # A pinned staging buffer with non_blocking keeps even the first (uncached) build free
+        # of a blocking pageable H2D copy. The copy is ordered on the current stream ahead of
+        # the batch work that consumes the route.
+        return index.pin_memory().to(device, non_blocking=True), split_sizes
+    return index.to(device), split_sizes
+
+
+@functools.lru_cache(maxsize=32)
+def _build_thd_cp_partition_route_cached(
+    cu: Tuple[int, ...], cp_size: int, cp_rank: int, device: torch.device
+) -> ThdCpRoute:
+    """Build the route for compacted host boundaries, memoized per (cu, cp_size, cp_rank, device).
+
+    The returned route, including its index tensors and split-size lists, is shared by every
+    caller with the same key and must be treated as read-only.
+    """
+    cu = list(cu)
+    _validate_thd_route_partitioning(cu, cp_size)
+
+    zigzag_segments_by_rank: List[List[_ThdLayoutSegment]] = []
+    zigzag_lengths: List[int] = []
+    contiguous_segments_by_rank: List[List[_ThdLayoutSegment]] = []
+    for rank in range(cp_size):
+        zigzag_segments, zigzag_length = _build_thd_layout_segments(cu, cp_size, rank, "zigzag")
+        contiguous_segments, contiguous_length = _build_thd_layout_segments(
+            cu, cp_size, rank, "contiguous"
+        )
+        if zigzag_length != contiguous_length:
+            raise ValueError(
+                "THD CP layout conversion must preserve local token count, "
+                f"got zigzag={zigzag_length}, contiguous={contiguous_length} "
+                f"for cp_size={cp_size}, rank={rank}."
+            )
+        zigzag_segments_by_rank.append(zigzag_segments)
+        zigzag_lengths.append(zigzag_length)
+        contiguous_segments_by_rank.append(contiguous_segments)
+
+    zigzag_index, zigzag_split_sizes = _build_thd_layout_side_route(
+        zigzag_segments_by_rank[cp_rank], contiguous_segments_by_rank, device=device
+    )
+    contiguous_index, contiguous_split_sizes = _build_thd_layout_side_route(
+        contiguous_segments_by_rank[cp_rank], zigzag_segments_by_rank, device=device
+    )
+
+    local_length = zigzag_lengths[cp_rank]
+    if sum(zigzag_split_sizes) != local_length:
+        raise ValueError(
+            "Zigzag THD CP route split sizes do not match the local token count: "
+            f"splits={zigzag_split_sizes}, local_length={local_length}."
+        )
+    if sum(contiguous_split_sizes) != local_length:
+        raise ValueError(
+            "Contiguous THD CP route split sizes do not match the local token count: "
+            f"splits={contiguous_split_sizes}, local_length={local_length}."
+        )
+
+    return ThdCpRoute(
+        zigzag_index=zigzag_index,
+        zigzag_split_sizes=zigzag_split_sizes,
+        contiguous_index=contiguous_index,
+        contiguous_split_sizes=contiguous_split_sizes,
+    )
 
 
 def build_thd_cp_partition_route(
@@ -153,6 +217,11 @@ def build_thd_cp_partition_route(
     The route stores both zigzag and contiguous layout views and can be reused
     for either conversion direction over tensors with the same THD sequence
     axis in the same microbatch.
+
+    Routes are memoized on the compacted boundaries, cp_size, cp_rank and device, so
+    microbatches with equal packed metadata share one read-only route object. Passing a
+    CPU ``cu_seqlens`` (with an explicit CUDA ``device``) makes the call free of
+    device-to-host synchronization; a CUDA ``cu_seqlens`` still costs one blocking copy.
     """
     if cp_size < 1:
         raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -160,54 +229,14 @@ def build_thd_cp_partition_route(
         raise ValueError(f"cp_rank must be in [0, {cp_size}), got {cp_rank}.")
     if device is None:
         device = cu_seqlens.device
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        # Key the memo by the concrete device the index tensors are allocated on.
+        device = torch.device("cuda", torch.cuda.current_device())
 
     with nvtx_range("cp_layout/thd/route"):
         cu = _compact_thd_cu_seqlens_to_list(cu_seqlens)
-        _validate_thd_route_partitioning(cu, cp_size)
-
-        zigzag_segments_by_rank: List[List[_ThdLayoutSegment]] = []
-        zigzag_lengths: List[int] = []
-        contiguous_segments_by_rank: List[List[_ThdLayoutSegment]] = []
-        for rank in range(cp_size):
-            zigzag_segments, zigzag_length = _build_thd_layout_segments(cu, cp_size, rank, "zigzag")
-            contiguous_segments, contiguous_length = _build_thd_layout_segments(
-                cu, cp_size, rank, "contiguous"
-            )
-            if zigzag_length != contiguous_length:
-                raise ValueError(
-                    "THD CP layout conversion must preserve local token count, "
-                    f"got zigzag={zigzag_length}, contiguous={contiguous_length} "
-                    f"for cp_size={cp_size}, rank={rank}."
-                )
-            zigzag_segments_by_rank.append(zigzag_segments)
-            zigzag_lengths.append(zigzag_length)
-            contiguous_segments_by_rank.append(contiguous_segments)
-
-        zigzag_index, zigzag_split_sizes = _build_thd_layout_side_route(
-            zigzag_segments_by_rank[cp_rank], contiguous_segments_by_rank, device=device
-        )
-        contiguous_index, contiguous_split_sizes = _build_thd_layout_side_route(
-            contiguous_segments_by_rank[cp_rank], zigzag_segments_by_rank, device=device
-        )
-
-        local_length = zigzag_lengths[cp_rank]
-        if sum(zigzag_split_sizes) != local_length:
-            raise ValueError(
-                "Zigzag THD CP route split sizes do not match the local token count: "
-                f"splits={zigzag_split_sizes}, local_length={local_length}."
-            )
-        if sum(contiguous_split_sizes) != local_length:
-            raise ValueError(
-                "Contiguous THD CP route split sizes do not match the local token count: "
-                f"splits={contiguous_split_sizes}, local_length={local_length}."
-            )
-
-        return ThdCpRoute(
-            zigzag_index=zigzag_index,
-            zigzag_split_sizes=zigzag_split_sizes,
-            contiguous_index=contiguous_index,
-            contiguous_split_sizes=contiguous_split_sizes,
-        )
+        return _build_thd_cp_partition_route_cached(tuple(cu), cp_size, cp_rank, device)
 
 
 def get_thd_cp_partition_route(
@@ -259,8 +288,18 @@ def prebuild_thd_cp_partition_routes(
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     *,
     device: Optional[torch.device] = None,
+    cu_seqlens_host: Optional[torch.Tensor] = None,
 ) -> None:
-    """Prebuild the THD CP layout route for a packed microbatch."""
+    """Prebuild the THD CP layout route for a packed microbatch.
+
+    Args:
+        packed_seq_params: THD metadata that receives ``cp_partition_route``.
+        cp_group: CP group; defaults to ``packed_seq_params.cp_group``.
+        device: Route device; defaults to the device of the metadata's boundaries.
+        cu_seqlens_host: Optional CPU copy of the boundaries this function selects
+            (``cu_seqlens_q_padded`` when present, else ``cu_seqlens_q``). The route is then
+            compacted on the host without a device-to-host copy.
+    """
     if packed_seq_params is None or getattr(packed_seq_params, "qkv_format", None) != "thd":
         return
     if cp_group is None:
@@ -275,6 +314,19 @@ def prebuild_thd_cp_partition_routes(
     if device is None:
         device = cu_seqlens.device
 
+    route_cu_seqlens = cu_seqlens
+    if cu_seqlens_host is not None:
+        if cu_seqlens_host.device.type != "cpu":
+            raise ValueError(
+                f"cu_seqlens_host must be a CPU tensor, got device {cu_seqlens_host.device}."
+            )
+        if cu_seqlens_host.numel() != cu_seqlens.numel():
+            raise ValueError(
+                f"cu_seqlens_host has {cu_seqlens_host.numel()} entries but the packed "
+                f"metadata boundaries have {cu_seqlens.numel()}."
+            )
+        route_cu_seqlens = cu_seqlens_host
+
     packed_seq_params.cp_partition_route = build_thd_cp_partition_route(
-        cu_seqlens, cp_size, cp_rank, device=device
+        route_cu_seqlens, cp_size, cp_rank, device=device
     )

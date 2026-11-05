@@ -29,8 +29,17 @@ def get_packed_seq_params_cp_partition_cu_seqlens(
 
 def finalize_packed_seq_params(
     packed_seq_params: Optional["PackedSeqParams"],
+    *,
+    cu_seqlens_host: Optional[torch.Tensor] = None,
 ) -> Optional["PackedSeqParams"]:
-    """Resolve CP metadata and prebuild the THD layout route for a microbatch."""
+    """Resolve CP metadata and prebuild the THD layout route for a microbatch.
+
+    Args:
+        packed_seq_params: Packed-sequence metadata to finalize in place.
+        cu_seqlens_host: Optional CPU copy of the boundaries used for CP layout routes
+            (see ``get_packed_seq_params_cp_partition_cu_seqlens``). It lets the route be
+            built without a device-to-host synchronization.
+    """
     if packed_seq_params is None:
         return None
 
@@ -41,5 +50,5 @@ def finalize_packed_seq_params(
 
     cp_group = resolve_cp_group(get_context_parallel_group(), packed_seq_params)
     packed_seq_params.cp_group = cp_group
-    prebuild_thd_cp_partition_routes(packed_seq_params, cp_group)
+    prebuild_thd_cp_partition_routes(packed_seq_params, cp_group, cu_seqlens_host=cu_seqlens_host)
     return packed_seq_params
