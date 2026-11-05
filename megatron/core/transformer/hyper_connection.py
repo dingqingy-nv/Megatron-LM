@@ -345,6 +345,26 @@ class BroadcastTensorFused(torch.autograd.Function):
         return ctx.fused_add_3_fn(*grads), None, None
 
 
+def _grad_accumulator_kwargs(grad_accumulator: Optional[MHCGradAccumulator]) -> dict:
+    """Keyword for the fused ops; the native ops take no accumulator and never get one."""
+    return {} if grad_accumulator is None else {"grad_accumulator": grad_accumulator}
+
+
+def _attach_grad_accumulator(residual: Tensor, grad_accumulator: Optional[MHCGradAccumulator]):
+    """Carry the accumulator on the residual alias to fused_h_res_h_post_bda.
+
+    The residual reaches that call through the caller (the 4-tuple of forward), so it
+    travels as an attribute. A residual that comes back through another path (for example
+    a CUDA graph output) has no attribute, and its gradient takes the regular route.
+    """
+    if grad_accumulator is not None:
+        residual._mhc_grad_accumulator = grad_accumulator
+
+
+def _get_grad_accumulator(residual: Tensor) -> Optional[MHCGradAccumulator]:
+    return getattr(residual, "_mhc_grad_accumulator", None)
+
+
 @torch.compile
 def learned_output_contract(
     hidden_states: Tensor, head_fn: Tensor, base: Tensor, scale: Tensor, n: int, eps: float
@@ -435,6 +455,11 @@ class HyperConnectionModule(MegatronModule):
         # same FP32 arithmetic in both passes; compiling only one changes norm reductions.
         self._proj_rms_op = partial(_proj_rms_impl, eps_inside_sqrt=config.mhc_norm_eps_inside_sqrt)
 
+        # With the fused backends, the consumers' backward kernels accumulate the
+        # input gradient into an MHCGradAccumulator instead of BroadcastTensorFused
+        # summing three [s, b, n*C] gradients.
+        self._accumulate_input_grad = False
+
         if config.use_fused_mhc:
             if config.mhc_norm_eps_inside_sqrt or config.mhc_keep_mappings_in_fp32:
                 raise ValueError("Fused mHC does not support FP32 mixing or epsilon inside sqrt.")
@@ -442,6 +467,7 @@ class HyperConnectionModule(MegatronModule):
                 fused_h_aggregate,
                 fused_h_aggregate_into,
                 fused_h_post_bda,
+                fused_mhc_input_grad_accumulation_enabled,
                 fused_proj_rms_compute_h,
                 fused_sinkhorn,
                 log_fused_mhc_backend_once,
@@ -454,6 +480,7 @@ class HyperConnectionModule(MegatronModule):
             self._h_aggregate_into_op = partial(fused_h_aggregate_into, backend=backend)
             self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
+            self._accumulate_input_grad = fused_mhc_input_grad_accumulation_enabled()
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
@@ -542,7 +569,9 @@ class HyperConnectionModule(MegatronModule):
         return h_pre, h_post, h_res
 
     @nvtx_decorator(message="HyperConnection::compute_mappings")
-    def compute_mappings(self, x: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    def compute_mappings(
+        self, x: Tensor, grad_accumulator: Optional[MHCGradAccumulator] = None
+    ) -> Tuple[Tensor, Tensor, Tensor]:
         """
         Compute mHC mappings from input hidden states.
 
@@ -550,6 +579,7 @@ class HyperConnectionModule(MegatronModule):
 
         Args:
             x: [s, b, n*C] - n-stream hidden states
+            grad_accumulator: Optional accumulator for x's gradient (fused path only)
 
         Returns:
             h_pre: [s, b, n] - aggregation weights (sigmoid activated)
@@ -574,6 +604,7 @@ class HyperConnectionModule(MegatronModule):
                     self.n,
                     self.norm_eps,
                     self.compute_h_eps,
+                    **_grad_accumulator_kwargs(grad_accumulator),
                 )
             h_pre = h_pre.view(s, b, self.n)
             h_post = h_post.view(s, b, self.n)
@@ -677,13 +708,20 @@ class HyperConnectionModule(MegatronModule):
 
         return x_out, bias_out
 
-    def aggregate(self, x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
+    def aggregate(
+        self,
+        x: Tensor,
+        h_pre: Tensor,
+        out: Optional[Tensor] = None,
+        grad_accumulator: Optional[MHCGradAccumulator] = None,
+    ) -> Tensor:
         """
         Aggregate n-stream to 1-stream.
 
         Args:
             x: [s, b, n*C] - n-stream hidden states
             h_pre: [s, b, n] - aggregation weights
+            grad_accumulator: Optional accumulator for x's gradient (fused path only)
 
         Returns:
             aggregated: [s, b, C] - single stream hidden states
@@ -691,9 +729,10 @@ class HyperConnectionModule(MegatronModule):
         s, b, _ = x.shape
         C = self.hidden_size
         x_streams = x.view(s, b, self.n, C)
+        kwargs = _grad_accumulator_kwargs(grad_accumulator)
         if out is None:
-            return self._h_aggregate_op(x_streams, h_pre)
-        return self._h_aggregate_into_op(x_streams, h_pre, out)
+            return self._h_aggregate_op(x_streams, h_pre, **kwargs)
+        return self._h_aggregate_into_op(x_streams, h_pre, out, **kwargs)
 
     # dynamic=True handles the hybrid mHC variable-shape path (was blanket-disabled)
     @torch.compile
@@ -721,6 +760,21 @@ class HyperConnectionModule(MegatronModule):
             mixed = torch.bmm(h_res_batched.transpose(1, 2), residual_batched)
 
         return mixed.view(s, b, n * C)
+
+    def _new_input_grad_accumulator(self, hidden_states: Tensor) -> Optional[MHCGradAccumulator]:
+        """Accumulator for this forward's input gradient, or None to sum it in BroadcastTensorFused.
+
+        Not used under CUDA graph capture: a captured backward would replay
+        against the accumulator state seen at capture time.
+        """
+        if not (
+            self._accumulate_input_grad
+            and hidden_states.requires_grad
+            and torch.is_grad_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        return MHCGradAccumulator()
 
     def forward(
         self,
@@ -788,16 +842,18 @@ class HyperConnectionModule(MegatronModule):
             residual: [s, b, n*C] - residual view for fused_h_res_h_post_bda
         """
         # Split into 3 views to avoid extra grad accumulations in backward
+        grad_accumulator = self._new_input_grad_accumulator(hidden_states)
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-            hidden_states, self._fused_add_3_op
+            hidden_states, self._fused_add_3_op, grad_accumulator
         )
+        _attach_grad_accumulator(hs_for_residual, grad_accumulator)
 
         # Compute mappings
-        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
+        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, grad_accumulator)
 
         # Aggregate for layer input
         with torch.cuda.nvtx.range("HyperConnection::aggregate"):
-            aggregated = self.aggregate(hs_for_aggregate, h_pre)
+            aggregated = self.aggregate(hs_for_aggregate, h_pre, grad_accumulator=grad_accumulator)
 
         return aggregated, h_res, h_post, hs_for_residual
 
@@ -835,27 +891,38 @@ class HyperConnectionModule(MegatronModule):
         checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn, output_slot=output_slot)
 
         # Split into 3 views to avoid extra grad accumulations in backward
+        grad_accumulator = self._new_input_grad_accumulator(hidden_states)
         hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-            hidden_states, self._fused_add_3_op
+            hidden_states, self._fused_add_3_op, grad_accumulator
         )
+        _attach_grad_accumulator(hs_for_residual, grad_accumulator)
 
-        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings)
+        h_pre, h_post, h_res = self.compute_mappings(hs_for_mappings, grad_accumulator)
 
+        # The recompute runs the same closure, so its backward folds into the same
+        # accumulator.
         def aggregate_function(x, h):
+            if output_slot is None:
+                return self.aggregate(x, h, grad_accumulator=grad_accumulator)
             # Both forward and recompute must populate the graph's captured input address.
             # Read writer per call so each invocation gets a fresh detached view.
             out = output_slot.writer
             if out.dtype == x.dtype:
-                return self.aggregate(x, h, out=out)
+                return self.aggregate(x, h, out=out, grad_accumulator=grad_accumulator)
 
             # FP32 residual streams can feed a lower-precision attention graph.
             # Preserve the aggregation precision and checkpoint the cast/copy too,
             # so recompute restores the captured bytes before attention backward.
-            return out.copy_(self.aggregate(x, h))
+            return out.copy_(self.aggregate(x, h, grad_accumulator=grad_accumulator))
 
-        # Checkpoint aggregate - auto-registers to manager. Without an output slot, pass the
-        # bound aggregate so a caller-supplied checkpoint_fn receives the owner method.
-        aggregate_fn = self.aggregate if output_slot is None else aggregate_function
+        # Checkpoint aggregate - auto-registers to manager. Without an output slot or an
+        # accumulator, pass the bound aggregate so a caller-supplied checkpoint_fn receives
+        # the owner method.
+        aggregate_fn = (
+            self.aggregate
+            if output_slot is None and grad_accumulator is None
+            else aggregate_function
+        )
         aggregated = checkpoint_fn(aggregate_fn, hs_for_aggregate, h_pre)
 
         return aggregated, h_res, h_post, hs_for_residual
@@ -1005,6 +1072,7 @@ class HyperConnectionModule(MegatronModule):
         dropout_prob: float,
         training: bool,
         fused: bool,
+        grad_accumulator: Optional[MHCGradAccumulator] = None,
     ) -> Tensor:
         """
         Compute the residual update for eager execution and checkpoint replay.
@@ -1022,16 +1090,28 @@ class HyperConnectionModule(MegatronModule):
             dropout_prob: Dropout probability
             training: Whether in training mode
             fused: Whether to use fused BDA implementation
+            grad_accumulator: Accumulator for the residual's gradient (fused path only).
+                Defaults to the one carried by ``original_residual``; checkpoint replay
+                passes it explicitly because the recompute receives detached inputs.
 
         Returns:
             output: [s, b, n*C] - final output
         """
         if dropout_prob == 0.0 or not training:
+            if grad_accumulator is None:
+                grad_accumulator = _get_grad_accumulator(original_residual)
             s, b, _ = original_residual.shape
             n = self.n
             C = self.hidden_size
             orig_reshaped = original_residual.view(s, b, n, C)
-            output = self._h_post_bda_op(h_res, orig_reshaped, h_post, x, bias)
+            output = self._h_post_bda_op(
+                h_res,
+                orig_reshaped,
+                h_post,
+                x,
+                bias,
+                **_grad_accumulator_kwargs(grad_accumulator),
+            )
             return output.view(s, b, n * C)
 
         from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
@@ -1085,14 +1165,23 @@ class HyperConnectionModule(MegatronModule):
         checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn)
 
         x, bias = layer_output_with_bias
+        # Read before checkpointing: the recompute receives detached inputs.
+        write_kwargs = _grad_accumulator_kwargs(_get_grad_accumulator(original_residual))
         return checkpoint_fn(
-            partial(self._compute_write, dropout_prob=dropout_prob, training=training, fused=fused),
+            partial(
+                self._compute_write,
+                dropout_prob=dropout_prob,
+                training=training,
+                fused=fused,
+                **write_kwargs,
+            ),
             h_res,
             original_residual,
             h_post,
             x,
             bias,
         )
+
 
 
 @dataclass(frozen=True)
