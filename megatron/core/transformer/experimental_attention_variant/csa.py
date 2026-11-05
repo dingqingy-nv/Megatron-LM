@@ -3988,6 +3988,10 @@ class CompressedSparseAttention(MegatronModule):
                 indexer_layout,
                 q_padding_mask,
             )
+            # The fused Function masks the padded rows of indexer_topk_rank_major and
+            # compact_indexer_predict in place with a Triton kernel, which autograd's
+            # version counter does not see. Both are this call's own intermediates: do
+            # not save them for backward or read them after this call.
             if overlap_cp_backward:
                 output, indexer_loss = FusedCSAIndexerSparseAttnFromTopkFunc.apply(
                     *indexer_loss_args,

@@ -309,7 +309,9 @@ def prepare_sparse_loss_rows_(
     plus ``topk_indices[pad] = -1`` and ``predict[pad] = 0``, in one launch. The
     LSE matches ``torch.logaddexp`` bitwise, and only padded rows of the index and
     predict tensors are written, so the masks cost a mask read when no row is
-    padded. The mask is read on the device, so the call is CUDA-graph safe.
+    padded. The mask is read on the device, so the call is CUDA-graph safe. The
+    Triton writes do not bump the autograd version counters of ``topk_indices``
+    and ``predict``, so pass only tensors that nothing has saved for backward.
 
     Args:
         lse: ``(rows, heads)`` attention LSE without the sink.
