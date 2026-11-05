@@ -938,7 +938,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             boundary_rows = 0
             if boundary_kv_compressed is not None:
                 boundary_rows = boundary_kv_compressed.shape[0]
-                kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
+                kv_projection_input = cp_utils.cat_rows(boundary_kv_compressed, kv_compressed)
             else:
                 kv_projection_input = kv_compressed
 
