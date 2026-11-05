@@ -3400,7 +3400,11 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             saved_grad_q_indexer = ig["d_index_q"].view(total_q, idx_nh, idx_hd)
             saved_grad_k_indexer = ig["d_index_k"].view(total_comp, idx_hd)
             saved_grad_weights = ig["d_weights"].view(total_q, idx_nh)
-            if q_padding_mask is not None:
+            # With the compact predict, padded rows reach IndexerBackward with
+            # every top-k slot at -1 and a zero predict, so their grad signal is
+            # zero and the kernel writes zero dQ/dW rows; zeroing them again is a
+            # full pass over dQ. The recomputed-predict and dense paths keep it.
+            if q_padding_mask is not None and not (sparse_loss and compact_predict is not None):
                 saved_grad_q_indexer[q_padding_mask] = 0
                 saved_grad_weights[q_padding_mask] = 0
         else:
