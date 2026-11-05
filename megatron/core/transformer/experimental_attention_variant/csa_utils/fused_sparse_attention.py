@@ -1317,6 +1317,10 @@ def _compact_flat_topk_idxs(global_idxs: Tensor) -> Tuple[Tensor, Tensor]:
 
     wrapper = None
     if global_idxs.is_cuda:
+        # One Triton pass, row-parallel and coalesced, with Compactify's exact output.
+        compacted = thd_indexer_kernels.compact_valid_indices(global_idxs)
+        if compacted is not None:
+            return compacted
         try:
             _ensure_dsa_namespace()
         except ImportError:
