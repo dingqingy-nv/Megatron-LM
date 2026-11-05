@@ -3,7 +3,9 @@
 
 ``x[..., None, :]`` broadcast against ``[..., n, C]`` sends PyTorch's elementwise kernels
 down their non-vectorized path. These autograd functions write the n streams from a single
-read of ``x`` with a Triton kernel; their backward is the reduction autograd would run.
+read of ``x`` with a Triton kernel. Their backward is the sum over the streams that autograd
+would compute, also as a Triton kernel: PyTorch's reduction over the stream dimension runs
+at about a third of copy bandwidth.
 """
 
 from __future__ import annotations
@@ -45,6 +47,32 @@ if _TRITON_AVAILABLE:
                 out = x
             tl.store(OUT + offsets, out, mask=mask)
 
+    @triton.jit
+    def _stream_sum_kernel(G, OUT, row_numel, n_streams, BLOCK: tl.constexpr):
+        """``OUT[row, :] = sum_i G[row, i, :]``, in fp32 in stream order, rounded once."""
+        row = tl.program_id(0).to(tl.int64)
+        cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask = cols < row_numel
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for i in range(n_streams):
+            g = tl.load(G + (row * n_streams + i) * row_numel + cols, mask=mask)
+            acc += g.to(tl.float32)
+        tl.store(OUT + row * row_numel + cols, acc.to(OUT.dtype.element_ty), mask=mask)
+
+
+def _stream_sum(grad: Tensor) -> Tensor:
+    """``grad.sum(dim=-2)`` for ``grad`` of shape ``[..., n, C]``."""
+    if not _use_kernel(grad):
+        return grad.sum(dim=-2)
+    grad = grad.contiguous()
+    n, row_numel = grad.shape[-2], grad.shape[-1]
+    out = torch.empty((*grad.shape[:-2], row_numel), dtype=grad.dtype, device=grad.device)
+    rows = out.numel() // row_numel if row_numel > 0 else 0
+    if out.numel() > 0:
+        grid = (rows, triton.cdiv(row_numel, _BLOCK))
+        _stream_sum_kernel[grid](grad, out, row_numel, n, BLOCK=_BLOCK)
+    return out
+
 
 def _launch(x: Tensor, n: int, y: Tensor | None) -> Tensor:
     shape = (*x.shape[:-1], n, x.shape[-1])
@@ -66,7 +94,7 @@ class _StreamExpand(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         # What autograd's expand backward computes: the sum over the streams.
-        return grad.sum(dim=-2), None
+        return _stream_sum(grad), None
 
 
 class _StreamBroadcastAdd(torch.autograd.Function):
@@ -76,7 +104,7 @@ class _StreamBroadcastAdd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        grad_x = grad.sum(dim=-2) if ctx.needs_input_grad[0] else None
+        grad_x = _stream_sum(grad) if ctx.needs_input_grad[0] else None
         return grad_x, grad
 
 
