@@ -19,6 +19,9 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.quantization.indexer_quantization import HAVE_TE_MXFP8, HAVE_TRITON
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.experimental_attention_variant import (
+    deepseek_v4_hybrid_attention as dsv4_attention_module,
+)
 from megatron.core.transformer.experimental_attention_variant.dsa import (
     DSAIndexerLossAutoScaler,
     DSAIndexerLossLoggingHelper,
@@ -950,6 +953,80 @@ class TestDSv4HybridAttentionTHDCP:
                 f"layer={layer_number}:dsa={use_fused_kernels}:"
                 f"rope={apply_rope_fusion}:param_grad:{name}",
             )
+
+        del cp_attn, ref_attn, full_hidden, local_hidden, ref_hidden, local_out, ref_out, grad
+        _clear_cuda_test_state()
+
+    @pytest.mark.parametrize("disabled", [False, True], ids=["fused_q_norm_rope", "disabled"])
+    def test_thd_cp_fused_q_norm_rope_switch_matches_full_reference(self, disabled, monkeypatch):
+        """The THD CP query path runs fused_q_norm_rope unless DSV4_DISABLE_FUSED_Q_NORM_ROPE=1,
+        and either path matches the full-sequence THD reference."""
+        if disabled:
+            monkeypatch.setenv("DSV4_DISABLE_FUSED_Q_NORM_ROPE", "1")
+        else:
+            monkeypatch.delenv("DSV4_DISABLE_FUSED_Q_NORM_ROPE", raising=False)
+        fused_calls = []
+        fused_q_norm_rope = dsv4_attention_module.fused_q_norm_rope
+
+        def _counting_fused_q_norm_rope(*args, **kwargs):
+            fused_calls.append(args[0].shape)
+            return fused_q_norm_rope(*args, **kwargs)
+
+        monkeypatch.setattr(
+            dsv4_attention_module, "fused_q_norm_rope", _counting_fused_q_norm_rope
+        )
+
+        layer_number = 1
+        packed, padded_tokens, local_idx = _make_ragged_cp_case(self.cp_size, self.cp_rank)
+        torch.manual_seed(_SEED + layer_number)
+        model_parallel_cuda_manual_seed(_SEED + layer_number)
+        use_fused_kernels = self.fused_kernels_available
+        config_cp = _make_dsv4_cp_config(
+            context_parallel_size=self.cp_size, use_fused_kernels=use_fused_kernels
+        )
+        config_ref = _make_dsv4_cp_config(
+            context_parallel_size=1, use_fused_kernels=use_fused_kernels
+        )
+        cp_attn = _build_attention(
+            config_cp, layer_number=layer_number, pg_collection=self.pg
+        ).cuda()
+        ref_attn = _build_attention(
+            config_ref, layer_number=layer_number, pg_collection=self.ref_pg
+        ).cuda()
+        _copy_module_parameters(cp_attn, ref_attn)
+
+        full_hidden = torch.randn(
+            padded_tokens, 1, config_cp.hidden_size, dtype=torch.bfloat16, device='cuda'
+        )
+        local_hidden = full_hidden.index_select(0, local_idx).detach().clone().requires_grad_(True)
+        ref_hidden = full_hidden.detach().clone().requires_grad_(True)
+        local_out, _ = cp_attn(
+            hidden_states=local_hidden, attention_mask=None, packed_seq_params=packed
+        )
+        ref_out, _ = ref_attn(
+            hidden_states=ref_hidden, attention_mask=None, packed_seq_params=packed
+        )
+        # Only the CP layer takes the fused path; the CP1 reference never does.
+        assert len(fused_calls) == (0 if disabled else 1), fused_calls
+        label = f"fused_q_norm_rope={not disabled}"
+        _assert_cp_tensor_match(
+            local_out.detach(), ref_out.detach().index_select(0, local_idx), f"{label}:output"
+        )
+
+        grad = torch.randn_like(ref_out)
+        local_out.backward(grad.index_select(0, local_idx))
+        ref_out.backward(grad)
+        _assert_cp_tensor_match(
+            local_hidden.grad.detach(),
+            ref_hidden.grad.index_select(0, local_idx),
+            f"{label}:hidden_grad",
+        )
+        ref_params = dict(ref_attn.named_parameters())
+        for name, param in cp_attn.named_parameters():
+            assert param.grad is not None, f"Missing CP grad for {name}"
+            grad_sum = param.grad.detach().clone()
+            dist.all_reduce(grad_sum, group=self.pg.cp)
+            _assert_cp_tensor_match(grad_sum, ref_params[name].grad, f"{label}:param_grad:{name}")
 
         del cp_attn, ref_attn, full_hidden, local_hidden, ref_hidden, local_out, ref_out, grad
         _clear_cuda_test_state()

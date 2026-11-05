@@ -17,6 +17,8 @@ small kernel, and kept for the backward.
 
 from __future__ import annotations
 
+import os
+
 import torch
 from torch import Tensor
 
@@ -178,6 +180,11 @@ if _TRITON_AVAILABLE:
             tl.store(OUT + row + cols, dx.to(OUT.dtype.element_ty), mask=cols < NOPE_DIM)
             tl.store(OUT + row + even, (rstd * gy1 - x1 * coef).to(OUT.dtype.element_ty))
             tl.store(OUT + row + even + 1, (rstd * gy2 - x2 * coef).to(OUT.dtype.element_ty))
+
+
+def fused_q_norm_rope_disabled() -> bool:
+    """Whether DSV4_DISABLE_FUSED_Q_NORM_ROPE=1 turns the fusion off (the unfused path runs)."""
+    return os.getenv("DSV4_DISABLE_FUSED_Q_NORM_ROPE", "0").lower() in ("1", "true", "yes", "on")
 
 
 def fused_q_norm_rope_supported(head_dim: int, emb_dim: int) -> bool:
