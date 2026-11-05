@@ -104,6 +104,65 @@ if _TRITON_AVAILABLE:
         )
         tl.store(topk_length + row, tl.sum(valid.to(tl.int32), axis=0))
 
+    @triton.jit
+    def _dsv4_compact_valid_indices_kernel(
+        indices, compact_indices, valid_length, cols, BLOCK_COLS: tl.constexpr
+    ):
+        """Pack one row's valid (>= 0) ids into a prefix, in order; fill the tail with -1."""
+        row = tl.program_id(0)
+        row_start = row.to(tl.int64) * cols
+        offsets = tl.arange(0, BLOCK_COLS)
+        in_row = offsets < cols
+        values = tl.load(indices + row_start + offsets, mask=in_row, other=-1)
+        valid = values >= 0
+        count = tl.sum(valid.to(tl.int32), axis=0)
+        if count == cols:
+            # A row of only valid ids, the common case, is a contiguous copy.
+            tl.store(compact_indices + row_start + offsets, values, mask=in_row)
+        else:
+            destinations = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+            tl.store(compact_indices + row_start + destinations, values, mask=valid)
+            minus_one = tl.full((BLOCK_COLS,), -1, dtype=values.dtype)
+            tl.store(
+                compact_indices + row_start + offsets, minus_one, mask=in_row & (offsets >= count)
+            )
+        tl.store(valid_length + row, count)
+
+
+def compact_valid_indices(indices: Tensor) -> tuple[Tensor, Tensor] | None:
+    """Row-wise stable compaction of int32 ids: ``(compact_indices, valid_length)``.
+
+    Valid (``>= 0``) ids keep their order in a per-row prefix and the tail is
+    ``-1``, which is exactly what cuDNN's Compactify returns. Returns None when
+    the input is outside this kernel's contract, so the caller keeps cuDNN.
+    """
+    if not (
+        _TRITON_AVAILABLE
+        and indices.is_cuda
+        and indices.ndim == 2
+        and indices.dtype == torch.int32
+        and indices.is_contiguous()
+        and 0 < indices.shape[1]
+        and triton.next_power_of_2(indices.shape[1]) <= 8192
+    ):
+        return None
+    rows, cols = indices.shape
+    compact_indices = torch.empty_like(indices)
+    valid_length = torch.empty((rows,), dtype=torch.int32, device=indices.device)
+    if rows == 0:
+        return compact_indices, valid_length
+    block_cols = max(16, triton.next_power_of_2(cols))
+    with torch.cuda.device(indices.device):
+        _dsv4_compact_valid_indices_kernel[(rows,)](
+            indices,
+            compact_indices,
+            valid_length,
+            cols,
+            BLOCK_COLS=block_cols,
+            num_warps=8 if block_cols >= 1024 else 4,
+        )
+    return compact_indices, valid_length
+
 
 def _build_seq_lens_fallback(
     cu_seqlens_q: Tensor,

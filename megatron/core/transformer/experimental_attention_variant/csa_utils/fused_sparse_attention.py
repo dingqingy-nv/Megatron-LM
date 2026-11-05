@@ -1424,6 +1424,10 @@ def _compact_flat_topk_idxs(global_idxs: Tensor) -> Tuple[Tensor, Tensor]:
         raise ValueError(f"global_idxs must be 2-D (rows, topk), got {tuple(global_idxs.shape)}")
 
     if global_idxs.is_cuda:
+        # One Triton pass, row-parallel and coalesced, with Compactify's exact output.
+        compacted = thd_indexer_kernels.compact_valid_indices(global_idxs)
+        if compacted is not None:
+            return compacted
         _ensure_dsa_namespace()
         res = _DSA.compactify_wrapper(global_idxs)
         compact_idxs, topk_length = res["indices"], res["topk_length"]

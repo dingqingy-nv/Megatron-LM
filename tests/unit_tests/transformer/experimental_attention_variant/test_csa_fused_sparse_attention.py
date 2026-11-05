@@ -246,13 +246,14 @@ class TestBuildFlatTopkIdxs:
         """Combined coverage for the CUDA compact path (sub-blocks
         self-label on failure):
 
-        * (a) Dispatch + plumbing (mocked compactify): the wrapper is
-              called exactly once, with the already-globalised
-              ``(sq*b, total_topk)`` int32 tensor as input, and its
-              returned ``(indices, topk_length)`` flow back verbatim.
-        * (b) End-to-end parity (real cuDNN, skipped without it): the
-              cuDNN ``compactify`` kernel produces the same ``(flat,
-              length)`` pair as the pure-PyTorch CPU fallback.
+        * (a) Dispatch + plumbing (mocked compactify, Triton compaction
+              declined): the wrapper is called exactly once, with the
+              already-globalised ``(sq*b, total_topk)`` int32 tensor as
+              input, and its returned ``(indices, topk_length)`` flow back
+              verbatim.
+        * (b) End-to-end parity: the Triton compaction, and the real cuDNN
+              ``compactify`` kernel (skipped without it), produce the same
+              ``(flat, length)`` pair as the pure-PyTorch CPU fallback.
         """
         # ---- (a) dispatch via mocked compactify --------------------------
         b, sq, topk = 2, 3, 4
@@ -270,7 +271,8 @@ class TestBuildFlatTopkIdxs:
         fake_dsa.compactify_wrapper.side_effect = fake_compactify
         dk._DSA = fake_dsa
 
-        flat, length = build_flat_topk_idxs(local, batch_size=b, compact=True)
+        with patch.object(dk.thd_indexer_kernels, "compact_valid_indices", return_value=None):
+            flat, length = build_flat_topk_idxs(local, batch_size=b, compact=True)
         fake_dsa.compactify_wrapper.assert_called_once()
         kernel_input = captured['input']
         assert kernel_input.shape == (sq * b, topk), "(a) wrapper input shape"
@@ -284,16 +286,7 @@ class TestBuildFlatTopkIdxs:
         assert length is topk_length, "(a) returned length is not the kernel output"
 
         # ---- (b) real-kernel parity vs CPU fallback ----------------------
-        # Skipped when cuDNN is not installed; reset state so the real
-        # _DSA import happens on the next call inside build_flat_topk_idxs.
-        try:
-            cudnn = pytest.importorskip("cudnn")
-        except pytest.skip.Exception:
-            return  # already passed (a); skip the parity sub-block silently
-        if not hasattr(cudnn, 'DSA'):
-            return
-        dk._DSA = None  # force real lazy-import
-
+        dk._DSA = None
         b2, sq2 = 4, 5
         local_a = _make_local_idxs(b2, sq2, 6, with_invalid=True)
         local_b = _make_local_idxs(b2, sq2, 4, with_invalid=False) + 200
@@ -302,6 +295,25 @@ class TestBuildFlatTopkIdxs:
         flat_cuda, len_cuda = build_flat_topk_idxs(
             local_a.cuda(), local_b.cuda(), batch_size=b2, compact=True
         )
+        assert torch.equal(
+            flat_cpu, flat_cuda.cpu()
+        ), "(b) flat tensor differs between CPU fallback and Triton kernel"
+        assert torch.equal(
+            len_cpu, len_cuda.cpu()
+        ), "(b) length tensor differs between CPU fallback and Triton kernel"
+
+        # Skipped when cuDNN is not installed; the real _DSA import happens
+        # on the next call inside build_flat_topk_idxs.
+        try:
+            cudnn = pytest.importorskip("cudnn")
+        except pytest.skip.Exception:
+            return  # already passed (a); skip the parity sub-block silently
+        if not hasattr(cudnn, 'DSA'):
+            return
+        with patch.object(dk.thd_indexer_kernels, "compact_valid_indices", return_value=None):
+            flat_cuda, len_cuda = build_flat_topk_idxs(
+                local_a.cuda(), local_b.cuda(), batch_size=b2, compact=True
+            )
         assert torch.equal(
             flat_cpu, flat_cuda.cpu()
         ), "(b) flat tensor differs between CPU fallback and cuDNN kernel"
