@@ -14,6 +14,7 @@ Four fused operations:
   - proj_rms_compute_h:  fused projection + RMS normalization + compute_h
 """
 
+import inspect
 import logging
 import math
 import os
@@ -661,15 +662,115 @@ if _TRITON_AVAILABLE:
                 mask=mask_2d,
             )
 
-    @triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
-            for bc in (64, 128, 256, 512)
-            for bs in (1, 2, 4, 8)
-            for nw in (2, 4, 8)
-        ],
-        key=["C", "N"],
-    )
+    # -- H_post BDA backward: g_hp / g_hr dot products -----------------------
+    #
+    # Every BLOCK_C step reduces N + N*N row dot products sum_c a[s, c] * b[s, c]. Each thread first
+    # folds the 8 consecutive columns it owns, then a cross-lane tl.sum combines the partials.
+    # Triton 3.7 emitted the per-thread fold as one mul.f32 plus seven fma.rn.f32.bf16 (SASS FHFMA:
+    # bf16 multiplicands, fp32 accumulator). Triton 3.8 lowers the identical TTGIR to bf16->fp32
+    # converts, scalar multiplies and packed f32x2 adds, so nothing is fused: on Rubin (sm_107) at
+    # sb=4096, C=7168, N=4 the kernel went from 48.3 us to >= 80 us for every autotune config.
+    # _hpb_rowdot writes the per-thread fold out with tl.split + tl.fma in the same column order,
+    # which restores fma.rn.f32.bf16 on Triton 3.8 (48.2 us) and leaves Triton 3.7 at 48.3 us.
+    # bf16 x bf16 products are exact in fp32, so the result is bitwise equal to Triton 3.7's.
+
+    def _triton_config_supports_maxnreg() -> bool:
+        """Whether triton.Config takes ``maxnreg`` (the PTX .maxnreg cap; CUDA only)."""
+        if torch.version.hip is not None:
+            return False
+        try:
+            return "maxnreg" in inspect.signature(triton.Config).parameters
+        except (TypeError, ValueError):
+            return False
+
+    _TRITON_HAS_MAXNREG = _triton_config_supports_maxnreg()
+    _HPB_FMA_CHAIN = all(hasattr(tl, name) for name in ("fma", "reshape", "split"))
+
+    if _HPB_FMA_CHAIN:
+
+        @triton.jit
+        def _hpb_split8(x, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr):
+            """Split [BLOCK_S, BLOCK_C] into 8 [BLOCK_S, BLOCK_C // 8] tiles; tile k holds columns
+            8 * g + k. The reshape writes column 8 * g + 4 * p + 2 * q + r as (g, p, q, r), and each
+            tl.split peels the trailing size-2 axis (r, then q, then p)."""
+            x = tl.reshape(x, (BLOCK_S, BLOCK_C // 8, 2, 2, 2))
+            x_r0, x_r1 = tl.split(x)
+            x_r0q0, x_r0q1 = tl.split(x_r0)
+            x_r1q0, x_r1q1 = tl.split(x_r1)
+            x0, x4 = tl.split(x_r0q0)
+            x2, x6 = tl.split(x_r0q1)
+            x1, x5 = tl.split(x_r1q0)
+            x3, x7 = tl.split(x_r1q1)
+            return x0, x1, x2, x3, x4, x5, x6, x7
+
+        @triton.jit
+        def _hpb_rowdot(a, b, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr):
+            """Row-wise sum_c a[s, c] * b[s, c] in fp32 with an explicit FMA chain per 8 columns.
+
+            Correct for any layout and any BLOCK_C divisible by 8; it matches Triton 3.7's
+            summation order (and so its bits) when each thread owns 8 consecutive columns.
+            """
+            a0, a1, a2, a3, a4, a5, a6, a7 = _hpb_split8(a, BLOCK_S, BLOCK_C)
+            b0, b1, b2, b3, b4, b5, b6, b7 = _hpb_split8(b, BLOCK_S, BLOCK_C)
+            acc = a0.to(tl.float32) * b0.to(tl.float32)
+            acc = tl.fma(a1.to(tl.float32), b1.to(tl.float32), acc)
+            acc = tl.fma(a2.to(tl.float32), b2.to(tl.float32), acc)
+            acc = tl.fma(a3.to(tl.float32), b3.to(tl.float32), acc)
+            acc = tl.fma(a4.to(tl.float32), b4.to(tl.float32), acc)
+            acc = tl.fma(a5.to(tl.float32), b5.to(tl.float32), acc)
+            acc = tl.fma(a6.to(tl.float32), b6.to(tl.float32), acc)
+            acc = tl.fma(a7.to(tl.float32), b7.to(tl.float32), acc)
+            return tl.sum(acc, axis=1)
+
+    else:
+
+        @triton.jit
+        def _hpb_rowdot(a, b, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr):
+            """Row-wise sum_c a[s, c] * b[s, c] in fp32 (Tritons without tl.split / tl.fma)."""
+            return tl.sum(a.to(tl.float32) * b.to(tl.float32), axis=1)
+
+    def _hpb_bwd_g_hp_hr_configs():
+        """Autotune space for _triton_hpb_bwd_g_hp_hr_kernel.
+
+        With the FMA chain, tiles smaller than the CTA's thread footprint
+        (BLOCK_S * BLOCK_C < 8 * 32 * num_warps) are dropped: their layouts replicate rows across
+        threads, the per-thread split then needs layout conversions, and on Rubin they ran 3-7x
+        slower (C=7168, N=4: C128_S2_w2 484 us, C256_S2_w4 329 us vs 48-80 us). When
+        triton.Config supports maxnreg, each config also gets a maxnreg=96 twin; the FMA chain
+        needs that cap for its best time (C256_S2_w2: 64.3 us uncapped, 48.2 us capped).
+        """
+        configs = []
+        for bc in (64, 128, 256, 512):
+            for bs in (1, 2, 4, 8):
+                for nw in (2, 4, 8):
+                    if _HPB_FMA_CHAIN and bs * bc < 8 * 32 * nw:
+                        continue
+                    meta = {"BLOCK_C": bc, "BLOCK_S": bs}
+                    configs.append(triton.Config(meta, num_warps=nw))
+                    if _HPB_FMA_CHAIN and _TRITON_HAS_MAXNREG:
+                        configs.append(triton.Config(meta, num_warps=nw, maxnreg=96))
+        return configs
+
+    # Pinned launch configs, keyed by (device capability, dtype, C, N). DSv4 Pro training shape on
+    # Rubin: 48.2 us on Triton 3.8 and 48.3 us on Triton 3.7 at sb=4096, bitwise equal across both;
+    # pinning also avoids an autotune pick that only wins within benchmark noise. Needs maxnreg,
+    # without which this config is 64-75 us.
+    _HPB_BWD_G_HP_HR_PINNED = {
+        ((10, 7), torch.bfloat16, 7168, 4): {
+            "BLOCK_C": 256,
+            "BLOCK_S": 2,
+            "num_warps": 2,
+            "num_stages": 3,
+            "maxnreg": 96,
+        }
+    }
+
+    def _hpb_bwd_g_hp_hr_pinned_config(device, dtype, C, n):
+        if not (_HPB_FMA_CHAIN and _TRITON_HAS_MAXNREG):
+            return None
+        capability = torch.cuda.get_device_capability(device)
+        return _HPB_BWD_G_HP_HR_PINNED.get((capability, dtype, C, n))
+
     @triton.jit
     def _triton_hpb_bwd_g_hp_hr_kernel(
         go_ptr,
@@ -707,20 +808,21 @@ if _TRITON_AVAILABLE:
             mask_c = offs_c < C
             mask_2d = mask_s[:, None] & mask_c[None, :]
 
-            x_tile = tl.load(
-                x_ptr + offs_s[:, None] * C + offs_c[None, :], mask=mask_2d, other=0.0
-            ).to(tl.float32)
+            # Operands stay in their load dtype; _hpb_rowdot upcasts them at the multiply-add.
+            x_tile = tl.load(x_ptr + offs_s[:, None] * C + offs_c[None, :], mask=mask_2d, other=0.0)
             if HAS_BIAS:
                 bias_tile = tl.load(bias_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
-                x_tile += bias_tile[None, :]
+                x_val = x_tile.to(tl.float32) + bias_tile[None, :]
+            else:
+                x_val = x_tile
 
             for i in tl.static_range(N):
                 go_i = tl.load(
                     go_ptr + offs_s[:, None] * stride_go_s + i * stride_go_n + offs_c[None, :],
                     mask=mask_2d,
                     other=0.0,
-                ).to(tl.float32)
-                dot_hp = tl.sum(go_i * x_tile, axis=1)
+                )
+                dot_hp = _hpb_rowdot(go_i, x_val, BLOCK_S, BLOCK_C)
                 g_hp_acc += tl.where(
                     tl.arange(0, N)[None, :] == i,
                     dot_hp[:, None],
@@ -734,8 +836,8 @@ if _TRITON_AVAILABLE:
                         + offs_c[None, :],
                         mask=mask_2d,
                         other=0.0,
-                    ).to(tl.float32)
-                    dot_hr = tl.sum(go_i * orig_j, axis=1)
+                    )
+                    dot_hr = _hpb_rowdot(go_i, orig_j, BLOCK_S, BLOCK_C)
                     g_hr_acc += tl.where(
                         tl.arange(0, N * N)[None, :] == j * N + i,
                         dot_hr[:, None],
@@ -760,6 +862,12 @@ if _TRITON_AVAILABLE:
                     val.to(g_hr_ptr.dtype.element_ty),
                     mask=mask_s,
                 )
+
+    # Shapes without a pinned config autotune. The JIT kernel keeps its name, so profiles still show
+    # _triton_hpb_bwd_g_hp_hr_kernel on both paths.
+    _triton_hpb_bwd_g_hp_hr_autotuned = triton.autotune(
+        configs=_hpb_bwd_g_hp_hr_configs(), key=["C", "N"]
+    )(_triton_hpb_bwd_g_hp_hr_kernel)
 
     def _triton_h_post_bda_bwd(
         grad_output: Tensor,
@@ -805,8 +913,7 @@ if _TRITON_AVAILABLE:
             g_res.stride(2),
         )
 
-        grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
-        _triton_hpb_bwd_g_hp_hr_kernel[grid_b](
+        g_hp_hr_args = (
             go_flat,
             orig_flat,
             x_flat,
@@ -825,8 +932,15 @@ if _TRITON_AVAILABLE:
             g_hr.stride(0),
             g_hr.stride(1),
             g_hr.stride(2),
-            HAS_BIAS=(bias is not None),
         )
+        pinned = _hpb_bwd_g_hp_hr_pinned_config(dev, go_flat.dtype, C, n)
+        if pinned is not None:
+            _triton_hpb_bwd_g_hp_hr_kernel[(triton.cdiv(sb, pinned["BLOCK_S"]),)](
+                *g_hp_hr_args, HAS_BIAS=(bias is not None), **pinned
+            )
+        else:
+            grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
+            _triton_hpb_bwd_g_hp_hr_autotuned[grid_b](*g_hp_hr_args, HAS_BIAS=(bias is not None))
 
         g_bias = g_x.sum(dim=0).to(dtype=bias.dtype) if bias is not None else None
         return (
