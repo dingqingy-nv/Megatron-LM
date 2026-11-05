@@ -705,6 +705,15 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                             device=torch.cuda.current_device(),
                             requires_grad=False,
                         )
+                elif getattr(weight, "zero_tensor_dummy_wgrad", False):
+                    # A ZeroTensor has no storage, so when autograd sums the dummies of a
+                    # weight used more than once in one backward pass (the output layer
+                    # with MTP), the add costs nothing. The DDP hook skips ZeroTensor grads.
+                    grad_weight = torch._efficientzerotensor(
+                        weight.main_grad.shape,
+                        dtype=input.dtype,
+                        device=torch.cuda.current_device(),
+                    )
                 else:
                     if HAVE_TE:
                         grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), input.dtype)
