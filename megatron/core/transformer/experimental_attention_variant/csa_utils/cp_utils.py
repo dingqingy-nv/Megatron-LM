@@ -546,6 +546,8 @@ def compute_cp_indexer_topk(
         precision=precision,
         deterministic=deterministic,
         return_softmax=return_softmax,
+        # Only the indices and softmax are used below; skip the valid-count glue.
+        return_topk_length=False,
     )
     compact_predict = None
     if return_softmax:
