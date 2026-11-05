@@ -23,6 +23,7 @@ from megatron.core.tensor_parallel.mappings import (
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
+    indexer_qpath_kernels,
     thd_layout_kernels,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.aligned_hca import (
@@ -3238,19 +3239,34 @@ class CompressedSparseAttention(MegatronModule):
                     q_indexer_cp = q_indexer_cp.reshape(
                         l_local, indexer.index_n_heads, indexer.index_head_dim
                     )
+                    q_nope_dim = indexer.index_head_dim - indexer.qk_pos_emb_head_dim
                     if self.config.apply_rope_fusion:
                         rotary_pos_cos, rotary_pos_sin = indexer.rotary_pos_emb.get_cached_cos_sin(
                             max_seqlen_q, dtype=q_indexer_cp.dtype, packed_seq=True, mscale=1.0
                         )
-                        q_indexer_cp = cp_utils.apply_thd_cp_local_rope_fused(
-                            q_indexer_cp,
-                            rotary_pos_cos,
-                            rotary_pos_sin,
-                            indexer.index_head_dim - indexer.qk_pos_emb_head_dim,
-                            indexer.qk_pos_emb_head_dim,
-                            cu_seqlens,
-                            global_start,
-                        )
+                        if indexer_qpath_kernels.thd_cp_local_rope_hadamard_supported(
+                            q_indexer_cp, q_nope_dim, indexer.qk_pos_emb_head_dim
+                        ):
+                            # RoPE and the Hadamard rotation in one pass each way,
+                            # bitwise equal to the two kernels below.
+                            q_indexer_cp = indexer_qpath_kernels.thd_cp_local_rope_hadamard(
+                                q_indexer_cp,
+                                rotary_pos_cos,
+                                rotary_pos_sin,
+                                cu_seqlens,
+                                global_start,
+                            )
+                        else:
+                            q_indexer_cp = cp_utils.apply_thd_cp_local_rope_fused(
+                                q_indexer_cp,
+                                rotary_pos_cos,
+                                rotary_pos_sin,
+                                q_nope_dim,
+                                indexer.qk_pos_emb_head_dim,
+                                cu_seqlens,
+                                global_start,
+                            )
+                            q_indexer_cp = rotate_activation(q_indexer_cp)
                     else:
                         rope_result = indexer.rotary_pos_emb(max_seqlen_q, packed_seq=True)
                         rotary_pos_emb = (
@@ -3259,13 +3275,13 @@ class CompressedSparseAttention(MegatronModule):
                         q_indexer_cp = cp_utils.apply_thd_cp_local_rope_unfused(
                             q_indexer_cp,
                             rotary_pos_emb,
-                            indexer.index_head_dim - indexer.qk_pos_emb_head_dim,
+                            q_nope_dim,
                             indexer.qk_pos_emb_head_dim,
                             cu_seqlens,
                             global_start,
                             self.config,
                         )
-                    q_indexer_cp = rotate_activation(q_indexer_cp)
+                        q_indexer_cp = rotate_activation(q_indexer_cp)
                 weights_indexer_cp, _ = indexer.linear_weights_proj(indexer_x)
                 weights_indexer_cp = weights_indexer_cp.squeeze(1) * (indexer.index_n_heads**-0.5)
                 nvtx_range_pop("dsv4_cp_indexer_q_weights")
