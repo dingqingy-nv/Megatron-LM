@@ -23,7 +23,7 @@ except ImportError:
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 
-from . import thd_layout_kernels
+from . import thd_indexer_kernels, thd_layout_kernels
 from .fused_sparse_attention import (
     FUSED_INDEXER_MAX_SAFE_ROWS,
     THDCompactIndexerWorkspace,
@@ -449,6 +449,24 @@ def pack_cp_compact_indexer_k(
 ) -> torch.Tensor:
     """Insert zero-valued, causally invisible K rows for compact THD."""
     return pack_thd_compact_k(k_indexer_seq_major, source_row_map)
+
+
+def pack_cp_compact_indexer_k_from_rank_major(
+    k_indexer_rank_major: torch.Tensor, seq_to_rank_row: torch.Tensor, source_row_map: torch.Tensor
+) -> torch.Tensor:
+    """Compact-THD indexer K gathered in one pass from the rank-major all-gather buffer.
+
+    Bitwise equal to packing the sequence-major rows
+    ``k_indexer_rank_major[seq_to_rank_row.clamp_min(0)]`` with
+    :func:`pack_cp_compact_indexer_k`, without materializing them.
+    """
+    packed = thd_indexer_kernels.pack_compact_k_from_rank_major(
+        k_indexer_rank_major, seq_to_rank_row, source_row_map
+    )
+    if packed is not None:
+        return packed
+    k_indexer_seq_major = torch.index_select(k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0))
+    return pack_cp_compact_indexer_k(k_indexer_seq_major, source_row_map)
 
 
 def cp_indexer_topk_max_seqlens(max_seqlen_q: int, local_rows: int, ratio: int) -> Tuple[int, int]:
