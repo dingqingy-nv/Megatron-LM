@@ -1570,6 +1570,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         inp = inp.view(-1, inp_shape[-1])
         grad_output = grad_output.view(-1, grad_shape[-1])
 
+        wgrad_added_to_main_grad = False
         if (
             te_general_gemm is not None
             and ctx.router_dtype == torch.float32
@@ -1602,6 +1603,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
                 # DDP hook skips, instead of a BF16 gradient it adds into main_grad.
                 add_halves_(weight.main_grad, grad_weight_pair)
                 weight.grad_added_to_main_grad = True
+                wgrad_added_to_main_grad = True
                 grad_weight = torch._efficientzerotensor(
                     weight.shape, dtype=weight.dtype, device=weight.device
                 )
@@ -1621,6 +1623,11 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         else:
             grad_input = torch.mm(grad_output, weight.to(ctx.router_dtype)).to(ctx.input_dtype)
             grad_weight = torch.mm(grad_output.t(), inp.to(ctx.router_dtype)).to(ctx.weight_dtype)
+
+        if not wgrad_added_to_main_grad and getattr(weight, "grad_added_to_main_grad", False):
+            # DDP does not reset the flag under TE CUDA graphs (zero_grad_buffer), so one set by
+            # an earlier call above would make its hook drop this real weight gradient.
+            weight.grad_added_to_main_grad = False
 
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
