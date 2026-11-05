@@ -17,6 +17,7 @@ from megatron.core.dist_checkpointing.mapping import (
 )
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
+from megatron.core.fusions.fused_q_norm_rope import fused_q_norm_rope, fused_q_norm_rope_supported
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
     YarnRotaryEmbedding,
@@ -899,9 +900,32 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
             q, _ = self.linear_q_up_proj(q_compressed)
 
-            # q: [num_tokens, n, q_head_dim]
-            q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-            q = _q_rms_norm(q, self.config.layernorm_epsilon)
+            cp_size = cp_group.size()
+            # The THD CP path normalizes and rotates q in one kernel (forward, recompute and
+            # backward).
+            fuse_q_norm_rope = (
+                self.config.apply_rope_fusion
+                and cp_size > 1
+                and packed_seq
+                and fused_q_norm_rope_supported(self.q_head_dim, self.config.qk_pos_emb_head_dim)
+            )
+            if fuse_q_norm_rope:
+                # query: [num_tokens, n, q_head_dim]
+                query = fused_q_norm_rope(
+                    q,
+                    self.num_attention_heads_per_partition,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    self.config.qk_pos_emb_head_dim,
+                    self.config.layernorm_epsilon,
+                    cu_seqlens_q,
+                    # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
+                    cp_group.rank() * q.shape[0],
+                )
+            else:
+                # q: [num_tokens, n, q_head_dim]
+                q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
+                q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
             if boundary_kv_compressed is not None:
@@ -918,21 +942,21 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             if k_pos_emb is not None:
                 k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
 
-            cp_size = cp_group.size()
             if self.config.apply_rope_fusion:
                 if cp_size > 1 and packed_seq:
                     cp_rank = cp_group.rank()
                     # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
                     global_start = cp_rank * q.shape[0]
-                    query = cp_utils.apply_thd_cp_local_rope_fused(
-                        q,
-                        rotary_pos_cos,
-                        rotary_pos_sin,
-                        self.config.qk_head_dim,
-                        self.config.qk_pos_emb_head_dim,
-                        cu_seqlens_q,
-                        global_start,
-                    )
+                    if not fuse_q_norm_rope:
+                        query = cp_utils.apply_thd_cp_local_rope_fused(
+                            q,
+                            rotary_pos_cos,
+                            rotary_pos_sin,
+                            self.config.qk_head_dim,
+                            self.config.qk_pos_emb_head_dim,
+                            cu_seqlens_q,
+                            global_start,
+                        )
                     kv = kv.unsqueeze(-2)
                     kv = cp_utils.apply_thd_cp_local_rope_fused(
                         kv,
