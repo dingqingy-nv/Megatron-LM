@@ -341,6 +341,18 @@ def pack_cp_compact_indexer_k(
     return pack_thd_compact_k(k_indexer_seq_major, source_row_map)
 
 
+def cp_indexer_topk_max_seqlens(max_seqlen_q: int, local_rows: int, ratio: int) -> Tuple[int, int]:
+    """Return ``(max_seqlen_q, max_seqlen_kv)`` for the contiguous CP indexer top-k.
+
+    The packed indexer Q holds only this rank's ``local_rows``, so no Q segment
+    is longer. The compact score kernel sizes its persistent grid from the Q
+    bound, so the global maximum would schedule mostly empty m tiles. K keeps
+    each sequence's full compressed segment, so its bound stays global. The
+    balanced path splits the two bounds the same way.
+    """
+    return min(int(max_seqlen_q), int(local_rows)), int(max_seqlen_q) // int(ratio)
+
+
 # Verified fused-kernel row-limit defect: see FUSED_INDEXER_MAX_SAFE_ROWS in
 # dsa_fused_safety.py (single source of truth; re-exported here for the
 # balanced-indexer prebuild and tests). Policy at THIS wrapper: the balanced
