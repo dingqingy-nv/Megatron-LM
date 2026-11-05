@@ -1647,3 +1647,124 @@ class TestCutileHAggregateBackwardReduction:
         assert torch.equal(c_gx, t_gx)
         # A bf16 product before the fp32 accumulate showed up here as ~2.5x.
         assert rel(c_gh, ref_gh) <= rel(t_gh, ref_gh) * 1.1
+
+
+# ============================================================================
+# Triton h_aggregate backward, Triton proj_rms projection, split-M grad_x / grad_weight
+# ============================================================================
+
+
+def _rel(a: Tensor, r: Tensor) -> float:
+    a, r = a.double().flatten(), r.double().flatten()
+    return ((a - r).norm() / r.norm()).item()
+
+
+class TestTritonHAggregateBackward:
+    """Triton h_aggregate backward against the torch fallback, with and without an accumulator."""
+
+    @_require_triton
+    @pytest.mark.parametrize("tokens,n,C", [(512, 4, 7168), (37, 4, 1024), (64, 3, 1536)])
+    def test_matches_torch_and_accumulates(self, tokens, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _torch_h_aggregate_bwd,
+            _triton_h_aggregate_bwd,
+        )
+
+        _info()
+        x = torch.randn(1, tokens, n, C, device=DEVICE).to(DTYPE)
+        h_pre = (torch.rand(1, tokens, n, device=DEVICE) + 0.5).to(DTYPE)
+        go = torch.randn(1, tokens, C, device=DEVICE).to(DTYPE)
+        acc = torch.randn(1, tokens, n, C, device=DEVICE).to(DTYPE)
+        ref_gh = (go.double().unsqueeze(2) * x.double()).sum(-1)
+
+        t_gx, t_gh = _torch_h_aggregate_bwd(go, x, h_pre)
+        g_gx, g_gh = _triton_h_aggregate_bwd(go, x, h_pre)
+        # grad_x is a pure elementwise product — bit-identical to the torch fallback.
+        assert torch.equal(g_gx, t_gx)
+        assert _rel(g_gh, ref_gh) <= _rel(t_gh, ref_gh) * 1.1
+
+        acc_in = acc.clone()
+        a_gx, a_gh = _triton_h_aggregate_bwd(go, x, h_pre, acc=acc_in)
+        assert a_gx.data_ptr() == acc_in.data_ptr()
+        # A bf16 x bf16 product is exact in fp32, so go * h + acc rounds once.
+        expected = (go.float().unsqueeze(2) * h_pre.float().unsqueeze(-1) + acc.float()).to(DTYPE)
+        assert torch.equal(a_gx, expected)
+        assert _rel(a_gh, ref_gh) <= _rel(t_gh, ref_gh) * 1.1
+
+
+class TestTritonProjRmsProjection:
+    """proj_rms_compute_h forward with the Triton split-K projection (bf16 hi/lo MMAs)."""
+
+    @_require_cutile
+    @_require_triton
+    @pytest.mark.parametrize("M,n,C", [(256, 4, 2048), (100, 4, 7168)])
+    def test_matches_fp64_reference(self, M, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        _info()
+        K, N = n * C, n * n + 2 * n
+        x = torch.randn(M, K, device=DEVICE).to(DTYPE)
+        weight = (torch.rand(N, K, device=DEVICE) * 2 - 1) * math.sqrt(6.0 / (K + N))
+        alpha = [torch.ones(1, device=DEVICE) for _ in range(3)]
+        bias = torch.randn(N, device=DEVICE) * 0.1
+        outs = fused_proj_rms_compute_h(x, weight, *alpha, bias, n)
+        refs = _ref_proj_rms_compute_h(
+            x.double(), weight.double(), *[a.double() for a in alpha], bias.double(), n
+        )
+        for name, out, ref in zip(("h_pre", "h_post", "h_res", "r"), outs, refs):
+            # The tf32 projection of the cuTile kernel gives ~1e-4 on h_res; bf16 hi/lo ~1e-6.
+            assert _rel(out.view_as(ref), ref) < 2e-5, name
+
+
+class TestFusedGradXWeightSplit:
+    """compute_h + proj_rms backward through the split-M grad_x / grad_weight kernel."""
+
+    @_require_cutile
+    @pytest.mark.parametrize("M,n,C", [(256, 4, 2048), (300, 4, 7168)])
+    def test_grads_and_accumulator(self, M, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+        from megatron.core.transformer.hyper_connection import MHCGradAccumulator
+
+        _info()
+        K, N = n * C, n * n + 2 * n
+        x0 = torch.randn(M, K, device=DEVICE).to(DTYPE)
+        w0 = (torch.rand(N, K, device=DEVICE) * 2 - 1) * math.sqrt(6.0 / (K + N))
+        a0 = [torch.full((1,), v, device=DEVICE) for v in (0.5, 0.7, 0.9)]
+        b0 = torch.randn(N, device=DEVICE) * 0.1
+        gy = [torch.randn(M, k, device=DEVICE) for k in (n, n, n * n)]
+
+        def run(dtype, acc_init=None):
+            # bf16 activations with fp32 mapping parameters, as in compute_mappings; fp64 reference.
+            x = (x0.double() if dtype == torch.float64 else x0.clone()).requires_grad_(True)
+            w = w0.to(dtype).requires_grad_(True)
+            alphas = [a.to(dtype).requires_grad_(True) for a in a0]
+            bias = b0.to(dtype).requires_grad_(True)
+            accumulator = None
+            if acc_init is not None:
+                accumulator = MHCGradAccumulator()
+                accumulator.grad = acc_init.clone()
+            if dtype == torch.float64:
+                outs = _ref_proj_rms_compute_h(x, w, *alphas, bias, n)
+            else:
+                outs = fused_proj_rms_compute_h(
+                    x, w, *alphas, bias, n, grad_accumulator=accumulator
+                )
+            loss = sum((o.view_as(g) * g.to(dtype)).sum() for o, g in zip(outs[:3], gy))
+            loss.backward()
+            return x.grad, w.grad, accumulator
+
+        ref_gx, ref_gw, _ = run(torch.float64)
+        gx, gw, _ = run(torch.float32)
+        assert _rel(gx, ref_gx) < 1e-2
+        # bf16 hi/lo weight-gradient MMAs: ~3e-6 (tf32 gave ~2e-4).
+        assert _rel(gw, ref_gw) < 2e-5
+
+        acc = (torch.randn(M, K, device=DEVICE) * gx.float().abs().mean()).to(DTYPE)
+        gx_folded, gw_folded, accumulator = run(torch.float32, acc_init=acc)
+        assert gx_folded is None
+        folded = accumulator.take()
+        assert accumulator.grad is None and folded.shape == (M, K)
+        torch.testing.assert_close(
+            folded.float(), gx.float() + acc.float(), rtol=2**-7, atol=2**-7 * acc.float().abs().max()
+        )
+        assert torch.equal(gw_folded, gw)
