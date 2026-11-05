@@ -3331,14 +3331,19 @@ class CompressedSparseAttention(MegatronModule):
                 nvtx_range_pop("dsv4_cp_indexer_k_all_gather_wait")
 
                 # Indexer top-k consumes sequence-major K rows. Capacity-tail
-                # map entries are unused by cu_seqlens_compressed.
+                # map entries are unused by cu_seqlens_compressed. The fused
+                # contiguous top-k gathers its compact K straight from the
+                # rank-major buffer, so the sequence-major copy is only made for
+                # the paths that read it.
                 nvtx_range_push("dsv4_cp_indexer_topk")
-                k_indexer_seq_major = torch.index_select(
-                    k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
-                )
+                k_indexer_seq_major = None
+                seq_major_k_rows = seq_to_rank_row.shape[0]
                 # Each top-k entry is still a logical compressed id within that
                 # query's sequence (on both the balanced and the reference path).
                 if use_balance:
+                    k_indexer_seq_major = torch.index_select(
+                        k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
+                    )
                     # Load-balanced CP indexer: process a head chunk + tail chunk per rank so each
                     # rank does ~constant work, then combine the top-k back to contiguous order (a
                     # drop-in for compute_cp_indexer_topk, same contiguous layout downstream).
@@ -3395,26 +3400,23 @@ class CompressedSparseAttention(MegatronModule):
                     ):
                         ref_use_fused = False
                     indexer_layout = cp_utils.build_cp_indexer_layout(
-                        cu_seqlens,
-                        cu_seqlens_compressed,
-                        global_start,
-                        l_local,
-                        k_indexer_seq_major.shape[0],
+                        cu_seqlens, cu_seqlens_compressed, global_start, l_local, seq_major_k_rows
                     )
                     topk_indexer_layout = indexer_layout
-                    k_indexer_for_topk = k_indexer_seq_major
                     if ref_use_fused:
                         topk_indexer_layout, source_row_map = (
                             cp_utils.build_cp_compact_indexer_layout(
-                                indexer_layout,
-                                cu_seqlens_compressed,
-                                k_indexer_seq_major.shape[0],
-                                ratio,
+                                indexer_layout, cu_seqlens_compressed, seq_major_k_rows, ratio
                             )
                         )
-                        k_indexer_for_topk = cp_utils.pack_cp_compact_indexer_k(
-                            k_indexer_seq_major, source_row_map
+                        k_indexer_for_topk = cp_utils.pack_cp_compact_indexer_k_from_rank_major(
+                            k_indexer_rank_major, seq_to_rank_row, source_row_map
                         )
+                    else:
+                        k_indexer_seq_major = torch.index_select(
+                            k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
+                        )
+                        k_indexer_for_topk = k_indexer_seq_major
                     return_indexer_softmax = (
                         ref_use_fused
                         and training_with_grad
@@ -3540,6 +3542,10 @@ class CompressedSparseAttention(MegatronModule):
             compressed_kv_for_loss = compressed_kv_rank_major
             if not sparse_indexer_loss:
                 k_indexer_for_loss = k_indexer_seq_major
+                if k_indexer_for_loss is None:
+                    k_indexer_for_loss = torch.index_select(
+                        k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
+                    )
                 compressed_kv_for_loss = torch.index_select(
                     compressed_kv_rank_major, 0, seq_to_rank_row.clamp_min(0)
                 )

@@ -128,6 +128,32 @@ if _TRITON_AVAILABLE:
             )
         tl.store(valid_length + row, count)
 
+    @triton.jit
+    def _dsv4_pack_compact_k_from_rank_major_kernel(
+        k_rank_major,
+        seq_to_rank_row,
+        source_row_map,
+        compact_k,
+        rows,
+        seq_major_rows,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+    ):
+        """Gather compact-THD K rows straight from the rank-major all-gather buffer."""
+        out_rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+        row_mask = out_rows < rows
+        source = tl.load(source_row_map + out_rows, mask=row_mask, other=seq_major_rows)
+        # Rows mapped past the sequence-major range are the zero rows pack_thd_compact_k appends.
+        has_source = row_mask & (source < seq_major_rows)
+        rank_row = tl.load(seq_to_rank_row + source, mask=has_source, other=0)
+        rank_row = tl.maximum(rank_row, 0).to(tl.int64)
+        cols = tl.arange(0, HEAD_DIM)[None, :]
+        values = tl.load(
+            k_rank_major + rank_row[:, None] * HEAD_DIM + cols, mask=has_source[:, None], other=0.0
+        )
+        out_offsets = out_rows.to(tl.int64)[:, None] * HEAD_DIM + cols
+        tl.store(compact_k + out_offsets, values, mask=row_mask[:, None])
+
 
 def compact_valid_indices(indices: Tensor) -> tuple[Tensor, Tensor] | None:
     """Row-wise stable compaction of int32 ids: ``(compact_indices, valid_length)``.
@@ -162,6 +188,50 @@ def compact_valid_indices(indices: Tensor) -> tuple[Tensor, Tensor] | None:
             num_warps=8 if block_cols >= 1024 else 4,
         )
     return compact_indices, valid_length
+
+
+def pack_compact_k_from_rank_major(
+    k_rank_major: Tensor, seq_to_rank_row: Tensor, source_row_map: Tensor
+) -> Tensor | None:
+    """Compact-THD K for the CP indexer, gathered straight from the rank-major K.
+
+    Equals ``pack_thd_compact_k(k_rank_major[seq_to_rank_row.clamp_min(0)],
+    source_row_map)`` bitwise without the sequence-major copy. Rows whose
+    ``source_row_map`` entry equals ``seq_to_rank_row.numel()`` are zero, as in
+    ``pack_thd_compact_k``. Returns None outside this kernel's contract.
+    """
+    head_dim = k_rank_major.shape[-1] if k_rank_major.ndim == 2 else 0
+    if not (
+        _TRITON_AVAILABLE
+        and k_rank_major.is_cuda
+        and k_rank_major.ndim == 2
+        and k_rank_major.is_contiguous()
+        and seq_to_rank_row.is_contiguous()
+        and source_row_map.is_contiguous()
+        and seq_to_rank_row.ndim == 1
+        and source_row_map.ndim == 1
+        and head_dim > 0
+        and head_dim & (head_dim - 1) == 0
+    ):
+        return None
+    rows = source_row_map.shape[0]
+    compact_k = k_rank_major.new_empty((rows, head_dim))
+    if rows == 0:
+        return compact_k
+    block_rows = 32
+    with torch.cuda.device(k_rank_major.device):
+        _dsv4_pack_compact_k_from_rank_major_kernel[(triton.cdiv(rows, block_rows),)](
+            k_rank_major,
+            seq_to_rank_row,
+            source_row_map,
+            compact_k,
+            rows,
+            seq_to_rank_row.shape[0],
+            HEAD_DIM=head_dim,
+            BLOCK_ROWS=block_rows,
+            num_warps=4,
+        )
+    return compact_k
 
 
 def _build_seq_lens_fallback(
