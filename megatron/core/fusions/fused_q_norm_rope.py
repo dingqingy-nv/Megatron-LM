@@ -12,7 +12,8 @@ and rounded once; the unfused path rounds the normalized q to bf16 before rotati
 grad-enabled Inductor graph also rounds the rsqrt to bf16). The rotation pairs channels as
 ``fused_mla_rope_inplace(remove_interleaving=True)`` does, and rows map to positions as its
 contiguous THD (CP) form does. The row positions are looked up once per forward call, by a
-small kernel, and kept for the backward.
+small kernel, and kept for the backward; so is the fp32 rstd of each (token, head) when q needs
+a gradient (2 MB per call at [4096, 128, 512], held until the backward).
 """
 
 from __future__ import annotations
@@ -82,6 +83,7 @@ if _TRITON_AVAILABLE:
     def _q_norm_rope_fwd_kernel(
         X,
         OUT,
+        RSTD,
         COS,
         SIN,
         POS,
@@ -92,10 +94,12 @@ if _TRITON_AVAILABLE:
         HEAD_DIM: tl.constexpr,
         EMB_DIM: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        STORE_RSTD: tl.constexpr,
     ):
         """OUT = rope(X * rstd), rstd = rsqrt(mean(X^2) + eps), rotating the trailing EMB_DIM
         channels of each head. X, OUT: [tokens, num_heads, HEAD_DIM], contiguous; one program
-        per token and BLOCK_H heads.
+        per token and BLOCK_H heads. With STORE_RSTD, rstd is also written to RSTD [tokens,
+        num_heads] fp32 for the backward.
         """
         NOPE_DIM: tl.constexpr = HEAD_DIM - EMB_DIM
         token = tl.program_id(0)
@@ -116,7 +120,10 @@ if _TRITON_AVAILABLE:
         cos_r = tl.load(COS + pos * stride_cos + EMB_DIM // 2 + half).to(tl.float32)
         sin_r = tl.load(SIN + pos * stride_sin + EMB_DIM // 2 + half).to(tl.float32)
 
-        rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)[:, None]
+        rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)
+        if STORE_RSTD:
+            tl.store(RSTD + token * num_heads + heads, rstd, mask=heads < num_heads)
+        rstd = rstd[:, None]
         x1, x2 = tl.split(tl.reshape(x_rope * rstd, (BLOCK_H, EMB_DIM // 2, 2)))
         o1, o2 = _rope_pairs(x1, x2, cos_l, sin_l, cos_r, sin_r, False)
         tl.store(
@@ -133,19 +140,20 @@ if _TRITON_AVAILABLE:
         X,
         G,
         OUT,
+        RSTD,
         COS,
         SIN,
         POS,
         num_heads,
         stride_cos,
         stride_sin,
-        eps,
         HEAD_DIM: tl.constexpr,
         EMB_DIM: tl.constexpr,
         BLOCK_H: tl.constexpr,
         GROUPS: tl.constexpr,
     ):
-        """OUT = the gradient of X for the gradient G of the forward kernel's output.
+        """OUT = the gradient of X for the gradient G of the forward kernel's output, with the
+        rstd [tokens, num_heads] the forward kernel stored.
 
         One program per token and GROUPS groups of BLOCK_H heads (BLOCK_H * GROUPS divides
         num_heads); fewer, larger programs than one per head group. The rope pairs are loaded
@@ -171,7 +179,7 @@ if _TRITON_AVAILABLE:
             x2 = tl.load(X + row + even + 1).to(tl.float32)
             g1 = tl.load(G + row + even).to(tl.float32)
             g2 = tl.load(G + row + even + 1).to(tl.float32)
-            rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / HEAD_DIM + eps)[:, None]
+            rstd = tl.load(RSTD + token * num_heads + heads)[:, None]
             gy1, gy2 = _rope_pairs(g1, g2, cos_l, sin_l, cos_r, sin_r, True)
             # The rope channels' g * x terms are swapped for gy * x.
             dot = tl.sum(g * x, axis=1) + tl.sum((gy1 - g1) * x1 + (gy2 - g2) * x2, axis=1)
@@ -207,12 +215,13 @@ def _thd_positions(cu_seqlens: Tensor, num_rows: int, global_start: int) -> Tens
     return pos
 
 
-def _launch_fwd(x, out, cos, sin, pos, emb_dim, eps, block_h, num_warps):
+def _launch_fwd(x, out, cos, sin, pos, emb_dim, eps, block_h, num_warps, rstd=None):
     tokens, num_heads, head_dim = x.shape
     block_h = min(block_h, triton.next_power_of_2(num_heads))
     _q_norm_rope_fwd_kernel[(tokens, triton.cdiv(num_heads, block_h))](
         x,
         out,
+        out if rstd is None else rstd,
         cos,
         sin,
         pos,
@@ -223,12 +232,13 @@ def _launch_fwd(x, out, cos, sin, pos, emb_dim, eps, block_h, num_warps):
         HEAD_DIM=head_dim,
         EMB_DIM=emb_dim,
         BLOCK_H=block_h,
+        STORE_RSTD=rstd is not None,
         num_warps=num_warps,
     )
     return out
 
 
-def _launch_bwd(x, g, out, cos, sin, pos, emb_dim, eps, block_h, groups, num_warps):
+def _launch_bwd(x, g, out, rstd, cos, sin, pos, emb_dim, block_h, groups, num_warps):
     tokens, num_heads, head_dim = x.shape
     # The backward kernel has no head mask: shrink the head tile until it divides num_heads.
     while num_heads % (block_h * groups) != 0:
@@ -240,13 +250,13 @@ def _launch_bwd(x, g, out, cos, sin, pos, emb_dim, eps, block_h, groups, num_war
         x,
         g,
         out,
+        rstd,
         cos,
         sin,
         pos,
         num_heads,
         cos.stride(0),
         sin.stride(0),
-        eps,
         HEAD_DIM=head_dim,
         EMB_DIM=emb_dim,
         BLOCK_H=block_h,
@@ -264,27 +274,31 @@ class _FusedQNormRoPE(torch.autograd.Function):
         tokens = q.shape[0]
         x = q.view(tokens, num_heads, q.shape[-1] // num_heads)
         pos = _thd_positions(cu_seqlens, tokens, global_start)
-        out = _launch_fwd(x, torch.empty_like(x), cos, sin, pos, emb_dim, eps, *_FWD_CONFIG)
-        ctx.save_for_backward(q, cos, sin, pos)
+        # No rstd under no_grad (the mla_up_proj checkpoint's first forward); its recompute keeps
+        # it for the backward.
+        rstd = None
+        if q.requires_grad:
+            rstd = torch.empty(tokens, num_heads, dtype=torch.float32, device=q.device)
+        out = _launch_fwd(x, torch.empty_like(x), cos, sin, pos, emb_dim, eps, *_FWD_CONFIG, rstd)
+        ctx.save_for_backward(q, rstd, cos, sin, pos)
         ctx.num_heads = num_heads
         ctx.emb_dim = emb_dim
-        ctx.eps = eps
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        q, cos, sin, pos = ctx.saved_tensors
+        q, rstd, cos, sin, pos = ctx.saved_tensors
         x = q.view(q.shape[0], ctx.num_heads, q.shape[-1] // ctx.num_heads)
         grad_q = torch.empty_like(q)
         _launch_bwd(
             x,
             grad_out.contiguous(),
             grad_q.view_as(x),
+            rstd,
             cos,
             sin,
             pos,
             ctx.emb_dim,
-            ctx.eps,
             *_BWD_CONFIG,
         )
         return grad_q, None, None, None, None, None, None, None
