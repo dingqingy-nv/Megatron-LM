@@ -4,9 +4,9 @@
 ``routing_map.sum(dim=0)`` on a bool map converts the whole map to int64 and then reduces it,
 and the aux losses then sum the counts again for the token count. This kernel reads the map
 once and writes the per-expert counts followed by the total number of selections, twice:
-``[count_0, ..., count_{E-1}, selections, selections]``. One all-reduce of the first E + 1
-entries then gives the global per-expert counts and the global selections, while the last
-entry keeps the local selections.
+``[count_0, ..., count_{E-1}, selections, selections]``. One all-reduce then gives the global
+per-expert counts and selections, and one floor division of the last two entries gives the
+token counts as two separate tensors.
 """
 
 from __future__ import annotations
