@@ -199,16 +199,32 @@ def cat_rows(head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
 
 
 class _LeftBoundaryExchange(torch.autograd.Function):
-    """Exchange fixed left-boundary windows and scatter gradients back to senders."""
+    """Exchange fixed left-boundary windows and scatter gradients back to senders.
+
+    With ``return_local=True`` the local rows are also returned (as an alias), and every other
+    consumer of them should use that output. The backward then adds the gradient of this
+    rank's tail rows, received from the next rank, into the gradient of the local rows in
+    place, instead of returning a full-size gradient that is zero outside the tail rows for
+    autograd to add to the others.
+    """
 
     @staticmethod
-    def forward(ctx, tensor: torch.Tensor, d_window: int, cp_group: torch.distributed.ProcessGroup):
+    def forward(
+        ctx,
+        tensor: torch.Tensor,
+        d_window: int,
+        cp_group: torch.distributed.ProcessGroup,
+        return_local: bool = False,
+    ):
         """Receive fixed left-boundary hidden rows needed by this CP rank."""
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
         ctx.cp_group = cp_group
         ctx.d_window = d_window
         ctx.input_shape = tensor.shape
+        ctx.input_dtype = tensor.dtype
+        ctx.return_local = return_local
+        ctx.set_materialize_grads(False)
         if tensor.shape[0] < d_window:
             raise RuntimeError(
                 "DSv4 CP boundary exchange requires local rows >= D_window: "
@@ -232,16 +248,23 @@ class _LeftBoundaryExchange(torch.autograd.Function):
             )
         for req in dist.batch_isend_irecv(ops):
             req.wait()
+        if return_local:
+            return boundary, tensor
         return boundary
 
     @staticmethod
-    def backward(ctx, grad_boundary: torch.Tensor):
+    def backward(ctx, grad_boundary: torch.Tensor, grad_local: Optional[torch.Tensor] = None):
         """Send boundary gradients back to ranks that own those hidden rows."""
         cp_group = ctx.cp_group
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
         d_window = ctx.d_window
-        grad_input = grad_boundary.new_zeros(ctx.input_shape)
+        if grad_boundary is None:
+            grad_boundary = torch.zeros(
+                (d_window,) + tuple(ctx.input_shape[1:]),
+                dtype=ctx.input_dtype,
+                device=torch.cuda.current_device(),
+            )
 
         ops = []
         if cp_rank > 0:
@@ -260,9 +283,17 @@ class _LeftBoundaryExchange(torch.autograd.Function):
             )
         for req in dist.batch_isend_irecv(ops):
             req.wait()
+        if ctx.return_local and grad_local is not None:
+            # grad_local is the summed gradient of the local rows' other consumers; only the
+            # tail rows, which the next rank read, get more.
+            grad_input = grad_local.contiguous()
+            if cp_rank + 1 < cp_size:
+                grad_input[-d_window:] += recv_grad
+            return grad_input, None, None, None
+        grad_input = grad_boundary.new_zeros(ctx.input_shape)
         if cp_rank + 1 < cp_size:
             grad_input[-d_window:] = recv_grad
-        return grad_input, None, None
+        return grad_input, None, None, None
 
 
 def exchange_cp_boundary_hidden(
@@ -270,13 +301,25 @@ def exchange_cp_boundary_hidden(
     compress_ratio: int,
     csa_window_size: int,
     cp_group: torch.distributed.ProcessGroup,
-) -> torch.Tensor:
-    """Exchange hidden-state rows immediately left of this rank's token block."""
+    return_local: bool = False,
+):
+    """Exchange hidden-state rows immediately left of this rank's token block.
+
+    With ``return_local=True``, returns ``(boundary_hidden, hidden_states)``: the second is
+    an alias of ``hidden_states`` that every later consumer should use, so that the boundary
+    gradient is added only into the tail rows of their summed gradient.
+    """
     d_comp = 8 if compress_ratio == 4 else compress_ratio if compress_ratio > 1 else 0
     d_window = max(int(csa_window_size), d_comp)
     hidden_flat = hidden_states.view(hidden_states.shape[0], -1)
+    boundary_shape = (d_window,) + tuple(hidden_states.shape[1:])
+    if return_local:
+        boundary_hidden, local_flat = _LeftBoundaryExchange.apply(
+            hidden_flat, d_window, cp_group, True
+        )
+        return boundary_hidden.reshape(boundary_shape), local_flat.view(hidden_states.shape)
     boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group)
-    return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))
+    return boundary_hidden.reshape(boundary_shape)
 
 
 # =============================================================================

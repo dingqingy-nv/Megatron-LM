@@ -516,11 +516,14 @@ class DSv4HybridAttention(Attention):
 
         boundary_hidden = None
         if use_thd_cp:
-            boundary_hidden = cp_utils.exchange_cp_boundary_hidden(
+            # Later consumers use the returned alias of hidden_states, so the boundary
+            # gradient goes into the tail rows of their summed gradient in place.
+            boundary_hidden, hidden_states = cp_utils.exchange_cp_boundary_hidden(
                 hidden_states,
                 self._dsv4_compress_ratio,
                 self.config.csa_window_size,
                 self.pg_collection.cp,
+                return_local=True,
             )
 
         # =====================
