@@ -260,26 +260,36 @@ def get_tokens_per_expert_and_token_count(
 
     if routing_map_count_available(routing_map):
         # One kernel writes the per-expert counts and the selections (twice) without
-        # converting the map to int64 first, and one all-reduce covers all of them. The path
-        # below all-reduces routing_map.sum(dim=0) in place (_reduce mutates a contiguous
-        # input), so its local_num_tokens is the reduced count whenever a group has more than
-        # one rank; reducing both selection entries keeps that value, which the router's
-        # per-token-loss aux-loss scaling uses.
+        # converting the map to int64 first. One all-reduce of [counts, selections] gives the
+        # global counts and selections; the last entry is left out of it, so it keeps this
+        # rank's selections. local_num_tokens must stay this rank's count: the per-token-loss
+        # aux-loss scaling reduces it over the group itself.
         num_experts = routing_map.shape[-1]
         counts = count_routing_map(routing_map)
+        reduced = counts[: num_experts + 1]
         reduce_world_size = 1
         for group in reduce_groups:
-            counts = reduce_from_tensor_model_parallel_region(counts, group)
+            reduced = reduce_from_tensor_model_parallel_region(reduced, group)
             reduce_world_size *= group.size()
-        global_tokens_per_expert = counts[:num_experts]
+        global_tokens_per_expert = reduced[:num_experts]
         if not with_padding_mask:
             local_num_tokens = routing_map.shape[0]
             return global_tokens_per_expert, local_num_tokens, local_num_tokens * reduce_world_size
-        # total_num_tokens and local_num_tokens in one launch.
-        total_num_tokens, local_num_tokens = (counts[num_experts:] // topk).unbind()
+        if reduced.data_ptr() == counts.data_ptr():
+            # Reduced in place: [global selections, local selections] // topk in one launch.
+            total_num_tokens, local_num_tokens = (counts[num_experts:] // topk).unbind()
+        else:
+            total_num_tokens = reduced[num_experts] // topk
+            local_num_tokens = counts[num_experts + 1] // topk
         return global_tokens_per_expert, local_num_tokens, total_num_tokens
 
     local_tokens_per_expert = routing_map.sum(dim=0)
+    if with_padding_mask:
+        # The reduction below all-reduces a contiguous input in place (mappings._reduce), so
+        # count this rank's tokens first. Otherwise local_num_tokens is the reduced count, and
+        # the per-token-loss aux-loss scaling, which reduces it over the group again, is
+        # group-size times too large.
+        local_num_tokens = local_tokens_per_expert.sum() // topk
     global_tokens_per_expert = local_tokens_per_expert
     reduce_world_size = 1
     for group in reduce_groups:
@@ -289,7 +299,6 @@ def get_tokens_per_expert_and_token_count(
         reduce_world_size *= group.size()
 
     if with_padding_mask:
-        local_num_tokens = local_tokens_per_expert.sum() // topk
         total_num_tokens = global_tokens_per_expert.sum() // topk
     else:
         local_num_tokens = routing_map.shape[0]
