@@ -314,8 +314,13 @@ def _pack_indexer_mxfp8_scale_thd_kernel(
     batch_hi = BATCH_SIZE
     for _ in range(SEARCH_STEPS):
         batch_mid = (batch_lo + batch_hi) // 2
-        next_packed_row = tl.load(cu_seqlens_scale_padded_ptr + batch_mid + 1) * NUM_HEADS
-        in_lower_half = packed_row_start < next_packed_row
+        # Tiles past the last sequence converge on batch_mid == BATCH_SIZE; do not read
+        # cu_seqlens_scale_padded past its end there (the tile stays on the clamped last batch).
+        has_next = batch_mid < BATCH_SIZE
+        next_packed_row = (
+            tl.load(cu_seqlens_scale_padded_ptr + batch_mid + 1, mask=has_next, other=0) * NUM_HEADS
+        )
+        in_lower_half = (packed_row_start < next_packed_row) | (batch_mid >= BATCH_SIZE)
         batch_hi = tl.where(in_lower_half, batch_mid, batch_hi)
         batch_lo = tl.where(in_lower_half, batch_lo, batch_mid + 1)
     batch = tl.minimum(batch_lo, BATCH_SIZE - 1)
