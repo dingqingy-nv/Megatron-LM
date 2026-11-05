@@ -1772,6 +1772,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor],
         router_dtype: torch.dtype,
+        fuse_wgrad_accumulation: bool = False,
     ) -> torch.Tensor:
         """
         Forward pass of the RouterGatingLinearFunction function.
@@ -1781,12 +1782,15 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             weight (torch.Tensor): The weight tensor.
             bias (torch.Tensor): The bias tensor. Could be None.
             router_dtype (torch.dtype): The router dtype.
+            fuse_wgrad_accumulation (bool): Let the backward add the weight gradient into
+                ``weight.main_grad`` (gradient_accumulation_fusion) where it can.
 
         Returns:
             torch.Tensor: The output tensor.
         """
         ctx.save_for_backward(inp, weight, bias)
         ctx.router_dtype = router_dtype
+        ctx.fuse_wgrad_accumulation = fuse_wgrad_accumulation
         ctx.input_dtype = inp.dtype
         ctx.weight_dtype = weight.dtype
         inp_shape = inp.shape
@@ -1814,7 +1818,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx, grad_output: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None, None]:
         """
         Backward pass of the RouterGatingLinearFunction function.
 
@@ -1822,16 +1826,61 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             grad_output (torch.Tensor): The gradient output.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None]:
+            Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None, None]:
                 The gradient input, gradient weight, gradient bias, and None.
         """
+        from megatron.core.fusions.fused_bf16_pair import (
+            add_halves_,
+            bf16_pair_available,
+            split_bf16_pair,
+        )
+
         inp, weight, bias = ctx.saved_tensors
         inp_shape = inp.shape
         grad_shape = grad_output.shape
         inp = inp.view(-1, inp_shape[-1])
         grad_output = grad_output.view(-1, grad_shape[-1])
 
-        if te_general_gemm is not None and ctx.router_dtype != torch.float64:
+        if (
+            te_general_gemm is not None
+            and ctx.router_dtype == torch.float32
+            and grad_output.dtype == torch.float32
+            and inp.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and bf16_pair_available(grad_output)
+        ):
+            # Both GEMMs on BF16 operands, with FP32 accumulation: the FP32 output gradient
+            # goes in as a BF16 pair g = hi + lo (about 16 significand bits, more than the TF32
+            # GEMMs' 11), against the weight stacked twice along K for the input gradient. The
+            # BF16 input and weight need no FP32 copies, and the input gradient comes out in
+            # BF16, rounded once.
+            num_experts = weight.shape[0]
+            grad_pair = split_bf16_pair(grad_output)  # [tokens, 2 * num_experts]: hi | lo
+            grad_input = te_general_gemm(
+                torch.cat([weight, weight]), grad_pair, ctx.input_dtype, layout="NN", grad=True
+            )[0]
+            # [2 * num_experts, hidden]: the hi and lo parts of the weight gradient.
+            grad_weight_pair = te_general_gemm(
+                inp, grad_pair, torch.float32, layout="NT", grad=True
+            )[0]
+            if (
+                ctx.fuse_wgrad_accumulation
+                and hasattr(weight, "main_grad")
+                and hasattr(weight, "grad_added_to_main_grad")
+                and not hasattr(weight, "__fsdp_param__")
+            ):
+                # Accumulate into main_grad in FP32 and hand autograd a ZeroTensor, which the
+                # DDP hook skips, instead of a BF16 gradient it adds into main_grad.
+                add_halves_(weight.main_grad, grad_weight_pair)
+                weight.grad_added_to_main_grad = True
+                grad_weight = torch._efficientzerotensor(
+                    weight.shape, dtype=weight.dtype, device=weight.device
+                )
+            else:
+                grad_weight = (
+                    grad_weight_pair[:num_experts] + grad_weight_pair[num_experts:]
+                ).to(ctx.weight_dtype)
+        elif te_general_gemm is not None and ctx.router_dtype != torch.float64:
             grad_input = te_general_gemm(
                 weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
             )
@@ -1846,11 +1895,15 @@ class RouterGatingLinearFunction(torch.autograd.Function):
 
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
-        return grad_input, grad_weight, grad_bias, None
+        return grad_input, grad_weight, grad_bias, None, None
 
 
 def router_gating_linear(
-    inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], router_dtype: torch.dtype
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    router_dtype: torch.dtype,
+    fuse_wgrad_accumulation: bool = False,
 ) -> torch.Tensor:
     """
     Customized linear layer for router gating.
@@ -1862,11 +1915,15 @@ def router_gating_linear(
         weight (torch.Tensor): The weight tensor.
         bias (torch.Tensor): The bias tensor. Could be None.
         router_dtype (torch.dtype): The router dtype.
+        fuse_wgrad_accumulation (bool): Let the backward add the weight gradient into
+            ``weight.main_grad`` (gradient_accumulation_fusion) where it can.
 
     Returns:
         torch.Tensor: The output tensor.
     """
-    return RouterGatingLinearFunction.apply(inp, weight, bias, router_dtype)
+    return RouterGatingLinearFunction.apply(
+        inp, weight, bias, router_dtype, fuse_wgrad_accumulation
+    )
 
 
 def get_align_size_for_quantization(config: TransformerConfig) -> int:
