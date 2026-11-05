@@ -1747,7 +1747,8 @@ def _indexer_topk_core(
     compact_workspace: BSHDCompactIndexerWorkspace | THDCompactIndexerWorkspace | None = None,
     precision: str = "bf16",
     deterministic: bool = False,
-) -> Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
+    return_topk_length: bool = True,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
 
     Wraps cuDNN Frontend's CuTe-DSL indexer-forward kernels. On SM10x,
@@ -1775,6 +1776,9 @@ def _indexer_topk_core(
         ``topk_length (total_q,)``.  Indices are per-batch LOCAL ids in
         ``[0, seqlen_kv[batch])``; use :func:`local_to_global_flat` (with
         ``cu_seqlens_q/kv``) to promote them to flat-global ids.
+
+    ``return_topk_length=False`` skips the compact path's per-row valid count
+    and returns ``None`` in its place; the fallback path still returns it.
 
     Two internal entry points besides :func:`indexer_topk`:
 
@@ -1989,11 +1993,13 @@ def _indexer_topk_core(
         del compact_logits, compact_result
 
         topk_indices = topk_indices.int()
-        topk_length = (topk_indices >= 0).sum(dim=-1).int()
+        topk_length = (topk_indices >= 0).sum(dim=-1).int() if return_topk_length else None
         if is_thd:
             return topk_indices, topk_length, None, compact_softmax
         b, sq = q.shape[:2]
-        return (topk_indices.view(b, sq, topk), topk_length.view(b, sq), None, compact_softmax)
+        if topk_length is not None:
+            topk_length = topk_length.view(b, sq)
+        return (topk_indices.view(b, sq, topk), topk_length, None, compact_softmax)
 
     if is_thd:
         # Kernel wants k as 3-D ``(total_k, h_kv, idx_hd)``.
@@ -2087,7 +2093,8 @@ def indexer_topk(
     use_compact: bool = True,
     deterministic: bool = False,
     return_softmax: bool = False,
-) -> Tuple[Tensor, Tensor] | Tuple[Tensor, Tensor, Optional[Tensor]]:
+    return_topk_length: bool = True,
+) -> Tuple[Tensor, Optional[Tensor]] | Tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
     """Score + top-K selection for inference (no KL loss, no backward).
 
     Uses cuDNN Frontend's combined forward + Top-K kernel on SM10x when
@@ -2123,6 +2130,8 @@ def indexer_topk(
             unspecified.
         return_softmax: also return the compact kernel's Top-K softmax. The
             third return is ``None`` when compact dispatch is unavailable.
+        return_topk_length: compute ``topk_length``. With False, the compact
+            path returns ``None`` in its place and skips the per-row count.
 
     Returns:
         SBHD: ``(topk_indices (b, sq, topk),  topk_length (b, sq))`` int32
@@ -2171,6 +2180,7 @@ def indexer_topk(
         compact_workspace=compact_workspace,
         precision=precision,
         deterministic=deterministic,
+        return_topk_length=return_topk_length,
     )
     if return_softmax:
         return topk_indices, topk_length, compact_softmax
