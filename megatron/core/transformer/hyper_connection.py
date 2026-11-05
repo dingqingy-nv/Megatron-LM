@@ -283,31 +283,66 @@ def native_fused_add_3(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
     return a + b + c
 
 
+class MHCGradAccumulator:
+    """Gradient of the mHC n-stream input, accumulated by the consumers' backward kernels.
+
+    The n-stream input feeds three consumers (compute_mappings, aggregate and the
+    h_res/h_post BDA), so its gradient is the sum of three [s, b, n*C] tensors.
+    Summing them in BroadcastTensorFused's backward costs a pass that reads all
+    three and writes the result. A fused backward that supports it instead writes
+    its own gradient plus ``grad`` (the sum so far) into ``grad``, in place after
+    the first contribution, and returns None for that input. Consumers whose
+    backend cannot accumulate return their gradient as usual, and
+    BroadcastTensorFused's backward adds ``grad`` to whatever arrives that way.
+    """
+
+    __slots__ = ("grad",)
+
+    def __init__(self):
+        self.grad: Optional[Tensor] = None
+
+    def take(self) -> Optional[Tensor]:
+        """Return the accumulated gradient (None if nothing was folded) and reset."""
+        grad, self.grad = self.grad, None
+        return grad
+
+
 class BroadcastTensorFused(torch.autograd.Function):
     """Split one tensor into 3 autograd-graph children sharing the same storage.
 
     During backward the three incoming gradients are summed with a caller-
     supplied fused-add function (cuTile or torch.compile fallback) instead of
-    PyTorch's default sequential accumulation.
+    PyTorch's default sequential accumulation. With a ``grad_accumulator``,
+    consumers may fold their gradient into it instead (see MHCGradAccumulator);
+    their incoming gradient is then None.
     """
 
     @staticmethod
-    def forward(ctx, x, fused_add_3_fn):
+    def forward(ctx, x, fused_add_3_fn, grad_accumulator=None):
         """Return three view aliases and save the fused gradient combiner."""
         ctx.fused_add_3_fn = fused_add_3_fn
+        ctx.grad_accumulator = grad_accumulator
+        ctx.x_shape = x.shape
+        if grad_accumulator is not None:
+            # A consumer that folded its gradient returns None for its alias.
+            ctx.set_materialize_grads(False)
         return x.view_as(x), x.view_as(x), x.view_as(x)
 
     @staticmethod
     def backward(ctx, grad1, grad2, grad3):
         """Combine gradients from the three broadcast aliases."""
         grads = [g for g in (grad1, grad2, grad3) if g is not None]
+        if ctx.grad_accumulator is not None:
+            folded = ctx.grad_accumulator.take()
+            if folded is not None:
+                grads.append(folded.view(ctx.x_shape))
         if len(grads) == 0:
-            return None, None
+            return None, None, None
         if len(grads) == 1:
-            return grads[0], None
+            return grads[0], None, None
         if len(grads) == 2:
-            return grads[0] + grads[1], None
-        return ctx.fused_add_3_fn(grad1, grad2, grad3), None
+            return grads[0] + grads[1], None, None
+        return ctx.fused_add_3_fn(*grads), None, None
 
 
 @torch.compile
