@@ -3405,6 +3405,9 @@ class CompressedSparseAttention(MegatronModule):
                         and sparse_indexer_loss
                         and indexer_loss_coeff > 0
                     )
+                    topk_max_seqlen_q, topk_max_seqlen_kv = cp_utils.cp_indexer_topk_max_seqlens(
+                        max_seqlen_q, l_local, ratio
+                    )
                     compact_workspace = None
                     if ref_use_fused:
                         compact_workspace = self._get_thd_compact_indexer_workspace(
@@ -3414,8 +3417,8 @@ class CompressedSparseAttention(MegatronModule):
                             ratio=ratio,
                             cu_seqlens_q=topk_indexer_layout[0],
                             cu_seqlens_k=topk_indexer_layout[1],
-                            max_seqlen_q=max_seqlen_q,
-                            max_seqlen_k=max_seqlen_q // ratio + 2,
+                            max_seqlen_q=topk_max_seqlen_q,
+                            max_seqlen_k=topk_max_seqlen_kv + 2,
                             q_causal_offsets=topk_indexer_layout[2],
                             return_softmax=return_indexer_softmax,
                         )
@@ -3433,7 +3436,8 @@ class CompressedSparseAttention(MegatronModule):
                             ratio,
                             indexer.index_topk,
                             indexer.softmax_scale,
-                            max_seqlen_q=max_seqlen_q,
+                            max_seqlen_q=topk_max_seqlen_q,
+                            max_seqlen_kv=topk_max_seqlen_kv,
                             use_fused=ref_use_fused,
                             deterministic=self.config.deterministic_mode,
                             precision=self.config.dsa_indexer_precision,
