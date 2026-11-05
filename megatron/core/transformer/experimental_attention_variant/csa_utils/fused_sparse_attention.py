@@ -3271,15 +3271,20 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
         if sparse_loss:
+            # One launch folds the sink into the teacher LSE and gives padded rows
+            # top-k -1 and predict 0. The caller's top-k and compact predict are
+            # this call's own intermediates, so only their padded rows are
+            # rewritten in place instead of copying both whole tensors.
             indexer_topk_idxs_for_loss = indexer_topk_idxs
-            if q_padding_mask is not None:
-                indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
-                    q_padding_mask.unsqueeze(-1), -1
-                )
+            lse_with_sink = csa_indexer_loss_kernels.prepare_sparse_loss_rows_(
+                lse.detach(),
+                attn_sink.detach().float(),
+                indexer_topk_idxs_for_loss,
+                compact_predict,
+                q_padding_mask,
+            )
             if compact_predict is not None:
                 predict = compact_predict
-                if q_padding_mask is not None:
-                    predict = predict.masked_fill(q_padding_mask.unsqueeze(-1), 0)
             else:
                 weights_scaled = weights
                 if indexer_softmax_scale != 1.0:
@@ -3298,7 +3303,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             target = _compute_attn_target(
                 query.detach(),
                 compressed_kv.detach(),
-                torch.logaddexp(lse.detach().float(), attn_sink.detach().float().view(1, np_)),
+                lse_with_sink,
                 indexer_topk_idxs_for_loss,
                 softmax_scale,
                 qhead_per_kv_head=np_,
