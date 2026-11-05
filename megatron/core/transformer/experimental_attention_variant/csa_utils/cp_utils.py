@@ -12,6 +12,14 @@ from typing import Optional, Tuple
 import torch
 import torch.distributed as dist
 
+try:
+    import triton
+    import triton.language as tl
+
+    HAVE_TRITON = True
+except ImportError:
+    HAVE_TRITON = False
+
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 
@@ -124,6 +132,65 @@ def apply_thd_cp_local_rope_unfused(
     if squeezed_head:
         return output.squeeze(1)
     return output
+
+
+# =============================================================================
+# Row Concatenation
+# =============================================================================
+
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _cat_rows_kernel(HEAD, TAIL, OUT, head_numel, total_numel, BLOCK: tl.constexpr):
+        """Flat ``OUT = [HEAD, TAIL]``: each program writes one BLOCK of the output."""
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        in_head = offsets < head_numel
+        head = tl.load(HEAD + offsets, mask=in_head)
+        tail = tl.load(TAIL + (offsets - head_numel), mask=(~in_head) & (offsets < total_numel))
+        tl.store(OUT + offsets, tl.where(in_head, head, tail), mask=offsets < total_numel)
+
+
+class _CatRows(torch.autograd.Function):
+    """``torch.cat([head, tail])`` along dim 0 as one flat copy kernel.
+
+    PyTorch's batched cat kernel copies a [4224, 7168] BF16 boundary + local hidden-state
+    pair well below copy bandwidth. The backward is cat's: views of the output gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, head: torch.Tensor, tail: torch.Tensor):
+        ctx.head_rows = head.shape[0]
+        out = torch.empty(
+            (head.shape[0] + tail.shape[0],) + tuple(tail.shape[1:]),
+            dtype=tail.dtype,
+            device=tail.device,
+        )
+        if HAVE_TRITON and out.is_cuda and out.numel() > 0:
+            block = 8192
+            _cat_rows_kernel[(triton.cdiv(out.numel(), block),)](
+                head.contiguous(),
+                tail.contiguous(),
+                out,
+                head.numel(),
+                out.numel(),
+                BLOCK=block,
+                num_warps=8,
+            )
+        else:
+            out[: head.shape[0]].copy_(head)
+            out[head.shape[0] :].copy_(tail)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        return grad[: ctx.head_rows], grad[ctx.head_rows :]
+
+
+def cat_rows(head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+    """``torch.cat([head, tail], dim=0)`` for same-dtype tensors with equal trailing shapes."""
+    assert head.dtype == tail.dtype and head.shape[1:] == tail.shape[1:]
+    return _CatRows.apply(head, tail)
 
 
 # =============================================================================
