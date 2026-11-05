@@ -260,25 +260,23 @@ def get_tokens_per_expert_and_token_count(
 
     if routing_map_count_available(routing_map):
         # One kernel writes the per-expert counts and the selections (twice) without
-        # converting the map to int64 first; one all-reduce of [counts, selections] then
-        # also gives the global selections, and the last entry keeps the local ones.
+        # converting the map to int64 first, and one all-reduce covers all of them. The path
+        # below all-reduces routing_map.sum(dim=0) in place (_reduce mutates a contiguous
+        # input), so its local_num_tokens is the reduced count whenever a group has more than
+        # one rank; reducing both selection entries keeps that value, which the router's
+        # per-token-loss aux-loss scaling uses.
         num_experts = routing_map.shape[-1]
         counts = count_routing_map(routing_map)
-        reduced = counts[: num_experts + 1]
         reduce_world_size = 1
         for group in reduce_groups:
-            reduced = reduce_from_tensor_model_parallel_region(reduced, group)
+            counts = reduce_from_tensor_model_parallel_region(counts, group)
             reduce_world_size *= group.size()
-        global_tokens_per_expert = reduced[:num_experts]
+        global_tokens_per_expert = counts[:num_experts]
         if not with_padding_mask:
             local_num_tokens = routing_map.shape[0]
             return global_tokens_per_expert, local_num_tokens, local_num_tokens * reduce_world_size
-        if reduced.data_ptr() == counts.data_ptr():
-            # [global selections, local selections] // topk in one launch.
-            total_num_tokens, local_num_tokens = (counts[num_experts:] // topk).unbind()
-        else:
-            total_num_tokens = reduced[num_experts] // topk
-            local_num_tokens = counts[num_experts + 1] // topk
+        # total_num_tokens and local_num_tokens in one launch.
+        total_num_tokens, local_num_tokens = (counts[num_experts:] // topk).unbind()
         return global_tokens_per_expert, local_num_tokens, total_num_tokens
 
     local_tokens_per_expert = routing_map.sum(dim=0)
