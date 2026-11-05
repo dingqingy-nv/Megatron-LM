@@ -255,8 +255,9 @@ class ContiguousPackedSeqRollPlan:
             fallback when no prefetched halo is supplied. None on the last CP rank.
         send_rank: Global rank of the previous contiguous CP shard, used by the P2P
             fallback. None on the first CP rank.
-        has_sequences: Whether de-duplicated cumulative sequence lengths describe at
-            least one physical packed sequence.
+        has_sequences: Whether cu_seqlens has more than one entry. An all-equal
+            cu_seqlens (an empty pack) yields an all-True invalid_next and a zero
+            right_halo_valid_count.
         right_halo_valid_count: Number of successor rows after the local final row
             that remain in the same physical packed sequence. This device scalar
             sanitizes an arbitrary small halo width without rebuilding packed
@@ -398,14 +399,10 @@ def _build_contiguous_packed_seq_roll_plan(
     global_ranks = torch.distributed.get_process_group_ranks(group=cp_group)
 
     cu = cu_seqlens.to(device=tensor.device, dtype=torch.long)
-    if cu.numel() > 1:
-        # Static packed metadata can repeat its final boundary to pad the number
-        # of cu_seqlens entries. Remove duplicates before assigning positions to
-        # packed intervals so every retained interval has a nonzero length.
-        nonduplicate_boundaries = torch.ones(cu.numel(), device=cu.device, dtype=torch.bool)
-        nonduplicate_boundaries[1:] = cu[1:] != cu[:-1]
-        cu = cu[nonduplicate_boundaries]
-
+    # Repeated boundaries (static cu_seqlens padding, zero-length documents) need no removal.
+    # bucketize(right=True) maps each position to the first boundary strictly greater than it,
+    # and the clamp only applies past cu[-1], which is the same with or without duplicates.
+    # This keeps the plan sync-free (no boolean-mask index / nonzero).
     has_sequences = cu.numel() > 1
     if local_seq_len == 0 or not has_sequences:
         invalid_next = torch.ones(local_seq_len, device=tensor.device, dtype=torch.bool)
