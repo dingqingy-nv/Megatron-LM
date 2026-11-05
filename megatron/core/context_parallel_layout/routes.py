@@ -2,6 +2,7 @@
 
 """THD context-parallel route helpers."""
 
+import functools
 import warnings
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
@@ -173,13 +174,25 @@ def _build_thd_layout_side_route(
 
     if all(row == index for index, row in enumerate(row_order)):
         return None, split_sizes
-    return torch.tensor(row_order, device=device, dtype=torch.long), split_sizes
+    index = torch.tensor(row_order, dtype=torch.long)
+    if device.type == "cuda":
+        # A pinned staging buffer with non_blocking keeps even the first (uncached) build free
+        # of a blocking pageable H2D copy. The copy is ordered on the current stream ahead of
+        # the batch work that consumes the route.
+        return index.pin_memory().to(device, non_blocking=True), split_sizes
+    return index.to(device), split_sizes
 
 
-def _build_thd_cp_partition_route_from_host(
-    cu: List[int], cp_size: int, cp_rank: int, *, device: torch.device
+@functools.lru_cache(maxsize=32)
+def _build_thd_cp_partition_route_cached(
+    cu: Tuple[int, ...], cp_size: int, cp_rank: int, device: torch.device
 ) -> ThdCpRoute:
-    """Build a THD CP route from already compact host boundaries."""
+    """Build the route for compacted host boundaries, memoized per (cu, cp_size, cp_rank, device).
+
+    The returned route, including its index tensors and split-size lists, is shared by every
+    caller with the same key and must be treated as read-only.
+    """
+    cu = list(cu)
     _validate_thd_route_partitioning(cu, cp_size)
 
     zigzag_segments_by_rank: List[List[_ThdLayoutSegment]] = []
@@ -227,6 +240,17 @@ def _build_thd_cp_partition_route_from_host(
     )
 
 
+def _build_thd_cp_partition_route_from_host(
+    cu: List[int], cp_size: int, cp_rank: int, *, device: torch.device
+) -> ThdCpRoute:
+    """Build a THD CP route from already compact host boundaries.
+
+    Memoized on ``(cu, cp_size, cp_rank, device)``: equal packed metadata shares one route
+    object, whose index tensors and split-size lists must be treated as read-only.
+    """
+    return _build_thd_cp_partition_route_cached(tuple(cu), cp_size, cp_rank, torch.device(device))
+
+
 def build_thd_cp_partition_route(
     cu_seqlens: torch.Tensor, cp_size: int, cp_rank: int, *, device: Optional[torch.device] = None
 ) -> ThdCpRoute:
@@ -235,6 +259,11 @@ def build_thd_cp_partition_route(
     The route stores both zigzag and contiguous layout views and can be reused
     for either conversion direction over tensors with the same THD sequence
     axis in the same microbatch.
+
+    Routes are memoized on the compacted boundaries, cp_size, cp_rank and device, so
+    microbatches with equal packed metadata share one read-only route object. Passing a
+    CPU ``cu_seqlens`` (with an explicit CUDA ``device``) makes the call free of
+    device-to-host synchronization; a CUDA ``cu_seqlens`` still costs one blocking copy.
     """
     if cp_size < 1:
         raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -242,6 +271,10 @@ def build_thd_cp_partition_route(
         raise ValueError(f"cp_rank must be in [0, {cp_size}), got {cp_rank}.")
     if device is None:
         device = cu_seqlens.device
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        # Key the memo by the concrete device the index tensors are allocated on.
+        device = torch.device("cuda", torch.cuda.current_device())
 
     with nvtx_range("cp_layout/thd/route"):
         cu = _compact_thd_cu_seqlens_to_list(cu_seqlens)
