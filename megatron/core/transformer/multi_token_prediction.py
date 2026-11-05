@@ -20,6 +20,7 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fusions.fused_argmax import argmax_last_dim
 from megatron.core.fusions.fused_mtp_prefix import mtp_e2e_prefix_objective
 from megatron.core.fusions.fused_mtp_tv import vocab_parallel_tv_distance
 from megatron.core.fusions.fused_stream_broadcast import stream_broadcast_add
@@ -1926,7 +1927,8 @@ def _compute_mtp_acceptance_counts(
             if tp_size > 1:
                 preds = _vocab_parallel_argmax(mtp_logits, tp_group, tp_size)
             else:
-                preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
+                # Same result as torch.argmax, without its slow pass over [s, b, vocab] logits.
+                preds = argmax_last_dim(mtp_logits)  # [s, b]
 
         labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
         mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
