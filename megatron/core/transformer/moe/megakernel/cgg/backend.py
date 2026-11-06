@@ -49,6 +49,25 @@ def _te_attr(param: nn.Parameter, name: str) -> torch.Tensor:
     return value
 
 
+def _load_cgg_from_hook_root() -> None:
+    """CGG_HOOK_ROOT (an EPCompOverlap cgg-quick-hook checkout with its nccl-ep build under nccl-ep/build): put it on
+    sys.path, point nccl-ep's JIT at its relocated headers, and load its libnccl_ep by path before nccl_ep_ctypes
+    asks for the SONAME. No PYTHONPATH / LD_LIBRARY_PATH edits, which would replace the container's own."""
+    root = os.environ.get("CGG_HOOK_ROOT")
+    if not root:
+        return
+    import ctypes
+    import sys
+
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    build = os.path.join(root, "nccl-ep", "build")
+    os.environ.setdefault("NCCL_EP_HOME", build)      # JIT kernel sources: $NCCL_EP_HOME/include/nccl_ep
+    os.environ.setdefault("NCCL_HOME", "/usr")        # NCCL device headers: /usr/include
+    os.environ.setdefault("NCCL_EP_HT_PULL_PUSH", "1")
+    ctypes.CDLL(os.path.join(build, "lib", "libnccl_ep.so.0"), mode=ctypes.RTLD_GLOBAL)
+
+
 def _unswizzle(atoms: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
     """The GEMMs' SF atoms back to compact E8M0 [rows, blocks] (the swizzle's permutation is an involution)."""
     return atoms.view(rows // 128, blocks // 4, 32, 4, 4).permute(0, 3, 2, 1, 4).reshape(rows, blocks)
@@ -135,6 +154,7 @@ class CGGMegakernel(MegakernelBackend):
         """The process's CGG driver, built at the first forward (collective over the EP group)."""
         global _DRIVER
         if _DRIVER is None:
+            _load_cgg_from_hook_root()
             try:
                 import cgg_layer
             except ImportError as exc:
