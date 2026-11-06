@@ -103,19 +103,31 @@ class CGGMegakernel(MegakernelBackend):
             raise ValueError("CGG hook: no GLU interleave config and no padding to capacity")
         if config.moe_shared_expert_gate:
             raise ValueError("CGG hook does not support the shared-expert gate")
+        if config.cuda_graph_impl == "full_iteration":
+            raise ValueError("The CGG hook cannot be CUDA-graph captured (host-side nccl-ep calls per call)")
+        from megatron.core import fp8_utils
+
+        if fp8_utils.te_post_all_gather_processing is None:
+            raise RuntimeError(
+                "CGG reads TE's columnwise MXFP8 weights, which only TE's own expert forward refreshes "
+                "without post_all_gather_processing (TE >= 2.10): as for MoK, refuse rather than use stale ones"
+            )
         if config.activation_func_clamp_value is not None:
             warnings.warn(
                 "CGG quick hook: the routed SwiGLU runs WITHOUT activation_func_clamp_value "
                 f"({config.activation_func_clamp_value}); the shared expert keeps it",
                 stacklevel=2,
             )
+        # Options: moe_megakernel_backend_config keys, else CGG_* environment variables, else defaults.
         options = dict(config.moe_megakernel_backend_config or {})
-        self.dispatch_sms = int(options.get("cgg_dispatch_sms", 56))
-        self.combine_sms = int(options.get("cgg_combine_sms", 48))
-        self.capacity_factor = float(options.get("cgg_capacity_factor", 2.0))
+        option = lambda key, env, default: options.get(key, os.environ.get(env, default))
+        self.dispatch_sms = int(option("cgg_dispatch_sms", "CGG_DISPATCH_SMS", 56))
+        self.combine_sms = int(option("cgg_combine_sms", "CGG_COMBINE_SMS", 48))
+        self.capacity_factor = float(option("cgg_capacity_factor", "CGG_CAPACITY_FACTOR", 2.0))
         # The native shared expert in BF16 (cgg_shared_expert_bf16): built BF16 by the factory, and run with TE's
         # FP8 autocast off, since the model-wide MXFP8 autocast would otherwise quantize it.
-        self.shared_expert_bf16 = bool(options.get("cgg_shared_expert_bf16", False))
+        self.shared_expert_bf16 = str(option("cgg_shared_expert_bf16", "CGG_SHARED_EXPERT_BF16", "0")).lower() in (
+            "1", "true")
 
         self.ep_group = ep_group
         self.num_local_experts = num_local_experts
@@ -135,6 +147,9 @@ class CGGMegakernel(MegakernelBackend):
         object.__setattr__(self, "_shared_experts", shared_experts)
         # MegatronModule.set_is_first_microbatch resets this once per optimizer iteration.
         self.is_first_microbatch = True
+        # PP1: each layer's forward is differentiated before that layer runs forward again (the driver keeps one
+        # set of saved rows per layer).
+        self._backward_pending = False
         self.layer_index = len(_BACKENDS)
         _BACKENDS.append(self)
 
@@ -210,9 +225,10 @@ class CGGMegakernel(MegakernelBackend):
             _swizzle(_te_attr(p2, "_columnwise_scale_inv").view(h // 32, i).t(),
                      weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
         self.is_first_microbatch = False
-        if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and not getattr(self, "_weights_checked", False):
+        # Twice: at the first refresh and again after an optimizer step (stale columnwise data shows only then).
+        if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and getattr(self, "_weights_checked", 0) < 2:
             self._check_weights(weights)
-            self._weights_checked = True
+            self._weights_checked = getattr(self, "_weights_checked", 0) + 1
 
     @torch.no_grad()
     def _check_weights(self, weights) -> None:
@@ -288,6 +304,13 @@ class CGGMegakernel(MegakernelBackend):
         router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
         driver = self.driver(x.shape[0])
         self.refresh_weights(driver)
+        if torch.is_grad_enabled():
+            if self._backward_pending:
+                raise RuntimeError(
+                    f"CGG layer {self.layer_index}: a second forward before the previous one's backward "
+                    "(the hook keeps one set of saved rows per layer: PP1, no interleaving)"
+                )
+            self._backward_pending = True
         routed = _CGGAutograd.apply(
             self, x, router_weights, top_experts, *self.autograd_routed_parameters
         )
@@ -317,6 +340,7 @@ class _CGGAutograd(torch.autograd.Function):
     def backward(ctx, grad_output):
         module = ctx.module
         ctx.module = None
+        module._backward_pending = False
         _DRIVER.set_main_grads(
             module.layer_index,
             [_main_grad_buffer(p) for p in module.routed_fc1_parameters],

@@ -88,7 +88,12 @@ def build_megakernel_backend(
 
 
 def _cgg_shared_expert_bf16(config: TransformerConfig) -> bool:
-    return bool((config.moe_megakernel_backend_config or {}).get("cgg_shared_expert_bf16", False))
+    import os
+
+    value = (config.moe_megakernel_backend_config or {}).get(
+        "cgg_shared_expert_bf16", os.environ.get("CGG_SHARED_EXPERT_BF16", "0")
+    )
+    return str(value).lower() in ("1", "true")
 
 
 def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> TransformerConfig:
