@@ -239,9 +239,10 @@ class CGGMegakernel(MegakernelBackend):
     def _check_weights(self, weights) -> None:
         """Diagnostic (CGG_HOOK_CHECK_WEIGHTS=1): expert 0's four layouts as the GEMMs read them (copies, or TE's codes
         at the table's address, each with the driver's atoms) dequantized against TE's dequantized parameter; and
-        every in-place table entry against TE's storage address. Rowwise layouts must match to BF16 rounding; the
-        columnwise ones differ only by MXFP8's other blocking. A swapped transpose or a scrambled scale gives errors
-        of order 1."""
+        every in-place table entry against TE's storage address. The reference is TE's rowwise dequantize, so the
+        rowwise entries match exactly. Columnwise ones differ only by E4M3 subnormals under the other blocking (about
+        5e-8 observed, toy 982797), so they get 1e-5: columnwise data one optimizer step stale is off by 1e-3 or more,
+        and a swapped transpose or a scrambled scale by order 1."""
         from mxfp8_rubin import dequantize_mxfp8_rows
 
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
@@ -265,8 +266,8 @@ class CGGMegakernel(MegakernelBackend):
             "fc2 columnwise^T": rel(dequantize_mxfp8_rows(weights.fc2_t[:i], _unswizzle(
                 weights.fc2_t_atoms[:i * h // 32], i, h // 32)).t(), w2),
         }
-        ok = (checks["fc1 rowwise"] < 1e-2 and checks["fc2 rowwise in place"] < 1e-2 and max(checks.values()) < 8e-2
-              and tables_match)
+        ok = (checks["fc1 rowwise"] < 1e-2 and checks["fc2 rowwise in place"] < 1e-2
+              and checks["fc1 columnwise in place"] < 1e-5 and checks["fc2 columnwise^T"] < 1e-5 and tables_match)
         print(f"CGG_HOOK_CHECK_WEIGHTS layer {self.layer_index} rank {torch.distributed.get_rank()}: "
               f"{'PASS' if ok else 'FAIL'} " + ", ".join(f"{k} {v:.2e}" for k, v in checks.items())
               + f", tables {'match' if tables_match else 'MISMATCH'}", flush=True)
