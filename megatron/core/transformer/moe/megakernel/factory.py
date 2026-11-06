@@ -39,7 +39,21 @@ def build_megakernel_backend(
             shared_experts=shared_experts,
             num_local_experts=num_local_experts,
         )
+    if backend == "cgg":
+        from megatron.core.transformer.moe.megakernel.cgg.backend import CGGMegakernel
+
+        return CGGMegakernel(
+            config=config,
+            ep_group=ep_group,
+            routed_experts=routed_experts,
+            shared_experts=shared_experts,
+            num_local_experts=num_local_experts,
+        )
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
+
+
+def _cgg_shared_expert_bf16(config: TransformerConfig) -> bool:
+    return bool((config.moe_megakernel_backend_config or {}).get("cgg_shared_expert_bf16", False))
 
 
 def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> TransformerConfig:
@@ -53,6 +67,15 @@ def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> Transf
         )
 
         return prepare_shared_expert_config(config)
+    if backend == "cgg":
+        # CGG runs MCore's native shared expert: the model's own (MXFP8) config, or BF16 when asked.
+        if _cgg_shared_expert_bf16(config):
+            from megatron.core.transformer.moe.megakernel.mok.weights import (
+                prepare_shared_expert_config,
+            )
+
+            return prepare_shared_expert_config(config)
+        return config
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
 
 
@@ -67,4 +90,10 @@ def megakernel_shared_expert_init_context(config: TransformerConfig):
         # MOK consumes native BF16 shared weights. Disable any model-wide TE
         # fp8_model_init context while the authoritative MCore module is built.
         return get_fp8_disabled_context(config, is_init=True)
+    if backend == "cgg":
+        if _cgg_shared_expert_bf16(config):
+            from megatron.core.fp8_utils import get_fp8_disabled_context
+
+            return get_fp8_disabled_context(config, is_init=True)
+        return nullcontext()
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
