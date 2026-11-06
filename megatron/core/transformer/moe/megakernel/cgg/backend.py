@@ -1,0 +1,270 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Quick-hook adapter running CGG (EPCompOverlap's Collective GroupedGEMM) as an MCore MoE megakernel backend.
+
+A measurement hook, not the proper integration. MCore owns routing, parameters, DDP, the optimizer and the
+checkpoint format. CGG's driver (``cgg_layer.CggMoE`` from the EPCompOverlap ``cgg-quick-hook`` branch on
+PYTHONPATH) runs dispatch, the routed experts and combine, and reduce-adds the routed weight gradients into
+FP32 ``main_grad`` (H1). The shared expert is MCore's native module.
+
+FC1 rows are read gate|up interleaved in 32-row blocks (CGG's GLU layout). It is the same parameter with a
+differently ordered gate/up split; under i.i.d. init the model is distributed identically, but checkpoints do
+not transfer between this backend and MoK or the native path. The routed SwiGLU runs unclamped.
+"""
+
+from __future__ import annotations
+
+import warnings
+from types import MethodType
+from typing import TYPE_CHECKING
+
+import torch
+from torch import nn
+from torch.distributed import ProcessGroup
+
+from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
+from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
+from megatron.core.transformer.moe.megakernel.parameter_bridge import (
+    finish_weight_gradient as _finish_weight_gradient,
+)
+from megatron.core.transformer.moe.megakernel.parameter_bridge import (
+    main_grad_buffer as _main_grad_buffer,
+)
+
+if TYPE_CHECKING:
+    from megatron.core.transformer.transformer_config import TransformerConfig
+
+# One CGG driver per process serves every MoE layer, each by its construction index.
+_BACKENDS: list = []
+_DRIVER = None
+
+
+def _te_attr(param: nn.Parameter, name: str) -> torch.Tensor:
+    """A TE MXFP8 storage attribute (rowwise_data, _rowwise_scale_inv, ...) of ``param``."""
+    from megatron.core.transformer.moe.megakernel.mok.weights import _parameter_storage_attr
+
+    value = _parameter_storage_attr(param, name)
+    if value is None:
+        raise RuntimeError(f"CGG needs TE MXFP8 storage {name!r} on every routed expert parameter")
+    return value
+
+
+def _swizzle(compact: torch.Tensor, out: torch.Tensor) -> None:
+    """Compact E8M0 [rows, K/32] -> the GEMMs' SF atoms (rows % 128 == 0, K % 128 == 0), into ``out``."""
+    rows, blocks = compact.shape
+    out.view(rows // 128, blocks // 4, 32, 4, 4).copy_(
+        compact.reshape(rows // 128, 4, 32, blocks // 4, 4).permute(0, 3, 2, 1, 4)
+    )
+
+
+class CGGMegakernel(MegakernelBackend):
+    """Execute CGG using trainable parameters owned by native MCore modules."""
+
+    def __init__(
+        self,
+        config: TransformerConfig,
+        ep_group: ProcessGroup,
+        routed_experts: nn.Module,
+        shared_experts: nn.Module,
+        num_local_experts: int,
+    ) -> None:
+        super().__init__()
+        if not config.gradient_accumulation_fusion:
+            raise ValueError("CGG writes routed dW into main_grad: gradient_accumulation_fusion=True")
+        if not (config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param):
+            raise ValueError("CGG runs MXFP8 routed experts only: fp8_recipe=mxfp8 with fp8_param")
+        if config.moe_single_grouped_weight:
+            raise ValueError("CGG hook reads split per-expert routed weights")
+        if config.moe_mlp_glu_interleave_size is not None or config.moe_pad_expert_input_to_capacity:
+            raise ValueError("CGG hook: no GLU interleave config and no padding to capacity")
+        if config.moe_shared_expert_gate:
+            raise ValueError("CGG hook does not support the shared-expert gate")
+        if config.activation_func_clamp_value is not None:
+            warnings.warn(
+                "CGG quick hook: the routed SwiGLU runs WITHOUT activation_func_clamp_value "
+                f"({config.activation_func_clamp_value}); the shared expert keeps it",
+                stacklevel=2,
+            )
+        options = dict(config.moe_megakernel_backend_config or {})
+        self.dispatch_sms = int(options.get("cgg_dispatch_sms", 56))
+        self.combine_sms = int(options.get("cgg_combine_sms", 48))
+        self.capacity_factor = float(options.get("cgg_capacity_factor", 2.0))
+        # The native shared expert in BF16 (cgg_shared_expert_bf16): built BF16 by the factory, and run with TE's
+        # FP8 autocast off, since the model-wide MXFP8 autocast would otherwise quantize it.
+        self.shared_expert_bf16 = bool(options.get("cgg_shared_expert_bf16", False))
+
+        self.ep_group = ep_group
+        self.num_local_experts = num_local_experts
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = config.moe_ffn_hidden_size
+        self.topk = config.moe_router_topk
+        self.num_experts = config.num_moe_experts
+        fc1, fc2 = routed_experts.linear_fc1, routed_experts.linear_fc2
+        self._fc1_names, self._fc2_names = [], []
+        # Aliases of the MCore-owned Parameters, so DDP's forward pre-hook waits for their param-gather buckets.
+        for expert in range(num_local_experts):
+            for module, names, prefix in ((fc1, self._fc1_names, "fc1"), (fc2, self._fc2_names, "fc2")):
+                name = f"routed_{prefix}_weight{expert}"
+                self.register_parameter(name, module.get_parameter(f"weight{expert}"))
+                names.append(name)
+        # The native shared expert, called but not registered here: MoELayer owns it and its checkpoint entries.
+        object.__setattr__(self, "_shared_experts", shared_experts)
+        # MegatronModule.set_is_first_microbatch resets this once per optimizer iteration.
+        self.is_first_microbatch = True
+        self.layer_index = len(_BACKENDS)
+        _BACKENDS.append(self)
+
+    @property
+    def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
+        return tuple(getattr(self, name) for name in self._fc1_names)
+
+    @property
+    def routed_fc2_parameters(self) -> tuple[nn.Parameter, ...]:
+        return tuple(getattr(self, name) for name in self._fc2_names)
+
+    @property
+    def autograd_routed_parameters(self) -> tuple[nn.Parameter, ...]:
+        return self.routed_fc1_parameters + self.routed_fc2_parameters
+
+    def driver(self, tokens: int):
+        """The process's CGG driver, built at the first forward (collective over the EP group)."""
+        global _DRIVER
+        if _DRIVER is None:
+            try:
+                import cgg_layer
+            except ImportError as exc:
+                raise ImportError(
+                    "moe_megakernel_backend='cgg' needs EPCompOverlap (branch cgg-quick-hook) on PYTHONPATH "
+                    "and libnccl_ep on LD_LIBRARY_PATH"
+                ) from exc
+            _DRIVER = cgg_layer.CggMoE(
+                ep_group=self.ep_group,
+                num_layers=len(_BACKENDS),
+                tokens=tokens,
+                hidden=self.hidden_size,
+                ffn=self.intermediate_size,
+                top_k=self.topk,
+                num_experts=self.num_experts,
+                capacity=cgg_layer.capacity_rows(
+                    tokens, self.topk, self.num_local_experts, self.capacity_factor
+                ),
+                dispatch_sms=self.dispatch_sms,
+                combine_sms=self.combine_sms,
+            )
+        if _DRIVER.tokens != tokens:
+            raise RuntimeError(f"CGG driver built for {_DRIVER.tokens} tokens per rank, got {tokens}")
+        return _DRIVER
+
+    @torch.no_grad()
+    def refresh_weights(self, driver) -> None:
+        """Once per optimizer iteration: copy TE's MXFP8 bytes into CGG's four contiguous layouts (exact; no
+        requantization). Rowwise data feeds the forward GEMMs; columnwise data, transposed, the dgrads."""
+        if not self.is_first_microbatch:
+            return
+        weights = driver.layers[self.layer_index].weights
+        i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
+        u8 = lambda t: t.view(torch.uint8)
+        for e, (p1, p2) in enumerate(zip(self.routed_fc1_parameters, self.routed_fc2_parameters)):
+            # FC1 [2I, H]: forward B = rowwise (along H); dgrad B = columnwise^T [H, 2I] (along 2I).
+            u8(weights.fc1)[e * i2:(e + 1) * i2].copy_(u8(_te_attr(p1, "rowwise_data")).view(i2, h))
+            _swizzle(_te_attr(p1, "_rowwise_scale_inv").view(i2, h // 32),
+                     weights.fc1_atoms[e * i2 * h // 32:(e + 1) * i2 * h // 32])
+            u8(weights.fc1_t)[e * h:(e + 1) * h].copy_(u8(_te_attr(p1, "columnwise_data")).view(i2, h).t())
+            _swizzle(_te_attr(p1, "_columnwise_scale_inv").view(i2 // 32, h).t(),
+                     weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
+            # FC2 [H, I]: forward B = rowwise (along I); dGLU's B = columnwise^T [I, H] (along H).
+            u8(weights.fc2)[e * h:(e + 1) * h].copy_(u8(_te_attr(p2, "rowwise_data")).view(h, i))
+            _swizzle(_te_attr(p2, "_rowwise_scale_inv").view(h, i // 32),
+                     weights.fc2_atoms[e * h * i // 32:(e + 1) * h * i // 32])
+            u8(weights.fc2_t)[e * i:(e + 1) * i].copy_(u8(_te_attr(p2, "columnwise_data")).view(h, i).t())
+            _swizzle(_te_attr(p2, "_columnwise_scale_inv").view(h // 32, i).t(),
+                     weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
+        self.is_first_microbatch = False
+
+    def finish_routed_weight_gradients(self) -> tuple[torch.Tensor, ...]:
+        return tuple(_finish_weight_gradient(param) for param in self.autograd_routed_parameters)
+
+    # Checkpoint and device-move contract: as MoK's (native expert modules own every shard).
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        del prefix, sharded_offsets, metadata
+        return {}
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        del destination, prefix, keep_vars
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        del state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        self.is_first_microbatch = True
+
+    def _apply(self, *args, **kwargs):
+        """Keep externally attached parameter attributes across swap_tensors moves (see MoKMegakernel._apply)."""
+        snapshots = {
+            name: (param, dict(param.__dict__))
+            for name, param in self._parameters.items()
+            if param is not None
+        }
+        out = super()._apply(*args, **kwargs)
+        for name, (old_param, attrs) in snapshots.items():
+            new_param = self._parameters.get(name)
+            if new_param is None:
+                continue
+            for key, value in attrs.items():
+                if key in new_param.__dict__:
+                    continue
+                if isinstance(value, MethodType) and value.__self__ is old_param:
+                    value = MethodType(value.__func__, new_param)
+                setattr(new_param, key, value)
+        return out
+
+    def forward(
+        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
+    ) -> torch.Tensor:
+        original_shape = hidden_states.shape
+        x = hidden_states.reshape(-1, original_shape[-1]).contiguous()
+        probs = probs.reshape(x.shape[0], -1)
+        routing_map = routing_map.reshape(x.shape[0], -1)
+        router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
+        driver = self.driver(x.shape[0])
+        self.refresh_weights(driver)
+        routed = _CGGAutograd.apply(
+            self, x, router_weights, top_experts, *self.autograd_routed_parameters
+        )
+        if self.shared_expert_bf16:
+            import transformer_engine.pytorch as te
+
+            with te.fp8_autocast(enabled=False):
+                shared = self._shared_experts(hidden_states)
+        else:
+            shared = self._shared_experts(hidden_states)
+        if isinstance(shared, tuple):
+            shared = shared[0]
+        return routed.view(original_shape) + shared
+
+
+class _CGGAutograd(torch.autograd.Function):
+    """Autograd bridge from MCore parameters to the CGG driver."""
+
+    @staticmethod
+    def forward(ctx, module: CGGMegakernel, x, router_weights, top_experts, *parameters):
+        y = torch.empty_like(x)
+        _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y)
+        ctx.module = module
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        module = ctx.module
+        ctx.module = None
+        _DRIVER.set_main_grads(
+            module.layer_index,
+            [_main_grad_buffer(p) for p in module.routed_fc1_parameters],
+            [_main_grad_buffer(p) for p in module.routed_fc2_parameters],
+        )
+        grad_output = grad_output.contiguous()
+        d_x = torch.empty_like(grad_output)
+        d_router_weights = torch.empty(
+            (grad_output.shape[0], module.topk), dtype=torch.float32, device=grad_output.device
+        )
+        _DRIVER.backward(module.layer_index, grad_output, dx_out=d_x, dweights_out=d_router_weights)
+        return (None, d_x, d_router_weights, None, *module.finish_routed_weight_gradients())
