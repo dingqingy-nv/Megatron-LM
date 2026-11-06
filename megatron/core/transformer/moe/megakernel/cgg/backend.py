@@ -197,8 +197,11 @@ class CGGMegakernel(MegakernelBackend):
 
     @torch.no_grad()
     def refresh_weights(self, driver) -> None:
-        """Once per optimizer iteration: copy TE's MXFP8 bytes into CGG's four contiguous layouts (exact; no
-        requantization). Rowwise data feeds the forward GEMMs; columnwise data, transposed, the dgrads."""
+        """Once per optimizer iteration, exact (no requantization). FC1 forward and dGLU read copies of TE's bytes:
+        FC1 rowwise (along H) and FC2 columnwise transposed (along H). FC2 forward and FC1 dgrad read TE's FC2
+        rowwise and FC1 columnwise codes in place through the driver's per-expert address tables (set_codes, which
+        rewrites them only when an address moves). Every orientation's scales are swizzled into the driver's SF
+        atoms."""
         if not self.is_first_microbatch:
             return
         from megatron.core.transformer.moe.megakernel.mok.weights import _require_compact_mxfp8_scales
@@ -206,24 +209,26 @@ class CGGMegakernel(MegakernelBackend):
         weights = driver.layers[self.layer_index].weights
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
         u8 = lambda t: t.view(torch.uint8)
+        fc2_rowwise, fc1_columnwise = [], []
         for e, (p1, p2) in enumerate(zip(self.routed_fc1_parameters, self.routed_fc2_parameters)):
-            # The cache converts TE's compact scales; GEMM-swizzled ones would be misread silently.
+            # The atoms convert TE's compact scales; GEMM-swizzled ones would be misread silently.
             _require_compact_mxfp8_scales(p1, name=f"CGG routed fc1 expert {e}")
             _require_compact_mxfp8_scales(p2, name=f"CGG routed fc2 expert {e}")
-            # FC1 [2I, H]: forward B = rowwise (along H); dgrad B = columnwise^T [H, 2I] (along 2I).
+            # FC1 [2I, H]: forward B = rowwise copy (along H); dgrad B = columnwise in place (blocked along 2I).
             u8(weights.fc1)[e * i2:(e + 1) * i2].copy_(u8(_te_attr(p1, "rowwise_data")).view(i2, h))
             _swizzle(_te_attr(p1, "_rowwise_scale_inv").view(i2, h // 32),
                      weights.fc1_atoms[e * i2 * h // 32:(e + 1) * i2 * h // 32])
-            u8(weights.fc1_t)[e * h:(e + 1) * h].copy_(u8(_te_attr(p1, "columnwise_data")).view(i2, h).t())
+            fc1_columnwise.append(_te_attr(p1, "columnwise_data"))
             _swizzle(_te_attr(p1, "_columnwise_scale_inv").view(i2 // 32, h).t(),
                      weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
-            # FC2 [H, I]: forward B = rowwise (along I); dGLU's B = columnwise^T [I, H] (along H).
-            u8(weights.fc2)[e * h:(e + 1) * h].copy_(u8(_te_attr(p2, "rowwise_data")).view(h, i))
+            # FC2 [H, I]: forward B = rowwise in place (along I); dGLU's B = columnwise^T copy [I, H] (along H).
+            fc2_rowwise.append(_te_attr(p2, "rowwise_data"))
             _swizzle(_te_attr(p2, "_rowwise_scale_inv").view(h, i // 32),
                      weights.fc2_atoms[e * h * i // 32:(e + 1) * h * i // 32])
             u8(weights.fc2_t)[e * i:(e + 1) * i].copy_(u8(_te_attr(p2, "columnwise_data")).view(h, i).t())
             _swizzle(_te_attr(p2, "_columnwise_scale_inv").view(h // 32, i).t(),
                      weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
+        weights.set_codes(fc2_rowwise, fc1_columnwise)
         self.is_first_microbatch = False
         # Twice: at the first refresh and again after an optimizer step (stale columnwise data shows only then).
         if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and getattr(self, "_weights_checked", 0) < 2:
@@ -232,30 +237,41 @@ class CGGMegakernel(MegakernelBackend):
 
     @torch.no_grad()
     def _check_weights(self, weights) -> None:
-        """Diagnostic (CGG_HOOK_CHECK_WEIGHTS=1, once per layer): expert 0's four cached layouts dequantized against
-        TE's dequantized parameter. Rowwise copies must match to BF16 rounding; the columnwise ones differ only by
-        MXFP8's other blocking. A swapped transpose or a scrambled scale gives errors of order 1."""
+        """Diagnostic (CGG_HOOK_CHECK_WEIGHTS=1): expert 0's four layouts as the GEMMs read them (copies, or TE's codes
+        at the table's address, each with the driver's atoms) dequantized against TE's dequantized parameter; and
+        every in-place table entry against TE's storage address. Rowwise layouts must match to BF16 rounding; the
+        columnwise ones differ only by MXFP8's other blocking. A swapped transpose or a scrambled scale gives errors
+        of order 1."""
         from mxfp8_rubin import dequantize_mxfp8_rows
 
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
         p1, p2 = self.routed_fc1_parameters[0], self.routed_fc2_parameters[0]
+        tables = (weights.fc2_codes_table.tolist(), weights.fc1_t_codes_table.tolist())
+        expected = ([_te_attr(p, "rowwise_data").data_ptr() for p in self.routed_fc2_parameters],
+                    [_te_attr(p, "columnwise_data").data_ptr() for p in self.routed_fc1_parameters])
+        tables_match = list(tables) == list(expected)
+        # The GEMMs read expert 0 at tables[k][0], which is TE's storage when the tables match.
+        codes = lambda name, param, rows, cols: _te_attr(param, name).view(weights.fc1.dtype).view(rows, cols)
         w1, w2 = p1.dequantize().float(), p2.dequantize().float()
         rel = lambda a, b: float((a - b).norm() / b.norm().clamp_min(1e-30))
         checks = {
             "fc1 rowwise": rel(dequantize_mxfp8_rows(weights.fc1[:i2], _unswizzle(weights.fc1_atoms[:i2 * h // 32],
                                                                                   i2, h // 32)), w1),
-            "fc1 columnwise^T": rel(dequantize_mxfp8_rows(weights.fc1_t[:h], _unswizzle(
-                weights.fc1_t_atoms[:h * i2 // 32], h, i2 // 32)).t(), w1),
-            "fc2 rowwise": rel(dequantize_mxfp8_rows(weights.fc2[:h], _unswizzle(weights.fc2_atoms[:h * i // 32],
-                                                                                 h, i // 32)), w2),
+            "fc1 columnwise in place": rel(dequantize_mxfp8_rows(
+                codes("columnwise_data", p1, i2, h).t().contiguous(),
+                _unswizzle(weights.fc1_t_atoms[:h * i2 // 32], h, i2 // 32)).t(), w1),
+            "fc2 rowwise in place": rel(dequantize_mxfp8_rows(
+                codes("rowwise_data", p2, h, i), _unswizzle(weights.fc2_atoms[:h * i // 32], h, i // 32)), w2),
             "fc2 columnwise^T": rel(dequantize_mxfp8_rows(weights.fc2_t[:i], _unswizzle(
                 weights.fc2_t_atoms[:i * h // 32], i, h // 32)).t(), w2),
         }
-        ok = checks["fc1 rowwise"] < 1e-2 and checks["fc2 rowwise"] < 1e-2 and max(checks.values()) < 8e-2
+        ok = (checks["fc1 rowwise"] < 1e-2 and checks["fc2 rowwise in place"] < 1e-2 and max(checks.values()) < 8e-2
+              and tables_match)
         print(f"CGG_HOOK_CHECK_WEIGHTS layer {self.layer_index} rank {torch.distributed.get_rank()}: "
-              f"{'PASS' if ok else 'FAIL'} " + ", ".join(f"{k} {v:.2e}" for k, v in checks.items()), flush=True)
+              f"{'PASS' if ok else 'FAIL'} " + ", ".join(f"{k} {v:.2e}" for k, v in checks.items())
+              + f", tables {'match' if tables_match else 'MISMATCH'}", flush=True)
         if not ok:
-            raise RuntimeError(f"CGG weight cache does not match TE's parameters: {checks}")
+            raise RuntimeError(f"CGG weights do not match TE's parameters: {checks}, tables {tables} vs {expected}")
 
     def finish_routed_weight_gradients(self) -> tuple[torch.Tensor, ...]:
         return tuple(_finish_weight_gradient(param) for param in self.autograd_routed_parameters)
