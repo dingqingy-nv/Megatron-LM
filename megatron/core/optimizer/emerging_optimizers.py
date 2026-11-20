@@ -10,6 +10,7 @@ To add a new emerging optimizer:
 
 import inspect
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Literal, Optional, get_args
 
@@ -34,7 +35,11 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
+        NSCoeffT,
+        newton_schulz,
+        newton_schulz_tp,
+    )
 
     # It is necessary to import optimizers for the registry to work.
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
@@ -231,6 +236,54 @@ def _qkv_split_groups_are_complete(
     return local_start % split_width == 0 and local_rows % split_width == 0
 
 
+def _newton_schulz_tp_syrk(
+    x: torch.Tensor,
+    steps: int,
+    coefficient_type: str,
+    tp_group: torch.distributed.ProcessGroup,
+    partition_dim: int | None = None,
+    tp_mode: str = "duplicated",
+) -> torch.Tensor:
+    """``newton_schulz_tp`` with ``use_syrk=True`` forwarded to ``newton_schulz`` (DSV4_SYRK=1).
+
+    Mirrors emerging_optimizers' ``newton_schulz_tp`` branch for branch; the only difference is
+    that the symmetric products (``X @ X.mT`` and ``A @ A``) run through ``tsyrk_ex``. The
+    ``B @ X`` product stays on cuBLAS. ``newton_schulz`` uses the SYRK step only for 2-D inputs
+    under the BF16 ("medium") matmul precision; 3-D inputs keep the stock path here.
+    """
+    if x.ndim != 2:
+        return newton_schulz_tp(
+            x,
+            steps=steps,
+            coefficient_type=coefficient_type,
+            tp_group=tp_group,
+            partition_dim=partition_dim,
+            tp_mode=tp_mode,
+        )
+    if partition_dim is None:
+        # Non-TP params, and every param under tp_mode="blockwise" (the DSV4 proxy).
+        return newton_schulz(x, steps, coefficient_type, use_syrk=True)
+    if tp_mode == "duplicated":
+        x_shards = [torch.empty_like(x) for _ in range(tp_group.size())]
+        torch.distributed.all_gather(x_shards, x, tp_group)
+        global_x = torch.cat(x_shards, dim=partition_dim)
+        orthogonalized_x = newton_schulz(
+            global_x, steps, coefficient_type, tp_group=None, use_syrk=True
+        )
+        return orthogonalized_x.chunk(tp_group.size(), dim=partition_dim)[tp_group.rank()]
+    if tp_mode == "distributed":
+        if partition_dim == 0:
+            transpose = True
+        elif partition_dim == 1:
+            transpose = False
+        else:
+            raise ValueError(f"Invalid partition_dim: {partition_dim}")
+        return newton_schulz(
+            x, steps, coefficient_type, transpose=transpose, tp_group=tp_group, use_syrk=True
+        )
+    raise ValueError(f"Invalid tp_mode: {tp_mode}")
+
+
 # ===========================================================================
 # Registry – populated below only when emerging_optimizers is installed.
 # ===========================================================================
@@ -351,6 +404,17 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if split_qkv_per_head and not split_qkv:
             raise ValueError("split_qkv_per_head requires split_qkv=True")
 
+        # DSV4_SYRK=1 (read once here): route the Newton-Schulz symmetric products through
+        # emerging_optimizers' tsyrk_ex Triton kernel (newton_schulz(..., use_syrk=True)).
+        dsv4_syrk = os.environ.get("DSV4_SYRK", "0") == "1"
+        if dsv4_syrk:
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f'DSV4_SYRK=1: Muon Newton-Schulz uses use_syrk=True '
+                f'(fp32_matmul_prec={fp32_matmul_prec}; SYRK applies to 2-D inputs at "medium")',
+            )
+
         def scaled_orthogonalize_fn(
             grad: torch.Tensor,
             tp_group: torch.distributed.ProcessGroup,
@@ -376,7 +440,11 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             # Only forward the kwarg when enabled; older emerging_optimizers do not
             # accept it at all, and __init__ has already rejected use_syrk on those.
             ns_kwargs = {"use_syrk": True} if use_syrk else {}
-            orth_grad = newton_schulz_tp(
+            ns_fn = newton_schulz_tp
+            if dsv4_syrk:
+                # DSV4_SYRK=1 routes the symmetric products itself (shape-gated tsyrk).
+                ns_fn, ns_kwargs = _newton_schulz_tp_syrk, {}
+            orth_grad = ns_fn(
                 grad,
                 steps=num_ns_steps,
                 coefficient_type=coefficient_type,
