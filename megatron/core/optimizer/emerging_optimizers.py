@@ -150,6 +150,20 @@ def _get_qkv_split_shapes(model_cfg) -> list[int]:
     return [query_projection_size, model_cfg.kv_channels, model_cfg.kv_channels]
 
 
+_SYRK_FALLBACK_SHAPES = set()
+
+
+def _syrk_aligned(x: torch.Tensor) -> bool:
+    """tsyrk_ex builds TMA descriptors on the bf16 input (N, K) and output (N, N): every row
+    stride must be 16-byte aligned, so both dims must be multiples of 8. Other shapes keep the
+    cuBLAS path (bitwise equal, Batch A A2)."""
+    ok = x.ndim == 2 and x.shape[0] % 8 == 0 and x.shape[1] % 8 == 0
+    if not ok and tuple(x.shape) not in _SYRK_FALLBACK_SHAPES:
+        _SYRK_FALLBACK_SHAPES.add(tuple(x.shape))
+        logger.warning(f"DSV4_SYRK: shape {tuple(x.shape)} is not 8-aligned; NS uses cuBLAS for it")
+    return ok
+
+
 def _newton_schulz_tp_syrk(
     x: torch.Tensor,
     steps: int,
@@ -176,13 +190,13 @@ def _newton_schulz_tp_syrk(
         )
     if partition_dim is None:
         # Non-TP params, and every param under tp_mode="blockwise" (the DSV4 proxy).
-        return newton_schulz(x, steps, coefficient_type, use_syrk=True)
+        return newton_schulz(x, steps, coefficient_type, use_syrk=_syrk_aligned(x))
     if tp_mode == "duplicated":
         x_shards = [torch.empty_like(x) for _ in range(tp_group.size())]
         torch.distributed.all_gather(x_shards, x, tp_group)
         global_x = torch.cat(x_shards, dim=partition_dim)
         orthogonalized_x = newton_schulz(
-            global_x, steps, coefficient_type, tp_group=None, use_syrk=True
+            global_x, steps, coefficient_type, tp_group=None, use_syrk=_syrk_aligned(global_x)
         )
         return orthogonalized_x.chunk(tp_group.size(), dim=partition_dim)[tp_group.rank()]
     if tp_mode == "distributed":
@@ -193,7 +207,12 @@ def _newton_schulz_tp_syrk(
         else:
             raise ValueError(f"Invalid partition_dim: {partition_dim}")
         return newton_schulz(
-            x, steps, coefficient_type, transpose=transpose, tp_group=tp_group, use_syrk=True
+            x,
+            steps,
+            coefficient_type,
+            transpose=transpose,
+            tp_group=tp_group,
+            use_syrk=_syrk_aligned(x),
         )
     raise ValueError(f"Invalid tp_mode: {tp_mode}")
 
