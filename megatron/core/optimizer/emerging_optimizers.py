@@ -8,6 +8,7 @@ To add a new emerging optimizer:
   3. Add an ``EmergingOptimizerEntry`` to ``_EMERGING_OPTIMIZERS`` at the bottom.
 """
 
+import collections
 import inspect
 import logging
 import os
@@ -236,18 +237,152 @@ def _qkv_split_groups_are_complete(
     return local_start % split_width == 0 and local_rows % split_width == 0
 
 
-_SYRK_FALLBACK_SHAPES = set()
+# ---------------------------------------------------------------------------
+# DSV4_SYRK=1: tsyrk_ex for the expert Newton-Schulz shapes only, one fixed Triton config each
+# ---------------------------------------------------------------------------
+# NS-oriented input shapes (rows <= cols, as newton_schulz orients them) that run the symmetric
+# products (X @ X.mT, A @ A) through emerging_optimizers' syrk_kernel_bf16: expert fc1 X [6144, 7168]
+# and expert fc2 X = W.mT [3072, 7168] (Batch A A2). Every other shape keeps the stock cuBLAS NS.
+_SYRK_ROUTED_NS_SHAPES = frozenset({(6144, 7168), (3072, 7168)})
+
+# One syrk_kernel_bf16 config per kernel key (N, K, TRANS): the fastest of 174 compilable configs in a
+# per-config sweep on Rubin (Rhea job 84816, CUPTI kernel medians; every config was bitwise equal to
+# the nvjet product):
+# (TILE_M, TILE_N, TILE_K, GROUP_SIZE_M, num_warps, num_stages).
+# The kernel is called with this config directly instead of through triton.autotune, so a rank
+# compiles one kernel per (key, alpha, beta): 7 for the routed shapes under deepseekv4 coefficients,
+# instead of autotuning up to 180 configs for every distinct NS shape.
+_SYRK_FIXED_CONFIGS = {
+    (6144, 7168, False): (128, 256, 64, 2, 4, 4),  # fc1 line 315: X @ X.mT
+    (6144, 6144, False): (128, 256, 64, 4, 8, 4),  # fc1 line 318: c * A @ A + b * A
+    (3072, 7168, True): (128, 256, 128, 8, 8, 3),  # fc2 line 315, first NS step (X = W.mT is column-major)
+    (3072, 7168, False): (128, 256, 64, 4, 4, 4),  # fc2 line 315, NS steps 2-10
+    (3072, 3072, False): (128, 256, 64, 2, 8, 3),  # fc2 line 318
+}
+
+_SYRK_ROUTE = {"syrk": collections.Counter(), "cublas": collections.Counter()}
+_SYRK_STATE = {"unknown_keys": set()}
 
 
-def _syrk_aligned(x: torch.Tensor) -> bool:
-    """tsyrk_ex builds TMA descriptors on the bf16 input (N, K) and output (N, N): every row
-    stride must be 16-byte aligned, so both dims must be multiples of 8. Other shapes keep the
-    cuBLAS path (bitwise equal, Batch A A2)."""
-    ok = x.ndim == 2 and x.shape[0] % 8 == 0 and x.shape[1] % 8 == 0
-    if not ok and tuple(x.shape) not in _SYRK_FALLBACK_SHAPES:
-        _SYRK_FALLBACK_SHAPES.add(tuple(x.shape))
-        logger.warning(f"DSV4_SYRK: shape {tuple(x.shape)} is not 8-aligned; NS uses cuBLAS for it")
-    return ok
+def _syrk_rank() -> int:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_rank()
+    return int(os.environ.get("RANK", os.environ.get("SLURM_PROCID", "0")))
+
+
+def _syrk_log(msg: str) -> None:
+    # Per-rank line on stdout (the routed shape set differs per rank).
+    print(f"[DSV4_SYRK rank {_syrk_rank()}] {msg}", flush=True)
+
+
+def _tsyrk_fixed(
+    a: torch.Tensor,
+    c: torch.Tensor | None = None,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    skip_upper_triangle: bool = False,
+) -> torch.Tensor:
+    """``tsyrk_ex`` with the config fixed per (N, K, TRANS) from ``_SYRK_FIXED_CONFIGS``.
+
+    Same kernel (``syrk_kernel_bf16``), arguments and checks as emerging_optimizers' ``tsyrk_ex``; the
+    tensor-descriptor block shapes are set here the way the autotuner's pre-hook sets them. Keys without
+    a fixed config use the stock autotuned ``tsyrk_ex`` (logged once per key).
+    """
+    from emerging_optimizers.triton_kernels import syrk as syrk_mod
+    from triton import cdiv
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    if a.dtype != torch.bfloat16 or a.dim() != 2:
+        raise TypeError("tsyrk: input must be a 2-D bfloat16 tensor")
+    if not (a.is_contiguous() or a.T.is_contiguous()):
+        raise TypeError("tsyrk: a or a.T must be contiguous")
+    n, k = a.shape
+    if not ((c is None and beta == 0.0) or (c is not None and c.shape == (n, n))):
+        raise RuntimeError("tsyrk: if c is provided, c must be of shape (N, N)")
+    is_trans = a.T.is_contiguous()
+    cfg = _SYRK_FIXED_CONFIGS.get((n, k, is_trans))
+    if cfg is None:
+        if (n, k, is_trans) not in _SYRK_STATE["unknown_keys"]:
+            _SYRK_STATE["unknown_keys"].add((n, k, is_trans))
+            _syrk_log(f"no fixed config for (N, K, TRANS)={(n, k, is_trans)}; using autotuned tsyrk_ex")
+        return syrk_mod.tsyrk_ex(a, c, alpha=alpha, beta=beta, skip_upper_triangle=skip_upper_triangle)
+    tile_m, tile_n, tile_k, group_m, num_warps, num_stages = cfg
+    d = torch.empty((n, n), device=a.device, dtype=a.dtype)
+    if is_trans:
+        a = a.T
+    a_desc = TensorDescriptor(a, a.shape, a.stride(), [tile_k, tile_m] if is_trans else [tile_m, tile_k])
+    a_t_desc = TensorDescriptor(a, a.shape, a.stride(), [tile_k, tile_n] if is_trans else [tile_n, tile_k])
+    d_desc = TensorDescriptor(d, d.shape, d.stride(), [tile_m, tile_n])
+    d_t_desc = TensorDescriptor(d, d.shape, d.stride(), [tile_n, tile_m])
+    if beta != 0.0:
+        if not (c.is_contiguous() or c.T.is_contiguous()):
+            raise RuntimeError("tsyrk: c or c.T must be contiguous")
+        c = c.T if c.T.is_contiguous() else c
+        c_desc = TensorDescriptor(c, c.shape, c.stride(), [tile_m, tile_n])
+    else:
+        c_desc = None
+    grid = (cdiv(n, tile_m) * cdiv(n, tile_n),)
+    syrk_mod.syrk_kernel_bf16.fn[grid](
+        d_desc,
+        d_t_desc,
+        a_desc,
+        a_t_desc,
+        c_desc,
+        alpha,
+        beta,
+        skip_upper_triangle,
+        is_trans,
+        n,
+        k,
+        TILE_M=tile_m,
+        TILE_N=tile_n,
+        TILE_K=tile_k,
+        GROUP_SIZE_M=group_m,
+        WARP_SPECIALIZE=False,
+        num_warps=num_warps,
+        num_stages=num_stages,
+        num_ctas=1,
+    )
+    return d
+
+
+def _syrk_routed(x: torch.Tensor, transpose: bool | None = None) -> bool:
+    """True if this NS input runs the fixed-config tsyrk path; counts the shape for the route log."""
+    if x.ndim != 2:
+        return False
+    rows, cols = x.shape
+    if transpose is None:
+        transpose = rows > cols  # newton_schulz's own orientation rule
+    ns_shape = (cols, rows) if transpose else (rows, cols)
+    routed = ns_shape in _SYRK_ROUTED_NS_SHAPES
+    _SYRK_ROUTE["syrk" if routed else "cublas"][tuple(x.shape)] += 1
+    return routed
+
+
+def _syrk_log_routes() -> None:
+    """Log this rank's NS shape sets per path, as [shape]xcount (called after an optimizer's first step)."""
+    fmt = lambda cnt: ", ".join(f"{list(s)}x{n}" for s, n in sorted(cnt.items())) or "none"
+    _syrk_log(
+        f"NS routes after first optimizer step: tsyrk(fixed config) {sum(_SYRK_ROUTE['syrk'].values())} matrices "
+        f"[{fmt(_SYRK_ROUTE['syrk'])}]; nvjet/cuBLAS {sum(_SYRK_ROUTE['cublas'].values())} matrices "
+        f"[{fmt(_SYRK_ROUTE['cublas'])}]; TRITON_CACHE_DIR={os.environ.get('TRITON_CACHE_DIR')}"
+    )
+
+
+def _newton_schulz_syrk(x: torch.Tensor, steps: int, coefficient_type: str, **kwargs) -> torch.Tensor:
+    """``newton_schulz(..., use_syrk=True)`` with ``tsyrk_ex`` swapped for ``_tsyrk_fixed`` during the call.
+
+    ``newton_schulz_step_tsyrk`` looks up ``triton_kernels.tsyrk_ex`` at call time; the swap is undone
+    before returning.
+    """
+    from emerging_optimizers import triton_kernels
+
+    stock = triton_kernels.tsyrk_ex
+    triton_kernels.tsyrk_ex = _tsyrk_fixed
+    try:
+        return newton_schulz(x, steps, coefficient_type, use_syrk=True, **kwargs)
+    finally:
+        triton_kernels.tsyrk_ex = stock
 
 
 def _newton_schulz_tp_syrk(
@@ -258,12 +393,13 @@ def _newton_schulz_tp_syrk(
     partition_dim: int | None = None,
     tp_mode: str = "duplicated",
 ) -> torch.Tensor:
-    """``newton_schulz_tp`` with ``use_syrk=True`` forwarded to ``newton_schulz`` (DSV4_SYRK=1).
+    """``newton_schulz_tp`` for DSV4_SYRK=1: routed expert shapes use the fixed-config tsyrk path.
 
-    Mirrors emerging_optimizers' ``newton_schulz_tp`` branch for branch; the only difference is
-    that the symmetric products (``X @ X.mT`` and ``A @ A``) run through ``tsyrk_ex``. The
-    ``B @ X`` product stays on cuBLAS. ``newton_schulz`` uses the SYRK step only for 2-D inputs
-    under the BF16 ("medium") matmul precision; 3-D inputs keep the stock path here.
+    Mirrors emerging_optimizers' ``newton_schulz_tp`` branch for branch. For 2-D inputs whose NS shape is
+    in ``_SYRK_ROUTED_NS_SHAPES`` the symmetric products (``X @ X.mT`` and ``A @ A``) run through
+    ``syrk_kernel_bf16`` with a fixed config; ``B @ X`` stays on cuBLAS. All other inputs, including
+    every dense shape and 3-D inputs, call the stock ``newton_schulz`` exactly as ``newton_schulz_tp``.
+    SYRK only applies under the BF16 ("medium") matmul precision (``newton_schulz``'s own rule).
     """
     if x.ndim != 2:
         return newton_schulz_tp(
@@ -276,14 +412,17 @@ def _newton_schulz_tp_syrk(
         )
     if partition_dim is None:
         # Non-TP params, and every param under tp_mode="blockwise" (the DSV4 proxy).
-        return newton_schulz(x, steps, coefficient_type, use_syrk=_syrk_aligned(x))
+        if _syrk_routed(x):
+            return _newton_schulz_syrk(x, steps, coefficient_type)
+        return newton_schulz(x, steps, coefficient_type)
     if tp_mode == "duplicated":
         x_shards = [torch.empty_like(x) for _ in range(tp_group.size())]
         torch.distributed.all_gather(x_shards, x, tp_group)
         global_x = torch.cat(x_shards, dim=partition_dim)
-        orthogonalized_x = newton_schulz(
-            global_x, steps, coefficient_type, tp_group=None, use_syrk=_syrk_aligned(global_x)
-        )
+        if _syrk_routed(global_x):
+            orthogonalized_x = _newton_schulz_syrk(global_x, steps, coefficient_type, tp_group=None)
+        else:
+            orthogonalized_x = newton_schulz(global_x, steps, coefficient_type, tp_group=None)
         return orthogonalized_x.chunk(tp_group.size(), dim=partition_dim)[tp_group.rank()]
     if tp_mode == "distributed":
         if partition_dim == 0:
@@ -292,14 +431,10 @@ def _newton_schulz_tp_syrk(
             transpose = False
         else:
             raise ValueError(f"Invalid partition_dim: {partition_dim}")
-        return newton_schulz(
-            x,
-            steps,
-            coefficient_type,
-            transpose=transpose,
-            tp_group=tp_group,
-            use_syrk=_syrk_aligned(x),
-        )
+        kwargs = dict(transpose=transpose, tp_group=tp_group)
+        if _syrk_routed(x, transpose):
+            return _newton_schulz_syrk(x, steps, coefficient_type, **kwargs)
+        return newton_schulz(x, steps, coefficient_type, **kwargs)
     raise ValueError(f"Invalid tp_mode: {tp_mode}")
 
 
@@ -423,15 +558,25 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if split_qkv_per_head and not split_qkv:
             raise ValueError("split_qkv_per_head requires split_qkv=True")
 
-        # DSV4_SYRK=1 (read once here): route the Newton-Schulz symmetric products through
-        # emerging_optimizers' tsyrk_ex Triton kernel (newton_schulz(..., use_syrk=True)).
+        # DSV4_SYRK=1 (read once here): the expert NS shapes (_SYRK_ROUTED_NS_SHAPES) run their
+        # symmetric products through syrk_kernel_bf16 with one fixed config per kernel; every other
+        # shape keeps cuBLAS. DSV4_SYRK_TRITON_CACHE_ROOT=<node-local dir> gives each rank its own
+        # Triton cache, <root>/rank<global rank>, set here before any tsyrk compile.
         dsv4_syrk = os.environ.get("DSV4_SYRK", "0") == "1"
+        self._dsv4_syrk = dsv4_syrk
         if dsv4_syrk:
+            cache_root = os.environ.get("DSV4_SYRK_TRITON_CACHE_ROOT")
+            if cache_root:
+                cache_dir = os.path.join(cache_root, f"rank{_syrk_rank()}")
+                os.makedirs(cache_dir, exist_ok=True)
+                os.environ["TRITON_CACHE_DIR"] = cache_dir
             log_single_rank(
                 logger,
                 logging.INFO,
-                f'DSV4_SYRK=1: Muon Newton-Schulz uses use_syrk=True '
-                f'(fp32_matmul_prec={fp32_matmul_prec}; SYRK applies to 2-D inputs at "medium")',
+                f'DSV4_SYRK=1: Muon NS uses fixed-config tsyrk for NS shapes '
+                f'{sorted(_SYRK_ROUTED_NS_SHAPES)}, cuBLAS for all others '
+                f'(fp32_matmul_prec={fp32_matmul_prec}; SYRK applies at "medium"); '
+                f'TRITON_CACHE_DIR={os.environ.get("TRITON_CACHE_DIR")}',
             )
 
         def scaled_orthogonalize_fn(
@@ -963,6 +1108,15 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             ),
         )
         return self._restore_local_qkv_grad(gathered_grad, tp_slice)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        """OrthogonalizedOptimizer.step; with DSV4_SYRK=1 also logs this rank's NS routes once."""
+        loss = super().step(closure)
+        if getattr(self, "_dsv4_syrk", False) and not getattr(self, "_dsv4_syrk_logged", False):
+            self._dsv4_syrk_logged = True  # once per optimizer instance; counts are cumulative
+            _syrk_log_routes()
+        return loss
 
     def orthogonalize(self, p: torch.Tensor, grad: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Orthogonalize the momentum.
