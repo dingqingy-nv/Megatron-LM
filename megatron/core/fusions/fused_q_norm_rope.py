@@ -14,11 +14,17 @@ grad-enabled Inductor graph also rounds the rsqrt to bf16). The rotation pairs c
 contiguous THD (CP) form does. The row positions are looked up once per forward call, by a
 small kernel, and kept for the backward; so is the fp32 rstd of each (token, head) when q needs
 a gradient (2 MB per call at [4096, 128, 512], held until the backward).
+
+G4b-1 (opt-in, ``DSV4_G4b1=1``): when ``linear_q_up_proj``'s backward quantizes its grad output
+to E4M3 MXFP8 (:func:`mxfp8_grad_output_quantizer`), the backward instead runs the CuTe DSL kernel
+in ``fused_q_norm_rope_mxfp8_grad`` and returns the gradient of q as that ``MXFP8Tensor``, so TE
+skips its own quantize of it.
 """
 
 from __future__ import annotations
 
 import os
+from typing import Optional
 
 import torch
 from torch import Tensor
@@ -270,7 +276,9 @@ class _FusedQNormRoPE(torch.autograd.Function):
     """``rope(rmsnorm(q))`` per head, with the backward described in the module docstring."""
 
     @staticmethod
-    def forward(ctx, q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start):
+    def forward(
+        ctx, q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start, grad_output_quantizer
+    ):
         tokens = q.shape[0]
         x = q.view(tokens, num_heads, q.shape[-1] // num_heads)
         pos = _thd_positions(cu_seqlens, tokens, global_start)
@@ -283,12 +291,24 @@ class _FusedQNormRoPE(torch.autograd.Function):
         ctx.save_for_backward(q, rstd, cos, sin, pos)
         ctx.num_heads = num_heads
         ctx.emb_dim = emb_dim
+        ctx.grad_output_quantizer = grad_output_quantizer if rstd is not None else None
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
         q, rstd, cos, sin, pos = ctx.saved_tensors
         x = q.view(q.shape[0], ctx.num_heads, q.shape[-1] // ctx.num_heads)
+        quantizer = ctx.grad_output_quantizer
+        if quantizer is not None:
+            from megatron.core.fusions.fused_q_norm_rope_mxfp8_grad import (
+                launch_q_norm_rope_bwd_mxfp8,
+            )
+
+            grad_q = quantizer.make_empty(q.shape, dtype=q.dtype, device=q.device)
+            launch_q_norm_rope_bwd_mxfp8(
+                x, grad_out.contiguous(), rstd, cos, sin, pos, ctx.emb_dim, grad_q
+            )
+            return grad_q, None, None, None, None, None, None, None, None
         grad_q = torch.empty_like(q)
         _launch_bwd(
             x,
@@ -301,7 +321,7 @@ class _FusedQNormRoPE(torch.autograd.Function):
             ctx.emb_dim,
             *_BWD_CONFIG,
         )
-        return grad_q, None, None, None, None, None, None, None
+        return grad_q, None, None, None, None, None, None, None, None
 
 
 def fused_q_norm_rope(
@@ -313,6 +333,7 @@ def fused_q_norm_rope(
     eps: float,
     cu_seqlens: Tensor,
     global_start: int,
+    grad_output_quantizer=None,
 ) -> Tensor:
     """Per-head RMSNorm (no weight) then MLA RoPE of the trailing ``emb_dim`` channels.
 
@@ -325,6 +346,8 @@ def fused_q_norm_rope(
         cos/sin: [max_seq_len, 1, 1, emb_dim] RoPE tables.
         cu_seqlens: [seq_num + 1] packed (padded) sequence boundaries.
         global_start: global packed row of q's first row (this CP rank's offset).
+        grad_output_quantizer: from :func:`mxfp8_grad_output_quantizer` (G4b-1, opt-in); the
+            gradient of q is then returned as an MXFP8Tensor made with it.
 
     Returns:
         [tokens, num_heads, head_dim] query.
@@ -334,4 +357,61 @@ def fused_q_norm_rope(
     head_dim = q.shape[-1] // num_heads
     assert fused_q_norm_rope_supported(head_dim, emb_dim)
     assert cos.stride(-1) == 1 and sin.stride(-1) == 1
-    return _FusedQNormRoPE.apply(q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start)
+    if grad_output_quantizer is not None:
+        from megatron.core.fusions.fused_q_norm_rope_mxfp8_grad import mxfp8_grad_tables_ok
+
+        if not mxfp8_grad_tables_ok(q.shape[0], num_heads, head_dim, emb_dim, cos, sin):
+            grad_output_quantizer = None
+    return _FusedQNormRoPE.apply(
+        q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start, grad_output_quantizer
+    )
+
+
+def mxfp8_grad_output_quantizer(linear, num_heads: int, emb_dim: int) -> Optional[object]:
+    """G4b-1: a quantizer for ``linear``'s grad output when DSV4_G4b1=1 and its backward
+    quantizes that grad to E4M3 MXFP8; None otherwise (the bf16 backward and TE's quantize run).
+
+    That is a te.Linear without bias, sequence parallelism or Userbuffers whose last forward ran
+    under an MXFP8 recipe with E4M3 gradients and no backward override; its dgrad and wgrad GEMMs
+    then take rowwise and columnwise data with GEMM-swizzled scales, which is what the quantizer
+    makes (TE's own grad-output quantizer settings, except that it makes an ``MXFP8Tensor``
+    rather than the storage class, so autograd can carry it to ``linear``'s backward). Call it
+    after ``linear``'s forward, with grad enabled, and pass the result to fused_q_norm_rope.
+    """
+    from megatron.core.fusions import fused_q_norm_rope_mxfp8_grad as mx
+
+    if not (mx.g4b1_enabled() and torch.is_grad_enabled()):
+        return None
+    try:
+        import transformer_engine as te
+        import transformer_engine_torch as tex
+        from transformer_engine.common.recipe import Format
+        from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+    except ImportError:
+        return None
+    if not isinstance(linear, te.pytorch.Linear) or not getattr(linear, "fp8", False):
+        return None
+    recipe = linear.fp8_meta.get("recipe")
+    if (
+        recipe is None
+        or not recipe.mxfp8()
+        or recipe.fp8_format != Format.E4M3
+        or getattr(recipe, "backward_override", None) is not None
+        or getattr(linear, "fp8_calibration", False)
+        or getattr(linear, "use_bias", True)
+        or getattr(linear, "sequence_parallel", True)
+        or any(
+            getattr(linear, name, False)
+            for name in ("ub_overlap_ag_dgrad", "ub_overlap_rs_dgrad", "ub_bulk_dgrad", "ub_bulk_wgrad")
+        )
+    ):
+        return None
+    out_features = linear.weight.shape[0]
+    if out_features % num_heads != 0:
+        return None
+    # The token count is checked again at the backward's make_empty; here only the width.
+    if not mx.mxfp8_grad_supported(128, num_heads, out_features // num_heads, emb_dim):
+        return None
+    quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+    quantizer.optimize_for_gemm = True
+    return quantizer
