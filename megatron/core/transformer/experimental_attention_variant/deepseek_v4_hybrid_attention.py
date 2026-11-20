@@ -22,6 +22,7 @@ from megatron.core.fusions.fused_q_norm_rope import (
     fused_q_norm_rope,
     fused_q_norm_rope_disabled,
     fused_q_norm_rope_supported,
+    mxfp8_grad_output_quantizer,
 )
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -817,6 +818,12 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                     cu_seqlens_q,
                     # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
                     cp_group.rank() * q.shape[0],
+                    # G4b-1 (DSV4_G4b1=1): the backward emits q_up's MXFP8 grad output.
+                    grad_output_quantizer=mxfp8_grad_output_quantizer(
+                        self.linear_q_up_proj,
+                        self.num_attention_heads_per_partition,
+                        self.config.qk_pos_emb_head_dim,
+                    ),
                 )
             else:
                 # q: [num_tokens, n, q_head_dim]
