@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -721,6 +722,19 @@ class TopKRouter(Router):
             / bsz
         )
 
+        # CP-R2 (opt-in, DSV4_CPR2=1): the count all-reduce above already summed this
+        # domain's valid tokens per sequence. With one sequence per micro-batch every valid
+        # token selects exactly topk experts in its row, and without a padding mask every
+        # rank holds the same row count, so total_num_tokens * bsz equals the all-reduced
+        # valid_token_count and the second all-reduce in attach_and_log_load_balancing_loss
+        # is skipped. Other cases (bsz > 1 with a padding mask) keep the all-reduce.
+        seq_aux_scale_num_tokens = None
+        if os.environ.get("DSV4_CPR2", "0") == "1":
+            if bsz == 1:
+                seq_aux_scale_num_tokens = total_num_tokens
+            elif not with_padding_mask:
+                seq_aux_scale_num_tokens = total_num_tokens * bsz
+
         probs = self.attach_and_log_load_balancing_loss(
             probs,
             seq_aux_loss_coeff,
@@ -732,6 +746,7 @@ class TopKRouter(Router):
             valid_token_count=num_valid_tokens,
             aux_loss_logging_reduce_groups=aux_loss_groups.metric_pre_reduce_groups,
             aux_loss_scale_reduce_groups=aux_loss_groups.loss_reduce_groups,
+            aux_loss_scale_num_tokens=seq_aux_scale_num_tokens,
         )
         return probs
 
