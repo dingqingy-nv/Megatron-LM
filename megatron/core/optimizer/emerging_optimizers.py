@@ -10,6 +10,7 @@ To add a new emerging optimizer:
 
 import inspect
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Literal, Optional, get_args
 
@@ -28,7 +29,11 @@ try:
         OrthogonalizedOptimizer,
         get_muon_scale_factor,
     )
-    from emerging_optimizers.orthogonalized_optimizers.muon_utils import NSCoeffT, newton_schulz_tp
+    from emerging_optimizers.orthogonalized_optimizers.muon_utils import (
+        NSCoeffT,
+        newton_schulz,
+        newton_schulz_tp,
+    )
 
     # It is necessary to import optimizers for the registry to work.
     from emerging_optimizers.scalar_optimizers import Lion  # pylint: disable=unused-import
@@ -145,6 +150,54 @@ def _get_qkv_split_shapes(model_cfg) -> list[int]:
     return [query_projection_size, model_cfg.kv_channels, model_cfg.kv_channels]
 
 
+def _newton_schulz_tp_syrk(
+    x: torch.Tensor,
+    steps: int,
+    coefficient_type: str,
+    tp_group: torch.distributed.ProcessGroup,
+    partition_dim: int | None = None,
+    tp_mode: str = "duplicated",
+) -> torch.Tensor:
+    """``newton_schulz_tp`` with ``use_syrk=True`` forwarded to ``newton_schulz`` (DSV4_SYRK=1).
+
+    Mirrors emerging_optimizers' ``newton_schulz_tp`` branch for branch; the only difference is
+    that the symmetric products (``X @ X.mT`` and ``A @ A``) run through ``tsyrk_ex``. The
+    ``B @ X`` product stays on cuBLAS. ``newton_schulz`` uses the SYRK step only for 2-D inputs
+    under the BF16 ("medium") matmul precision; 3-D inputs keep the stock path here.
+    """
+    if x.ndim != 2:
+        return newton_schulz_tp(
+            x,
+            steps=steps,
+            coefficient_type=coefficient_type,
+            tp_group=tp_group,
+            partition_dim=partition_dim,
+            tp_mode=tp_mode,
+        )
+    if partition_dim is None:
+        # Non-TP params, and every param under tp_mode="blockwise" (the DSV4 proxy).
+        return newton_schulz(x, steps, coefficient_type, use_syrk=True)
+    if tp_mode == "duplicated":
+        x_shards = [torch.empty_like(x) for _ in range(tp_group.size())]
+        torch.distributed.all_gather(x_shards, x, tp_group)
+        global_x = torch.cat(x_shards, dim=partition_dim)
+        orthogonalized_x = newton_schulz(
+            global_x, steps, coefficient_type, tp_group=None, use_syrk=True
+        )
+        return orthogonalized_x.chunk(tp_group.size(), dim=partition_dim)[tp_group.rank()]
+    if tp_mode == "distributed":
+        if partition_dim == 0:
+            transpose = True
+        elif partition_dim == 1:
+            transpose = False
+        else:
+            raise ValueError(f"Invalid partition_dim: {partition_dim}")
+        return newton_schulz(
+            x, steps, coefficient_type, transpose=transpose, tp_group=tp_group, use_syrk=True
+        )
+    raise ValueError(f"Invalid tp_mode: {tp_mode}")
+
+
 # ===========================================================================
 # Registry – populated below only when emerging_optimizers is installed.
 # ===========================================================================
@@ -182,6 +235,18 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
         if num_ns_steps < 1:
             raise ValueError(f"num_ns_steps must be at least 1, got {num_ns_steps}")
 
+        # DSV4_SYRK=1 (read once here): route the Newton-Schulz symmetric products through
+        # emerging_optimizers' tsyrk_ex Triton kernel (newton_schulz(..., use_syrk=True)).
+        use_syrk = os.environ.get("DSV4_SYRK", "0") == "1"
+        if use_syrk:
+            log_single_rank(
+                logger,
+                logging.INFO,
+                f'DSV4_SYRK=1: Muon Newton-Schulz uses use_syrk=True '
+                f'(fp32_matmul_prec={fp32_matmul_prec}; SYRK applies to 2-D inputs at "medium")',
+            )
+        ns_tp_fn = _newton_schulz_tp_syrk if use_syrk else newton_schulz_tp
+
         def scaled_orthogonalize_fn(
             grad: torch.Tensor,
             tp_group: torch.distributed.ProcessGroup,
@@ -197,7 +262,7 @@ class TensorParallelMuon(OrthogonalizedOptimizer):
             size = [grad.size(-2), grad.size(-1)]
             if partition_dim is not None:
                 size[partition_dim] *= get_pg_size(tp_group)
-            orth_grad = newton_schulz_tp(
+            orth_grad = ns_tp_fn(
                 grad,
                 steps=num_ns_steps,
                 coefficient_type=coefficient_type,
