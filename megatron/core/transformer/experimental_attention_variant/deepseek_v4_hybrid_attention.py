@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
+import os
 import warnings
 from dataclasses import dataclass
 from functools import partial
@@ -46,6 +47,11 @@ if HAVE_TE:
     from megatron.core.extensions.transformer_engine import TELinear, set_save_original_input
 else:
     TEColumnParallelLinear, TELinear, set_save_original_input = (None, None, None)
+
+
+def _x13_keep_q_up_enabled() -> bool:
+    """Return whether DSV4_X13=1 keeps the Q-up output under mla_up_proj recompute."""
+    return os.environ.get("DSV4_X13", "0") == "1"
 
 
 @torch.compile
@@ -148,6 +154,13 @@ class DSv4HybridAttention(Attention):
             and "mla_up_proj" in self.config.recompute_modules
         )
         self.qkv_up_checkpoint = None
+        # X13 (DSV4_X13=1, default off): under mla_up_proj recompute, run the Q-up GEMM outside
+        # the checkpoint. Its bf16 output is saved as the checkpoint input (about 512 MiB per
+        # layer x microbatch at 4,096 tokens x 128 x 512) and TE saves its MXFP8 input for wgrad,
+        # so backward no longer recomputes the Q-up fprop GEMM, its input quantize and its scale
+        # swizzle. The Q norm/RoPE and the whole KV path are still recomputed. Numerics are
+        # unchanged: the same GEMM on the same quantized operands, run once instead of twice.
+        self.keep_q_up_output = self.recompute_up_proj and _x13_keep_q_up_enabled()
 
         self.softmax_scale = None
 
@@ -902,10 +915,18 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             When sequence packing enabled, the input tensors adopt a packed shape of [t, ...];
             otherwise, they maintain the unpacked shape [s, b, ...]. In subsequent code comments,
             we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
+
+            With ``q_up_done`` (X13), ``q_compressed`` is already the Q-up output. Every path
+            below normalizes it out of place before any in-place RoPE, so the saved checkpoint
+            input is never modified.
             """
-            # q_compressed: [num_tokens, q_lora_rank]
-            # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-            q, _ = self.linear_q_up_proj(q_compressed)
+            if q_up_done:
+                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
+                q = q_compressed
+            else:
+                # q_compressed: [num_tokens, q_lora_rank]
+                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
+                q, _ = self.linear_q_up_proj(q_compressed)
 
             cp_size = cp_group.size()
             # The THD CP path normalizes and rotates q in one kernel (forward, recompute and
@@ -1091,13 +1112,21 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 return query, key, value
             return query, key, value, boundary_kv
 
+        q_up_done = False
         if self.recompute_up_proj:
             quantization = self.config.fp8 or self.config.fp4
+            # X13: the Q-up GEMM runs with autograd here, outside the checkpoint, and its
+            # output becomes the checkpoint input in place of q_compressed. q_compressed itself
+            # stays alive (core attention's qr and TE's saved MXFP8 input).
+            ckpt_q_input = q_compressed
+            if self.keep_q_up_output:
+                ckpt_q_input, _ = self.linear_q_up_proj(q_compressed)
+                q_up_done = True
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
             if boundary_kv_compressed is None:
                 query, key, value = self.qkv_up_checkpoint.checkpoint(
                     qkv_up_proj_and_rope_apply,
-                    q_compressed,
+                    ckpt_q_input,
                     kv_compressed,
                     k_pos_emb,
                     rotary_pos_emb,
@@ -1107,7 +1136,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             else:
                 query, key, value, boundary_kv = self.qkv_up_checkpoint.checkpoint(
                     qkv_up_proj_and_rope_apply,
-                    q_compressed,
+                    ckpt_q_input,
                     kv_compressed,
                     k_pos_emb,
                     rotary_pos_emb,
