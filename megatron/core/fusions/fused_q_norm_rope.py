@@ -302,11 +302,17 @@ class _FusedQNormRoPE(torch.autograd.Function):
         if quantizer is not None:
             from megatron.core.fusions.fused_q_norm_rope_mxfp8_grad import (
                 launch_q_norm_rope_bwd_mxfp8,
+                log_once,
             )
 
             grad_q = quantizer.make_empty(q.shape, dtype=q.dtype, device=q.device)
             launch_q_norm_rope_bwd_mxfp8(
                 x, grad_out.contiguous(), rstd, cos, sin, pos, ctx.emb_dim, grad_q
+            )
+            log_once(
+                "ran",
+                f"MXFP8-grad Q-norm+RoPE backward kernel ran (tokens={x.shape[0]}, "
+                f"heads={x.shape[1]}, head_dim={x.shape[2]}, emb_dim={ctx.emb_dim})",
             )
             return grad_q, None, None, None, None, None, None, None, None
         grad_q = torch.empty_like(q)
@@ -358,9 +364,18 @@ def fused_q_norm_rope(
     assert fused_q_norm_rope_supported(head_dim, emb_dim)
     assert cos.stride(-1) == 1 and sin.stride(-1) == 1
     if grad_output_quantizer is not None:
-        from megatron.core.fusions.fused_q_norm_rope_mxfp8_grad import mxfp8_grad_tables_ok
+        from megatron.core.fusions.fused_q_norm_rope_mxfp8_grad import (
+            log_once,
+            mxfp8_grad_tables_ok,
+        )
 
         if not mxfp8_grad_tables_ok(q.shape[0], num_heads, head_dim, emb_dim, cos, sin):
+            log_once(
+                "fallback_tables",
+                f"fallback to bf16 backward + TE quantize: unsupported q/table shape "
+                f"(tokens={q.shape[0]}, heads={num_heads}, head_dim={head_dim}, "
+                f"cos={tuple(cos.shape)} {cos.dtype})",
+            )
             grad_output_quantizer = None
     return _FusedQNormRoPE.apply(
         q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start, grad_output_quantizer
@@ -390,6 +405,7 @@ def mxfp8_grad_output_quantizer(linear, num_heads: int, emb_dim: int) -> Optiona
     except ImportError:
         return None
     if not isinstance(linear, te.pytorch.Linear) or not getattr(linear, "fp8", False):
+        mx.log_once("fallback_linear", f"no MXFP8 grad: {type(linear).__name__} is not an fp8 te.Linear")
         return None
     recipe = linear.fp8_meta.get("recipe")
     if (
@@ -405,12 +421,18 @@ def mxfp8_grad_output_quantizer(linear, num_heads: int, emb_dim: int) -> Optiona
             for name in ("ub_overlap_ag_dgrad", "ub_overlap_rs_dgrad", "ub_bulk_dgrad", "ub_bulk_wgrad")
         )
     ):
+        mx.log_once("fallback_recipe", f"no MXFP8 grad: recipe/linear not eligible ({recipe})")
         return None
     out_features = linear.weight.shape[0]
-    if out_features % num_heads != 0:
-        return None
-    # The token count is checked again at the backward's make_empty; here only the width.
-    if not mx.mxfp8_grad_supported(128, num_heads, out_features // num_heads, emb_dim):
+    if out_features % num_heads != 0 or not mx.mxfp8_grad_supported(
+        128, num_heads, out_features // num_heads, emb_dim
+    ):
+        # The token count is checked again in fused_q_norm_rope; here only the width.
+        mx.log_once(
+            "fallback_width",
+            f"no MXFP8 grad: unsupported width (out={out_features}, heads={num_heads}, "
+            f"emb_dim={emb_dim})",
+        )
         return None
     quantizer = MXFP8Quantizer(tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
     quantizer.optimize_for_gemm = True

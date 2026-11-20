@@ -55,6 +55,28 @@ _MX_BLOCK = 32
 _TOKENS_PER_CTA = 32
 _TOKENS_PER_THREAD = 4
 _CTAS_PER_SM = 2  # persistent CTAs per SM (register cap 128, ~90 KB shared memory each)
+# Nominal row extent of the RoPE tables in the compiled layouts. The kernel only indexes the
+# tables at the looked-up positions (never takes their size), so the real row count is not part
+# of the compile key; a table with more rows than this is rejected (default path).
+_TABLE_ROWS = 1 << 24
+
+_LOGGED = set()
+
+
+def log_once(tag: str, msg: str) -> None:
+    """Print ``msg`` once per process for ``tag`` (G4b-1 proof-of-use / fallback lines)."""
+    if tag in _LOGGED:
+        return
+    _LOGGED.add(tag)
+    rank = os.environ.get("RANK", "?")
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            rank = dist.get_rank()
+    except Exception:  # pragma: no cover
+        pass
+    print(f"[DSV4_G4b1] rank {rank}: {msg}", flush=True)
 
 
 def g4b1_enabled() -> bool:
@@ -95,6 +117,8 @@ def mxfp8_grad_tables_ok(tokens, num_heads, head_dim, emb_dim, cos, sin) -> bool
         except RuntimeError:
             return False
         if (t2.stride(0) * t2.element_size()) % 16 != 0:
+            return False
+        if t2.shape[0] > _TABLE_ROWS:
             return False
     return True
 
@@ -699,8 +723,9 @@ def launch_q_norm_rope_bwd_mxfp8(
         heads,
         head_dim,
         emb_dim,
-        (cos2.shape[0], cos2.stride(0)),
-        (sin2.shape[0], sin2.stride(0)),
+        # The table row count is not in the key (see _TABLE_ROWS); only the row stride is.
+        (_TABLE_ROWS, cos2.stride(0)),
+        (_TABLE_ROWS, sin2.stride(0)),
         _num_ctas(x.device),
         out_bf16 is not None,
         _quant_only,
