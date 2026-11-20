@@ -141,3 +141,138 @@ def aligned_hca_backward(
         softmax_scale=softmax_scale,
         cp_size=cp_size,
     )
+
+
+# ---------------------------------------------------------------------------
+# X10 (opt-in, DSV4_X10=1): delta from the rotated (O, dO) pair.
+#
+# The cuDNN-FE plan's first launch, ``normalize``, is the only consumer of ``out``: it
+# computes delta = rowsum(dO * O) (plus the sink partials). Output RoPE is an orthogonal,
+# row-local rotation R, so rowsum(dO_true * O_true) = rowsum((R^T dO_rot) * O_true)
+# = rowsum(dO_rot * (R O_true)) = rowsum(dO_rot * O_rot). Binding ``normalize`` to the
+# rotated O saved by the forward and the rotated incoming dO therefore removes the O
+# un-rotation. The score kernel (``do_desc``) and the dv GEMM still read the un-rotated dO.
+# Kernels are unchanged; only normalize's (out, dout) launch arguments are rebound.
+# ---------------------------------------------------------------------------
+
+_ROTATED_DELTA_PLAN_CLS = None
+_ROTATED_DELTA_PLANS = {}
+
+
+def _rotated_delta_plan_cls():
+    """Subclass the installed cuDNN-FE ``_HcaPlan`` once (import is lazy and optional)."""
+    global _ROTATED_DELTA_PLAN_CLS
+    if _ROTATED_DELTA_PLAN_CLS is not None:
+        return _ROTATED_DELTA_PLAN_CLS
+    import importlib
+
+    from triton.runtime.jit import MockTensor
+
+    api, _ = _get_aligned_hca_backward()
+    package = api.__module__.rsplit(".", 1)[0]
+    plan_mod = importlib.import_module(package + "._plan")
+    base = plan_mod._HcaPlan
+
+    class _RotatedDeltaHcaPlan(base):
+        """Stock aligned-HCA plan whose ``normalize`` reads ``(out=O_rot, dout=dO_rot)``."""
+
+        _dout_rot = None
+
+        def _schedule(self):
+            schedule = list(super()._schedule())
+            kernel, grid, names, constants, options = schedule[0]
+            if kernel is not plan_mod.normalize or tuple(names[:2]) != ("out", "dout"):
+                raise RuntimeError(
+                    "DSV4_X10: unexpected cuDNN-FE aligned HCA plan layout "
+                    f"(first launch {getattr(kernel, '__name__', kernel)} {names})"
+                )
+            schedule[0] = (kernel, grid, ("out", "dout_rot") + tuple(names[2:]), constants, options)
+            return tuple(schedule)
+
+        def _descriptors(self, tensors):
+            super()._descriptors(tensors)
+            if "dout_rot" not in tensors:
+                # compile() passes mock tensors; execute_rotated() passes the real dO_rot.
+                tensors["dout_rot"] = (
+                    MockTensor(torch.bfloat16) if self._dout_rot is None else self._dout_rot
+                )
+
+        def execute_rotated(
+            self, q, kv, out_rot, dout_rot, dout, lse, sink, dq, dkv, d_sink, workspace, *, stream
+        ):
+            """``execute`` with ``out`` = rotated O and an extra rotated dO for ``normalize``."""
+            if (
+                dout_rot.shape != dout.shape
+                or dout_rot.dtype != torch.bfloat16
+                or dout_rot.device != self.device
+                or not dout_rot.is_contiguous()
+                or dout_rot.data_ptr() % 16
+            ):
+                raise ValueError("DSV4_X10: unsupported rotated dO metadata or pointer alignment")
+            self._dout_rot = dout_rot
+            try:
+                return self.execute(
+                    q, kv, out_rot, dout, lse, sink, dq, dkv, d_sink, workspace, stream=stream
+                )
+            finally:
+                self._dout_rot = None
+
+    _ROTATED_DELTA_PLAN_CLS = _RotatedDeltaHcaPlan
+    return _ROTATED_DELTA_PLAN_CLS
+
+
+def aligned_hca_backward_rotated_delta(
+    q: Tensor,
+    kv: Tensor,
+    out_rot: Tensor,
+    dout_rot: Tensor,
+    dout: Tensor,
+    lse: Tensor,
+    attn_sink: Tensor,
+    *,
+    cp_rank: int,
+    softmax_scale: float,
+    cp_size: int = 16,
+):
+    """Aligned HCA backward with delta from the rotated pair (X10, ``DSV4_X10=1``).
+
+    ``out_rot``/``dout_rot`` are the forward's rotated O and the incoming rotated dO;
+    ``dout`` is the un-rotated dO used by the score kernel and the dv GEMM. Plans are
+    cached per host thread and signature like ``aligned_hca_backward_wrapper``; warm the
+    call before CUDA graph capture.
+    """
+    import threading
+
+    tensors = [
+        t.contiguous() for t in (q, kv, out_rot, dout_rot, dout, lse, attn_sink)
+    ]
+    q, kv, out_rot, dout_rot, dout, lse, attn_sink = tensors
+    if type(cp_size) is not int or cp_size not in (4, 8, 16):
+        raise ValueError("cp_size must be 4, 8, or 16")
+    if type(cp_rank) is not int or not 0 <= cp_rank < cp_size:
+        raise ValueError("cp_rank must be an integer in [0, cp_size)")
+    stream = torch.cuda.current_stream(q.device)
+    key = (
+        threading.get_ident(),
+        cp_rank,
+        cp_size,
+        float(softmax_scale),
+        q.shape[0],
+        q.device,
+    )
+    plan = _ROTATED_DELTA_PLANS.get(key)
+    if plan is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("DSV4_X10: warm the aligned HCA backward before CUDA graph capture")
+        plan = _rotated_delta_plan_cls()(cp_rank, softmax_scale, q.device, q.shape[0], cp_size)
+        plan.compile()
+        _ROTATED_DELTA_PLANS[key] = plan
+    with torch.cuda.device(q.device):
+        dq = torch.empty_like(q)
+        dkv = torch.empty_like(kv)
+        d_sink = torch.empty_like(attn_sink)
+        workspace = torch.empty(plan.workspace_size, device=q.device, dtype=torch.uint8)
+        result = plan.execute_rotated(
+            q, kv, out_rot, dout_rot, dout, lse, attn_sink, dq, dkv, d_sink, workspace, stream=stream
+        )
+    return result

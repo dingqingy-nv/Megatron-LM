@@ -23,6 +23,7 @@ Public API (same shape as the old ``dsa_kernels`` package):
 from __future__ import annotations
 
 import logging
+import os
 import warnings
 from dataclasses import dataclass
 from functools import lru_cache
@@ -61,7 +62,7 @@ from . import (
     thd_indexer_kernels,
     thd_layout_kernels,
 )
-from .aligned_hca import aligned_hca_backward
+from .aligned_hca import aligned_hca_backward, aligned_hca_backward_rotated_delta
 from .csa_teacher_lse import can_use_fused_csa_teacher_lse, fused_csa_teacher_lse
 
 # ---------------------------------------------------------------------------
@@ -1598,6 +1599,32 @@ class CSASparseAttnFunc(torch.autograd.Function):
             kv = torch.cat((boundary_kv, local_kv, compressed_kv), dim=0)
         else:
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
+
+        if (
+            ctx.hca_cp_rank is not None
+            and ctx.out_rope is not None
+            and os.environ.get("DSV4_X10", "0") == "1"
+        ):
+            # X10: delta = rowsum(dO * O) is rotation invariant, so the aligned HCA plan's
+            # normalize reads the saved rotated O and the incoming rotated dO; only dO is
+            # un-rotated (for the score kernel and the dv GEMM). See aligned_hca.py.
+            dO_rot = dO.contiguous()
+            dO_unrot = torch.empty_like(dO_rot)
+            ctx.out_rope.undo(dO_rot, out=dO_unrot)
+            result = aligned_hca_backward_rotated_delta(
+                q,
+                kv,
+                out,
+                dO_rot,
+                dO_unrot,
+                lse,
+                attn_sink,
+                cp_rank=ctx.hca_cp_rank,
+                cp_size=ctx.hca_cp_size,
+                softmax_scale=ctx.softmax_scale,
+            )
+            dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
+            return dq, dkv, d_sink, None, None, None, None, None, None, None, None
 
         out, dO = _undo_output_rope_for_backward(ctx.out_rope, out, dO)
 
