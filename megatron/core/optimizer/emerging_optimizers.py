@@ -246,14 +246,15 @@ def _qkv_split_groups_are_complete(
 _SYRK_ROUTED_NS_SHAPES = frozenset({(6144, 7168), (3072, 7168)})
 
 # One syrk_kernel_bf16 config per kernel key (N, K, TRANS): the fastest of 174 compilable configs in a
-# per-config sweep on Rubin (Rhea job 84816, CUPTI kernel medians; every config was bitwise equal to
-# the nvjet product):
+# per-config sweep on Rubin (Rhea jobs 84816 and 84990, CUPTI kernel medians; every config was bitwise
+# equal to the nvjet product):
 # (TILE_M, TILE_N, TILE_K, GROUP_SIZE_M, num_warps, num_stages).
 # The kernel is called with this config directly instead of through triton.autotune, so a rank
-# compiles one kernel per (key, alpha, beta): 7 for the routed shapes under deepseekv4 coefficients,
+# compiles one kernel per (key, alpha, beta): 7 for the expert fc1 + fc2 shapes under deepseekv4 coefficients,
 # instead of autotuning up to 180 configs for every distinct NS shape.
 _SYRK_FIXED_CONFIGS = {
     (6144, 7168, False): (128, 256, 64, 2, 4, 4),  # fc1 line 315: X @ X.mT
+    (6144, 7168, True): (128, 256, 64, 2, 4, 4),  # line 315, first NS step of a [7168, 6144] weight
     (6144, 6144, False): (128, 256, 64, 4, 8, 4),  # fc1 line 318: c * A @ A + b * A
     (3072, 7168, True): (128, 256, 128, 8, 8, 3),  # fc2 line 315, first NS step (X = W.mT is column-major)
     (3072, 7168, False): (128, 256, 64, 4, 4, 4),  # fc2 line 315, NS steps 2-10
