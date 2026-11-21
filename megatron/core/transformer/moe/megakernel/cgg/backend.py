@@ -128,6 +128,12 @@ class CGGMegakernel(MegakernelBackend):
         # FP8 autocast off, since the model-wide MXFP8 autocast would otherwise quantize it.
         self.shared_expert_bf16 = str(option("cgg_shared_expert_bf16", "CGG_SHARED_EXPERT_BF16", "0")).lower() in (
             "1", "true")
+        # DSV4_SEPLACE=1 (bundle-2 S2 test hook, off by default): launch the shared expert in the forward combine
+        # window. The caller stream waits for FC2's completion only (not the combine), runs the shared expert beside
+        # the combine (which holds the 48 combine SMs), then joins the combine before routed + shared. Inputs,
+        # kernels and the add are unchanged, so results are bitwise; the backward is unchanged.
+        self.se_place = str(option("cgg_se_place", "DSV4_SEPLACE", "0")).lower() in ("1", "true")
+        self._defer_join = False
 
         self.ep_group = ep_group
         self.num_local_experts = num_local_experts
@@ -328,16 +334,31 @@ class CGGMegakernel(MegakernelBackend):
                     "(the hook keeps one set of saved rows per layer: PP1, no interleaving)"
                 )
             self._backward_pending = True
-        routed = _CGGAutograd.apply(
-            self, x, router_weights, top_experts, *self.autograd_routed_parameters
-        )
-        if self.shared_expert_bf16:
-            import transformer_engine.pytorch as te
+        se_place = self.se_place
+        if se_place and not hasattr(driver, "join_forward"):
+            raise RuntimeError(
+                "DSV4_SEPLACE=1 needs a CGG driver with forward(defer_join=) and join_forward() "
+                "(EPCompOverlap branch b2-se-place)"
+            )
+        self._defer_join = se_place
+        try:
+            routed = _CGGAutograd.apply(
+                self, x, router_weights, top_experts, *self.autograd_routed_parameters
+            )
+        finally:
+            self._defer_join = False
+        try:
+            if self.shared_expert_bf16:
+                import transformer_engine.pytorch as te
 
-            with te.fp8_autocast(enabled=False):
+                with te.fp8_autocast(enabled=False):
+                    shared = self._shared_experts(hidden_states)
+            else:
                 shared = self._shared_experts(hidden_states)
-        else:
-            shared = self._shared_experts(hidden_states)
+        finally:
+            if se_place:
+                # The routed y is written by the combine on CGG's comm stream: join before it is read.
+                driver.join_forward()
         if isinstance(shared, tuple):
             shared = shared[0]
         return routed.view(original_shape) + shared
@@ -349,7 +370,11 @@ class _CGGAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, module: CGGMegakernel, x, router_weights, top_experts, *parameters):
         y = torch.empty_like(x)
-        _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y)
+        if module._defer_join:
+            # DSV4_SEPLACE: returns once FC2 is done on the caller stream; CGGMegakernel.forward joins the combine.
+            _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y, defer_join=True)
+        else:
+            _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y)
         ctx.module = module
         return y
 
