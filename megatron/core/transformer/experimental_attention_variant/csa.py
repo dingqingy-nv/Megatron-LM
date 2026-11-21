@@ -1,7 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import copy
-import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Tuple, Union
@@ -1889,9 +1888,7 @@ class _OutputInverseRope:
 # ---------------------------------------------------------------------------
 
 
-def cpd1_hoist_hca_gather_enabled() -> bool:
-    """Return whether DSV4_CPD1=1 hoists the HCA compressor and its CP all-gather."""
-    return os.environ.get("DSV4_CPD1", "0") == "1"
+_CPD1_LOGGED = False
 
 
 class _CPD1AttachDeferredReduceScatter(torch.autograd.Function):
@@ -3184,6 +3181,15 @@ class CompressedSparseAttention(MegatronModule):
             gather=gather,
         )
         self.cpd1_arm_reduce_scatter_wait()
+        global _CPD1_LOGGED
+        if not _CPD1_LOGGED:
+            _CPD1_LOGGED = True
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            print(
+                f"[DSV4_CPD1] rank {rank}: hoisted HCA compressed-KV all-gather launched "
+                f"(cp_size={cp_size}, local_rows={compressed_kv_local.shape[0]})",
+                flush=True,
+            )
         return True
 
     def cpd1_arm_reduce_scatter_wait(self) -> None:
