@@ -11,16 +11,19 @@ reciprocal, fp32 scaling and E4M3 conversion; unit gates M1, M2, M2b). TE's
 ``grad_output_preprocess`` then takes the tensor as is and skips its quantize.
 
 Work split: a tile is 32 tokens x one head (512 channels). Two persistent CTAs per SM of 8 warps
-walk the tiles; thread (warp w, lane = 4 lt + lc) owns channels [64 w + 16 lc, +16) of tokens
-[4 lt, +4) of a tile. The next tile's x and g are prefetched into shared memory with cp.async
-while the current one is computed from registers. The 32-channel rowwise amax is one shuffle
-away (lane ^ 1) and the 32-token columnwise amax three (lane ^ 4, ^ 8, ^ 16), so both stay in
-registers; this is what the Triton prototype could not do (cross-warp column reductions made it
-instruction-bound, armg qpath README). The RMSNorm dot product of each (token, head) is reduced
-over the warp by shuffles and over the 8 warps through shared memory, in a fixed order
-(deterministic). rstd of the next tile is loaded one tile ahead. The columnwise amax ends in a
-reduce-scatter over the 8 token lanes, so each lane computes the codes of one 2-channel word and
-the reciprocals are broadcast back. The RoPE channels are all in warp 7, which runs its own copy of the tile loop
+walk the tiles; thread (warp w, lane = 4 lt + lc) owns 16 channels [64 w' + 16 lc, +16) of tokens
+lt + 8 i (i < 4), where w' is w rotated by one in the second half of the grid so that the two
+CTAs of an SM put their RoPE warp on different SM sub-partitions. The x and g rows of a tile
+arrive in shared memory by 1 KB cp.async.bulk copies that complete on an mbarrier (v2: every warp
+issues the copies of its 4 rows; the row pitch is padded by 16 bytes so the 16-byte reads are
+bank-conflict free); the next tile's copies start as soon as every thread holds the current
+one in registers (a CTA barrier right after the smem reads). The 32-channel rowwise amax is
+one shuffle away (lane ^ 1) and the 32-token columnwise amax three (lane ^ 4, ^ 8, ^ 16), so both
+stay in registers. The RMSNorm dot product of each (token, head) is reduced over the warp by
+shuffles and over the 8 warps through shared memory, in a fixed order (deterministic). rstd of
+the next tile is loaded one tile ahead. The columnwise amax ends in a reduce-scatter over the 8
+token lanes, so each lane computes the codes of one 2-channel word, and the code pairs are
+broadcast back. The RoPE channels are all in one warp, which runs its own copy of the tile loop
 (no divergent branch, no predicated RoPE code in the other warps); it rotates g back with the
 Blackwell mixed bf16 x fp32 FMA (FHFMA2) and keeps rstd * g' in shared memory between the
 passes.
@@ -54,7 +57,7 @@ except ImportError:  # pragma: no cover
 _MX_BLOCK = 32
 _TOKENS_PER_CTA = 32
 _TOKENS_PER_THREAD = 4
-_CTAS_PER_SM = 2  # persistent CTAs per SM (register cap 128, ~90 KB shared memory each)
+_CTAS_PER_SM = 2  # persistent CTAs per SM (register cap 128, ~87 KB shared memory each)
 # Nominal row extent of the RoPE tables in the compiled layouts. The kernel only indexes the
 # tables at the looked-up positions (never takes their size), so the real row count is not part
 # of the compile key; a table with more rows than this is rejected (default path).
@@ -298,6 +301,42 @@ if HAVE_CUTE_DSL:
         cute.autovec_copy(sT[idx], r)
         return [r[q] for q in range(4)]
 
+    def _void_asm(args, text, cons):
+        llvm.inline_asm(
+            None,
+            [a.ir_value() for a in args],
+            text,
+            cons,
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+
+    def _bulk_issue(w, lane, tile_next, num_tiles, mbar, nbytes_total, nlanes, dst, src, nb):
+        """When tile_next < num_tiles: warp 0 lane 0 posts nbytes_total on the mbarrier, and lanes
+        < nlanes of every warp issue one cp.async.bulk each (nb bytes, global src -> shared dst)
+        that completes on it. Predicated in PTX, so the tile loop has no data-dependent branch.
+        A copy may complete before the expected bytes are posted: the phase still cannot
+        complete until warp 0's arrival."""
+        _void_asm(
+            [Int32(w), Int32(lane), Int32(tile_next), Int32(mbar)],
+            "{\n\t.reg .pred p, q;\n\tsetp.eq.s32 p, $0, 0;\n\t"
+            f"setp.lt.and.s32 p, $2, {num_tiles}, p;\n\tsetp.eq.and.s32 q, $1, 0, p;\n\t"
+            f"@q mbarrier.arrive.expect_tx.shared::cta.b64 _, [$3], {nbytes_total};\n\t}}",
+            "r,r,r,r",
+        )
+        _void_asm(
+            [Int32(lane), Int32(tile_next), Int32(dst), Int64(src), Int32(mbar)],
+            f"{{\n\t.reg .pred p;\n\tsetp.lt.s32 p, $0, {nlanes};\n\t"
+            f"setp.lt.and.s32 p, $1, {num_tiles}, p;\n\t"
+            "@p cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [$2], [$3], "
+            f"{nb}, [$4];\n\t}}",
+            "r,r,r,l,r",
+        )
+
+    def _smem_u32(ptr):
+        return Int32(ptr.toint())
+
     _KERNEL_CACHE = {}
 
     def _build(T_, H_, D_, E_, cos_shape, sin_shape, num_ctas, store_dbg, quant_only=False):
@@ -327,17 +366,34 @@ if HAVE_CUTE_DSL:
             # power of two when the kernel is built)
             tb = tile >> H_LOG
             h = tile & (H_ - 1)
-            return h, tb, tb * _TOKENS_PER_CTA + lt * TPT, h * D_ + cb
+            return h, tb, tb * _TOKENS_PER_CTA, h * D_ + cb
 
-        def issue_xg(g2s, gX, gG, sX, sG, tile, lt, cb, tidx):
-            """cp.async the thread's x and g chunks of tile (clamped to the last tile)."""
+        PITCHW = D_ // 2 + 4  # words per smem row of x / g: 1 KB of bf16 + 16 B of padding
+        RPW = _TOKENS_PER_CTA // NW  # rows of x (and of g) whose bulk copies each warp issues
+
+        def tok(lt, i):
+            """Token slot (within the 32-token tile) of the thread's i-th token: lt + 8 i. With
+            the padded row pitch, the 16-byte reads of a quarter-warp (token lanes lt, lt + 1)
+            then hit disjoint banks of the row-major smem tile."""
+            return lt + 8 * i
+
+        def issue_bulk(w, lane, gX, gG, sX, sG, mbar, tile):
+            """Start the bulk loads of tile (nothing past the last tile) into the row-major smem
+            tile: every warp issues the 1 KB row copies of its RPW rows of x (lanes 0..RPW-1)
+            and of g (lanes RPW..2 RPW-1), one copy per lane. (A single issuing warp serializes
+            the 64 copies of a tile: its elect loop was a measured hot spot.)"""
+            nl = RPW if quant_only else 2 * RPW
             tile_c = _min_s32(tile, NUM_TILES - 1)
-            _, _, t0c, col0c = tile_coords(tile_c, lt, cb)
-            for i in range(TPT):
-                for j in range(2):
-                    cute.copy(g2s, gX[(t0c + i, col0c // 8 + j, None)], sX[(i, j, tidx, None)])
-                    if not quant_only:
-                        cute.copy(g2s, gG[(t0c + i, col0c // 8 + j, None)], sG[(i, j, tidx, None)])
+            tb = tile_c >> H_LOG
+            h = tile_c & (H_ - 1)
+            l2 = lane & 15
+            r = w * RPW + (l2 % RPW)
+            is_g = (l2 // RPW) & 1
+            row_off = (Int64(tb * _TOKENS_PER_CTA + r) * K_ + h * D_) * 2
+            gsel = Int64(gG.iterator.toint() - gX.iterator.toint()) * Int64(is_g)
+            src = gX.iterator.toint() + gsel + row_off
+            dst = _smem_u32(sX.iterator) + is_g * (_smem_u32(sG.iterator) - _smem_u32(sX.iterator)) + r * (PITCHW * 4)
+            _bulk_issue(w, lane, tile, NUM_TILES, _smem_u32(mbar), nl * NW * D_ * 2, nl, dst, src, D_ * 2)
 
         def issue_trig(t2s, gCos, gSin, sTrig, rPos, buf, p0, rl):
             """cp.async the RoPE thread's cos_l, cos_r, sin_l, sin_r words of its 8 pairs."""
@@ -352,12 +408,12 @@ if HAVE_CUTE_DSL:
             tile_c = _min_s32(tile, NUM_TILES - 1)
             _, _, t0c, _ = tile_coords(tile_c, lt, 0)
             for i in range(TPT):
-                rPos[i] = gPos[t0c + i]
+                rPos[i] = gPos[t0c + tok(lt, i)]
 
         def tile_iter(k, rope, env):
             """All the work of the CTA's k-th tile for one warp (rope: a RoPE warp); static code."""
             (bid, tidx, w, lane, lc, lt, cb, rl, p0, zero64, one64, sX, sG, sTrig, sDot, sGp,
-             g2s, t2s, rPos, gX, gG, gRstd, gPos, gCos, gSin, gRow, gCol, gRS, gCS, gOut, rRn) = env
+             t2s, rPos, gX, gG, gRstd, gPos, gCos, gSin, gRow, gCol, gRS, gCS, gOut, rRn, mbar, sScr) = env
             tile = bid + k * num_ctas
             h, tb, t0, col0 = tile_coords(tile, lt, cb)
             par = k & 1
@@ -368,26 +424,40 @@ if HAVE_CUTE_DSL:
                     rR[i] = rRn[i]
                 hn, _, t0n, _ = tile_coords(_min_s32(tile + num_ctas, NUM_TILES - 1), lt, cb)
                 for i in range(TPT):
-                    rRn[i] = gRstd[(t0n + i, hn)]
-            cute.arch.cp_async_wait_group(0)
+                    rRn[i] = gRstd[(t0n + tok(lt, i), hn)]
+            if rope:
+                cute.arch.cp_async_wait_group(0)  # this tile's RoPE table words
+            cute.arch.mbarrier_wait(mbar, par)  # this tile's x and g (bulk loads)
             # x, g of this tile from shared memory into registers
             rX = cute.make_rmem_tensor(cute.make_layout((TPT, 2, 4), stride=(8, 4, 1)), Int32)
             rG = cute.make_rmem_tensor(cute.make_layout((TPT, 2, 4), stride=(8, 4, 1)), Int32)
             for i in range(TPT):
                 for j in range(2):
-                    cute.autovec_copy(sX[(i, j, tidx, None)], rX[(i, j, None)])
+                    cute.autovec_copy(sX[(tok(lt, i), cb // 8 + j, None)], rX[(i, j, None)])
                     if not quant_only:
-                        cute.autovec_copy(sG[(i, j, tidx, None)], rG[(i, j, None)])
+                        cute.autovec_copy(sG[(tok(lt, i), cb // 8 + j, None)], rG[(i, j, None)])
             xw = [[rX[(i, m // 4, m % 4)] for m in range(8)] for i in range(TPT)]
             gw = [[rG[(i, m // 4, m % 4)] for m in range(8)] for i in range(TPT)]
+            # Start the next tile's bulk loads into the (single) smem tile as soon as every
+            # thread holds this one in registers. All warps leave the mbarrier wait together, so
+            # this CTA barrier is cheap; it moves the loads a pass earlier than the dot-product
+            # barrier (measured 142.4 -> 140.3 us). Every loaded word feeds a value stored before
+            # the barrier, so each thread's smem reads have returned before any thread passes
+            # it and the bulk copies overwrite the tile.
+            fold = Int32(0)
+            for i in range(TPT):
+                for m in range(8):
+                    fold = fold ^ xw[i][m]
+                    if not quant_only:
+                        fold = fold ^ gw[i][m]
+            sScr[tidx] = fold
+            cute.arch.sync_threads()
+            issue_bulk(w, lane, gX, gG, sX, sG, mbar, tile + num_ctas)
             rD = cute.make_rmem_tensor(cute.make_layout((TPT, 8), stride=(8, 1)), Int32)
             if quant_only:
                 for i in range(TPT):
                     for m in range(8):
                         rD[(i, m)] = xw[i][m]
-                # the registers hold the tile now: prefetch the next one
-                issue_xg(g2s, gX, gG, sX, sG, tile + num_ctas, lt, cb, tidx)
-                cute.arch.cp_async_commit_group()
             else:
                 # ---- pass 1: per-token dot(g', x) over the thread's 16 channels
                 rP = []
@@ -424,11 +494,10 @@ if HAVE_CUTE_DSL:
                         for m in range(8):
                             acc = _ffh2(xw[i][m], _ffh2(gw[i][m], one64, zero64), acc)
                         rP.append(_p0(acc) + _p1(acc))
-                # the registers hold the tile now: prefetch the next one (and its tables)
-                issue_xg(g2s, gX, gG, sX, sG, tile + num_ctas, lt, cb, tidx)
+                # the RoPE warp prefetches the next tile's table words
                 if rope:
                     issue_trig(t2s, gCos, gSin, sTrig, rPos, 1 - par, p0, rl)
-                cute.arch.cp_async_commit_group()
+                    cute.arch.cp_async_commit_group()
                 if rope:
                     load_pos(gPos, rPos, tile + 2 * num_ctas, lt)
                 # ... over the warp's 64 channels (lanes ^ 1, ^ 2), then the head
@@ -438,14 +507,14 @@ if HAVE_CUTE_DSL:
                     p = p + cute.arch.shuffle_sync_bfly(p, offset=2)
                     rP[i] = p
                 # lane lc writes token slot lc (all 4 lanes hold the same 4 sums)
-                sDot[(par, w, lt * TPT + lc)] = _i2f(_sel(lc, [_f2i(v) for v in rP]))
+                sDot[(par, w, tok(lt, lc))] = _i2f(_sel(lc, [_f2i(v) for v in rP]))
                 cute.arch.sync_threads()
 
                 # ---- pass 2: dx = rstd g' - x coef, rounded to bf16. Lane lc sums token slot
                 # lc over the warps (fixed order), then the 4 lanes swap.
-                dsum = sDot[(par, 0, lt * TPT + lc)]
+                dsum = sDot[(par, 0, tok(lt, lc))]
                 for q in range(1, NW):
-                    dsum = dsum + sDot[(par, q, lt * TPT + lc)]
+                    dsum = dsum + sDot[(par, q, tok(lt, lc))]
                 rNC = []
                 for i in range(TPT):
                     dot = cute.arch.shuffle_sync(dsum, offset=lane - lc + i)
@@ -500,19 +569,16 @@ if HAVE_CUTE_DSL:
                     nxt.append(_xamax(keep, cute.arch.shuffle_sync_bfly(send, offset=xor)))
                 cm = nxt
             my_codes = _e8m0x2(_abs_lo(cm[0]), _abs_hi(cm[0]))  # word lt: channels 2 lt, 2 lt + 1
-            my_rcp = _pk(_rcp(my_codes & 255), _rcp((my_codes >> 8) & 255))
+            # broadcast the 16-bit code pairs (one shuffle per word) and form the reciprocals
+            # locally (ALU), instead of shuffling two fp32 reciprocals per word
             col_rcp = []
             for m in range(8):
-                col_rcp.append(
-                    _pk(
-                        cute.arch.shuffle_sync(_p0(my_rcp), offset=lc + 4 * m),
-                        cute.arch.shuffle_sync(_p1(my_rcp), offset=lc + 4 * m),
-                    )
-                )
+                cw_m = cute.arch.shuffle_sync(my_codes, offset=lc + 4 * m)
+                col_rcp.append(_pk(_rcp(cw_m & 255), _rcp((cw_m >> 8) & 255)))
 
             # ---- quantize and store
             for i in range(TPT):
-                t = t0 + i
+                t = t0 + tok(lt, i)
                 rq = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Int32)
                 cq = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), Int32)
                 rr = _pk(row_rcp[i], row_rcp[i])
@@ -527,12 +593,12 @@ if HAVE_CUTE_DSL:
                         for n in range(4):
                             ob[n] = rD[(i, 4 * j + n)]
                         cute.autovec_copy(ob, gOut[(t, col0 // 8 + j, None)])
-            # Swizzled scale offsets: token t0 + i, 32-channel block col0 // 32 (rowwise) and
-            # channel col0 + c, token block tb (columnwise) differ from these bases by 16 i and
-            # 16 c (TE's gemm_swizzled_scale_idx, with t0 % 4 == 0 and col0 % 16 == 0).
+            # Swizzled scale offsets: token slot s, 32-channel block col0 // 32 (rowwise) and
+            # channel col0 + c, token block tb (columnwise) differ from these bases by 16 s and
+            # 16 c (TE's gemm_swizzled_scale_idx, with col0 % 16 == 0).
             kb = col0 >> 5
             rbase = (
-                ((tb >> 2) * ROW_TILES + (kb >> 2)) * 512 + (tb & 3) * 4 + (kb & 3) + lt * TPT * 16
+                ((tb >> 2) * ROW_TILES + (kb >> 2)) * 512 + (tb & 3) * 4 + (kb & 3)
             )
             cbase = (
                 ((col0 >> 7) * COL_TILES + (tb >> 2)) * 512
@@ -540,11 +606,12 @@ if HAVE_CUTE_DSL:
                 + ((col0 & 127) >> 5) * 4
                 + (tb & 3)
             )
-            # rowwise: the lane pair (lc even, odd) shares a block; lane lc writes token slots
-            # 2 (lc % 2) and 2 (lc % 2) + 1. Columnwise: lane lt writes channels 2 lt, 2 lt + 1.
+            # rowwise: the lane pair (lc even, odd) shares a block; lane lc writes the codes of
+            # its tokens 2 (lc % 2) and 2 (lc % 2) + 1. Columnwise: lane lt writes channels 2 lt,
+            # 2 lt + 1.
             half = lc % 2
-            gRS[rbase + half * 32] = cutlass.Uint8(_sel(half, [row_code[0], row_code[2]]))
-            gRS[rbase + half * 32 + 16] = cutlass.Uint8(_sel(half, [row_code[1], row_code[3]]))
+            gRS[rbase + tok(lt, 2 * half) * 16] = cutlass.Uint8(_sel(half, [row_code[0], row_code[2]]))
+            gRS[rbase + tok(lt, 2 * half + 1) * 16] = cutlass.Uint8(_sel(half, [row_code[1], row_code[3]]))
             cw = my_codes
             gCS[cbase + lt * 32] = cutlass.Uint8(cw & 255)
             gCS[cbase + lt * 32 + 16] = cutlass.Uint8((cw >> 8) & 255)
@@ -568,23 +635,32 @@ if HAVE_CUTE_DSL:
             w = tidx >> 5
             lane = tidx & 31
             lc = lane & 3  # 16-channel slice of the warp's 64 channels
-            lt = lane >> 2  # 4-token slice of the tile's 32 tokens
-            cb = w * 64 + lc * 16  # first channel within the head
-            is_rope = w * 64 >= NOPE  # warp-uniform
-            rl = (w - (NW - NRW)) * 32 + lane  # RoPE thread index (RoPE warps only)
+            lt = lane >> 2  # token lane: the thread's tokens are slots lt + 8 i
+            # 64-channel slice of the warp. The second half of the grid rotates the slices by one
+            # warp: under round-robin CTA placement the two CTAs of an SM are bid and bid +
+            # num_ctas / 2, and the rotation puts their RoPE warps (the heaviest warp) on
+            # different SM sub-partitions (warp w issues from sub-partition w % 4). Measured
+            # 164 -> 152 us at the proxy shape.
+            ws = (w + bid // (num_ctas // 2)) & (NW - 1)
+            cb = ws * 64 + lc * 16  # first channel within the head
+            is_rope = ws * 64 >= NOPE  # warp-uniform
+            rl = (ws - (NW - NRW)) * 32 + lane  # RoPE thread index (RoPE warps only)
             p0 = (cb - NOPE) // 2  # first of the thread's 8 RoPE pairs (RoPE warps only)
             zero64 = _pk(Float32(0.0), Float32(0.0))
             one64 = _pk(Float32(1.0), Float32(1.0))
 
-            # ---- shared memory: the next tile's x and g (cp.async; each thread copies, and
-            # later reads, only its own 16-byte chunks, [token slot, chunk, thread, 4 words],
-            # so a quarter-warp touches 128 contiguous bytes); the RoPE threads' table words
-            # (double-buffered by tile parity) and r * g' between the passes; the per-(warp,
-            # token) dot partials, double-buffered by tile parity.
+            # ---- shared memory: the tile's x and g, row-major [token slot, 16-byte chunk (64 +
+            # 1 pad), 4 words], filled by bulk copies that complete on one mbarrier (phase = tile
+            # parity); the RoPE threads' table words (double-buffered by tile parity) and r * g'
+            # between the passes; the per-(warp, token) dot partials, double-buffered by tile
+            # parity. About 87 KB, two CTAs per SM.
             smem = cutlass.utils.SmemAllocator()
-            xg_layout = cute.make_layout((TPT, 2, NTH, 4), stride=(2 * NTH * 4, NTH * 4, 4, 1))
-            sX = smem.allocate_tensor(Int32, xg_layout, byte_alignment=16)
-            sG = smem.allocate_tensor(Int32, xg_layout, byte_alignment=16)
+            xg_layout = cute.make_layout((_TOKENS_PER_CTA, PITCHW // 4, 4), stride=(PITCHW, 4, 1))
+            sX = smem.allocate_tensor(Int32, xg_layout, byte_alignment=128)
+            sG = smem.allocate_tensor(Int32, xg_layout, byte_alignment=128)
+            sMbar = smem.allocate_tensor(Int64, cute.make_layout((2,), stride=(1,)), byte_alignment=16)
+            mbar = sMbar.iterator
+            sScr = smem.allocate_tensor(Int32, cute.make_layout((NTH,), stride=(1,)), byte_alignment=16)
             sTrig = smem.allocate_tensor(
                 Int32,
                 cute.make_layout(
@@ -603,26 +679,23 @@ if HAVE_CUTE_DSL:
                 cute.make_layout((2, NW, _TOKENS_PER_CTA), stride=(NW * _TOKENS_PER_CTA, _TOKENS_PER_CTA, 1)),
                 byte_alignment=16,
             )
-            g2s = cute.make_copy_atom(
-                # .ca: the second 16-byte chunk of a lane's 32 bytes hits the line the first
-                # brought into L1 (measured 229 -> 189 us against .cg at the proxy shape)
-                cute.nvgpu.cpasync.CopyG2SOp(cache_mode=cute.nvgpu.cpasync.LoadCacheMode.ALWAYS),
-                Int32,
-                num_bits_per_copy=128,
-            )
             t2s = cute.make_copy_atom(cute.nvgpu.cpasync.CopyG2SOp(), Int32, num_bits_per_copy=128)
             rPos = cute.make_rmem_tensor(cute.make_layout((TPT,), stride=(1,)), Int32)
             rRn = cute.make_rmem_tensor(cute.make_layout((TPT,), stride=(1,)), Float32)
             if cutlass.const_expr(not quant_only):
                 h0, _, t00, _ = tile_coords(_min_s32(bid, NUM_TILES - 1), lt, cb)
                 for i in range(TPT):
-                    rRn[i] = gRstd[(t00 + i, h0)]
+                    rRn[i] = gRstd[(t00 + tok(lt, i), h0)]
             n_my = (NUM_TILES - bid + num_ctas - 1) // num_ctas
             env = (bid, tidx, w, lane, lc, lt, cb, rl, p0, zero64, one64, sX, sG, sTrig, sDot, sGp,
-                   g2s, t2s, rPos, gX, gG, gRstd, gPos, gCos, gSin, gRow, gCol, gRS, gCS, gOut, rRn)
+                   t2s, rPos, gX, gG, gRstd, gPos, gCos, gSin, gRow, gCol, gRS, gCS, gOut, rRn, mbar, sScr)
 
             # ---- prologue: the first tile (and its tables), the second tile's positions
-            issue_xg(g2s, gX, gG, sX, sG, bid, lt, cb, tidx)
+            if tidx == 0:
+                cute.arch.mbarrier_init(mbar, 1)
+            cute.arch.mbarrier_init_fence()
+            cute.arch.sync_threads()
+            issue_bulk(w, lane, gX, gG, sX, sG, mbar, bid)
             if cutlass.const_expr(not quant_only):
                 if is_rope:
                     load_pos(gPos, rPos, bid, lt)
