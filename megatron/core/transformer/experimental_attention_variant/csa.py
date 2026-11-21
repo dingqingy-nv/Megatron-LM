@@ -1894,31 +1894,24 @@ def cpd1_hoist_hca_gather_enabled() -> bool:
     return os.environ.get("DSV4_CPD1", "0") == "1"
 
 
-class _CPD1GatherDeferredReduceScatter(torch.autograd.Function):
-    """Async equal-split CP all-gather whose backward reduce-scatter is not waited here.
+class _CPD1AttachDeferredReduceScatter(torch.autograd.Function):
+    """Autograd edge for the hoisted HCA all-gather; its backward reduce-scatter is deferred.
 
-    Forward launches the all-gather and publishes its work through ``ag_handle``; the
-    consumer calls ``ag_handle.wait()`` at first use. Backward launches the
-    reduce-scatter, attaches it to ``rs_state`` and returns its (not yet complete)
-    output. ``input_`` must be the edge returned by :func:`defer_reduce_scatter_wait`
-    for the same ``rs_state``: that edge's backward waits on the collective, so the
-    reduced gradient is only read once it is complete. The collectives and their
-    operands are the same as ``gather_from_sequence_parallel_region``; only the
-    host-side wait points move.
+    The all-gather itself was launched outside autograd by
+    :meth:`CompressedSparseAttention.cpd1_prelaunch_hca_kv_gather`. This node is created
+    where the default path gathers synchronously, so its backward runs at the same point
+    as the default gather's backward and launches the same reduce-scatter. It does not
+    wait: it attaches the collective to ``pending.rs_state`` and returns the (not yet
+    complete) output for ``local_edge``, whose backward
+    (:func:`defer_reduce_scatter_wait`) waits before the compressor backward reads it.
     """
 
     @staticmethod
-    def forward(ctx, input_, group, ag_handle, rs_state):
-        """Launch the all-gather without waiting."""
-        ctx.group = group
-        ctx.rs_state = rs_state
-        dim_size = list(input_.size())
-        dim_size[0] *= group.size()
-        output = torch.empty(dim_size, dtype=input_.dtype, device=input_.device)
-        input_buffer = input_.contiguous()
-        ag_handle._input_buffer = input_buffer
-        ag_handle.work = dist_all_gather_func(output, input_buffer, group=group, async_op=True)
-        return output
+    def forward(ctx, local_edge, pending):
+        """Return the gathered rank-major tensor with ``local_edge`` as its autograd input."""
+        ctx.group = pending.cp_group
+        ctx.rs_state = pending.rs_state
+        return pending.gather.tensor
 
     @staticmethod
     def backward(ctx, grad_output):
@@ -1927,19 +1920,22 @@ class _CPD1GatherDeferredReduceScatter(torch.autograd.Function):
         handle = async_reduce_scatter_along_first_dim(grad_output, group=ctx.group)
         nvtx_range_pop("dsv4_cpd1_hca_kv_reduce_scatter_launch")
         ctx.rs_state.handle = handle
-        return handle.tensor, None, None, None
+        return handle.tensor, None
 
 
 @dataclass
 class _CPD1PendingHCAGather:
-    """Hoisted HCA compressor outputs and the in-flight compressed-KV all-gather."""
+    """Hoisted HCA compressor output and the in-flight compressed-KV all-gather."""
 
     x: torch.Tensor
     boundary_hidden: torch.Tensor
     cp_group: object
     cu_seqlens_compressed: torch.Tensor
     seq_to_rank_row: torch.Tensor
+    compressed_kv_local: torch.Tensor
     gather: _AsyncCollectiveHandle
+    local_edge: Optional[torch.Tensor] = None
+    rs_state: object = None
 
 
 @dataclass
@@ -3101,18 +3097,26 @@ class CompressedSparseAttention(MegatronModule):
     ) -> bool:
         """CP-D1 (DSV4_CPD1=1): run the HCA compressor and launch its CP all-gather early.
 
-        Called by the attention module right after the CP boundary exchange, before the
-        Q/KV projections, with the same ``x`` (the returned hidden alias) and
-        ``boundary_hidden`` that :meth:`_forward_thd_cp` later receives. Applies only to
-        compressed layers without an indexer (HCA); CSA layers already overlap their
-        gathers. The compressor, its input preparation and both collectives are the
-        same kernels as the default path; only their position moves:
+        Called by the attention module right after the Q down-projection, before the rest
+        of the Q/KV path, with the same ``x`` (the boundary exchange's returned hidden
+        alias) and ``boundary_hidden`` that :meth:`_forward_thd_cp` later receives.
+        Applies only to compressed layers without an indexer (HCA); CSA layers already
+        overlap their gathers. The compressor, its input preparation and both
+        collectives are the same kernels as the default path; only their position moves:
 
-        * forward: the all-gather is in flight across the Q/KV projections and is waited
-          where the default path gathers synchronously;
-        * backward: the reduce-scatter is launched by the gather's backward and waited by
-          a deferred edge on the local compressed KV. That edge is older in autograd than
-          the Q/KV projection nodes, so their backward runs while the RS is in flight.
+        * forward: the all-gather is in flight across the Q/KV path and is waited where
+          the default path gathers synchronously;
+        * backward: the reduce-scatter is launched where the default gather's backward
+          runs (:class:`_CPD1AttachDeferredReduceScatter`) and waited by a deferred edge
+          on the local compressed KV. Autograd runs newer ready nodes first, so the Q/KV
+          nodes created after this call (the ``mla_up_proj`` checkpoint with the KV
+          projection, Q layernorm, Q-up) run their backward while the RS is in flight.
+
+        Placement after Q-down keeps the default path's accumulation order into the
+        hidden-state gradient. The default order is compressor, KV, then Q-down. Here
+        the compressor nodes are newer than Q-down and older than the KV squeeze, so
+        the order is KV, compressor, then Q-down: the first two sum exactly the same
+        either way (bf16 addition is commutative), and Q-down is added last in both.
 
         Returns whether a gather was launched. The pending state is consumed (and
         cleared) by the next :meth:`_forward_thd_cp` call with the same ``x``.
@@ -3155,13 +3159,19 @@ class CompressedSparseAttention(MegatronModule):
             pre_grouped_cu_seqlens_compressed=local_cu_seqlens_compressed,
         )
         nvtx_range_pop("dsv4_cpd1_hca_kv_compressor")
-        local_edge, rs_state = defer_reduce_scatter_wait(
-            compressed_kv_local.squeeze(1), "dsv4_cpd1_hca_kv_reduce_scatter_consumer_wait"
-        )
+        compressed_kv_local = compressed_kv_local.squeeze(1)
+        # Same NCCL all-gather as gather_from_sequence_parallel_region, launched on the
+        # data only; the autograd edge is attached where the default path gathers.
         nvtx_range_push("dsv4_cpd1_hca_kv_all_gather_launch")
         gather = _AsyncCollectiveHandle()
-        gather.tensor = _CPD1GatherDeferredReduceScatter.apply(
-            local_edge, cp_group, gather, rs_state
+        dim_size = list(compressed_kv_local.size())
+        dim_size[0] *= cp_size
+        gather.tensor = torch.empty(
+            dim_size, dtype=compressed_kv_local.dtype, device=compressed_kv_local.device
+        )
+        gather._input_buffer = compressed_kv_local.detach().contiguous()
+        gather.work = dist_all_gather_func(
+            gather.tensor, gather._input_buffer, group=cp_group, async_op=True
         )
         nvtx_range_pop("dsv4_cpd1_hca_kv_all_gather_launch")
         self._cpd1_pending = _CPD1PendingHCAGather(
@@ -3170,9 +3180,26 @@ class CompressedSparseAttention(MegatronModule):
             cp_group=cp_group,
             cu_seqlens_compressed=cu_seqlens_compressed,
             seq_to_rank_row=seq_to_rank_row,
+            compressed_kv_local=compressed_kv_local,
             gather=gather,
         )
+        self.cpd1_arm_reduce_scatter_wait()
         return True
+
+    def cpd1_arm_reduce_scatter_wait(self) -> None:
+        """Create the deferred reduce-scatter wait edge of a pending CP-D1 gather.
+
+        Its backward waits for the reduce-scatter that
+        :class:`_CPD1AttachDeferredReduceScatter` launches. Created right after the
+        compressor, it is older than the rest of the Q/KV path, whose backward therefore
+        runs first. A no-op when nothing is pending or the edge already exists.
+        """
+        pending = getattr(self, "_cpd1_pending", None)
+        if pending is None or pending.local_edge is not None:
+            return
+        pending.local_edge, pending.rs_state = defer_reduce_scatter_wait(
+            pending.compressed_kv_local, "dsv4_cpd1_hca_kv_reduce_scatter_consumer_wait"
+        )
 
     def _cpd1_take_pending(self, x, boundary_hidden, cp_group):
         """Pop the CP-D1 pending gather if it was launched for exactly these inputs."""
@@ -3271,8 +3298,11 @@ class CompressedSparseAttention(MegatronModule):
             cu_seqlens_compressed = cpd1_pending.cu_seqlens_compressed
             seq_to_rank_row = cpd1_pending.seq_to_rank_row
             nvtx_range_push("dsv4_cpd1_hca_kv_all_gather_wait")
-            compressed_kv_rank_major = cpd1_pending.gather.wait()
+            cpd1_pending.gather.wait()
             nvtx_range_pop("dsv4_cpd1_hca_kv_all_gather_wait")
+            compressed_kv_rank_major = _CPD1AttachDeferredReduceScatter.apply(
+                cpd1_pending.local_edge, cpd1_pending
+            )
             del cpd1_pending
         elif self.compressor is not None and ratio > 1:
             # ---- Step 3: build fixed-capacity compressor input ----------------
