@@ -7,6 +7,7 @@ retained compaction kernel; ``csa.py`` calls final-index lowering directly.
 """
 
 import math
+import os
 from typing import Optional, Tuple
 
 import torch
@@ -198,6 +199,18 @@ def cat_rows(head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
 # =============================================================================
 
 
+def _cpsym_p2p_on(tensor: torch.Tensor, d_window: int, cp_group) -> bool:
+    """DSV4_CPSYM boundary exchange gate; the same answer on every CP rank (shape-only)."""
+    if os.environ.get("DSV4_CPSYM", "0") != "1" and os.environ.get("DSV4_CPSYM_P2P") is None:
+        return False
+    from megatron.core.fusions import dsv4_symm_comm
+
+    if not dsv4_symm_comm.p2p_enabled():
+        return False
+    row_bytes = tensor[0].numel() * tensor.element_size()
+    return dsv4_symm_comm.p2p_eligible(d_window * row_bytes, cp_group)
+
+
 class _LeftBoundaryExchange(torch.autograd.Function):
     """Exchange fixed left-boundary windows and scatter gradients back to senders.
 
@@ -230,6 +243,16 @@ class _LeftBoundaryExchange(torch.autograd.Function):
                 "DSv4 CP boundary exchange requires local rows >= D_window: "
                 f"local_rows={tensor.shape[0]}, D_window={d_window}."
             )
+        # CP-SYM (opt-in, DSV4_CPSYM=1 / DSV4_CPSYM_P2P=1): one symmetric-memory push kernel
+        # instead of the NCCL send/recv pair; same rows, so the result is bitwise identical.
+        ctx.cpsym = _cpsym_p2p_on(tensor, d_window, cp_group)
+        if ctx.cpsym:
+            from megatron.core.fusions import dsv4_symm_comm
+
+            boundary = dsv4_symm_comm.boundary_forward(tensor, d_window, cp_group)
+            if return_local:
+                return boundary, tensor
+            return boundary
         boundary = tensor.new_zeros((d_window,) + tuple(tensor.shape[1:]))
 
         ops = []
@@ -266,23 +289,34 @@ class _LeftBoundaryExchange(torch.autograd.Function):
                 device=torch.cuda.current_device(),
             )
 
-        ops = []
-        if cp_rank > 0:
-            send_grad = grad_boundary.contiguous()
-            ops.append(
-                dist.P2POp(
-                    dist.isend, send_grad, dist.get_global_rank(cp_group, cp_rank - 1), cp_group
+        if getattr(ctx, "cpsym", False):
+            from megatron.core.fusions import dsv4_symm_comm
+
+            recv_grad = dsv4_symm_comm.boundary_backward(grad_boundary, cp_group)
+        else:
+            ops = []
+            if cp_rank > 0:
+                send_grad = grad_boundary.contiguous()
+                ops.append(
+                    dist.P2POp(
+                        dist.isend,
+                        send_grad,
+                        dist.get_global_rank(cp_group, cp_rank - 1),
+                        cp_group,
+                    )
                 )
-            )
-        if cp_rank + 1 < cp_size:
-            recv_grad = grad_boundary.new_empty(grad_boundary.shape)
-            ops.append(
-                dist.P2POp(
-                    dist.irecv, recv_grad, dist.get_global_rank(cp_group, cp_rank + 1), cp_group
+            if cp_rank + 1 < cp_size:
+                recv_grad = grad_boundary.new_empty(grad_boundary.shape)
+                ops.append(
+                    dist.P2POp(
+                        dist.irecv,
+                        recv_grad,
+                        dist.get_global_rank(cp_group, cp_rank + 1),
+                        cp_group,
+                    )
                 )
-            )
-        for req in dist.batch_isend_irecv(ops):
-            req.wait()
+            for req in dist.batch_isend_irecv(ops):
+                req.wait()
         if ctx.return_local and grad_local is not None:
             # grad_local is the summed gradient of the local rows' other consumers; only the
             # tail rows, which the next rank read, get more.

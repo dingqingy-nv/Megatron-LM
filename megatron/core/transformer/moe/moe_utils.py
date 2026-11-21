@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import math
+import os
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -300,6 +301,21 @@ def get_capacity(
     return capacity
 
 
+def _cpsym_ar_on() -> bool:
+    """DSV4_CPSYM tokens_per_expert all-reduce gate (env only, off by default)."""
+    if os.environ.get("DSV4_CPSYM", "0") != "1" and os.environ.get("DSV4_CPSYM_AR") is None:
+        return False
+    from megatron.core.fusions import dsv4_symm_comm
+
+    return dsv4_symm_comm.ar_enabled()
+
+
+def _cpsym_ar_eligible(t: torch.Tensor, group) -> bool:
+    from megatron.core.fusions import dsv4_symm_comm
+
+    return dsv4_symm_comm.ar_eligible(t, group)
+
+
 def get_tokens_per_expert_and_token_count(
     routing_map: torch.Tensor,
     reduce_group: Union[torch.distributed.ProcessGroup, Tuple[torch.distributed.ProcessGroup, ...]],
@@ -332,8 +348,16 @@ def get_tokens_per_expert_and_token_count(
         counts = count_routing_map(routing_map)
         reduced = counts[: num_experts + 1]
         reduce_world_size = 1
+        cpsym_ar = _cpsym_ar_on()
         for group in reduce_groups:
-            reduced = reduce_from_tensor_model_parallel_region(reduced, group)
+            if cpsym_ar and _cpsym_ar_eligible(reduced, group):
+                # CP-SYM (opt-in, DSV4_CPSYM=1 / DSV4_CPSYM_AR=1): one-shot symmetric-memory
+                # int64 all-reduce, in place like mappings._reduce; exact.
+                from megatron.core.fusions import dsv4_symm_comm
+
+                reduced = dsv4_symm_comm.all_reduce_int_(reduced, group)
+            else:
+                reduced = reduce_from_tensor_model_parallel_region(reduced, group)
             reduce_world_size *= group.size()
         global_tokens_per_expert = reduced[:num_experts]
         if not with_padding_mask:
