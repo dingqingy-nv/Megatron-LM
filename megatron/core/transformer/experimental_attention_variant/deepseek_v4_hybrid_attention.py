@@ -167,8 +167,8 @@ class DSv4HybridAttention(Attention):
         # unchanged: the same GEMM on the same quantized operands, run once instead of twice.
         self.keep_q_up_output = self.recompute_up_proj and _x13_keep_q_up_enabled()
         # CP-D1 (DSV4_CPD1=1, default off): on HCA layers (compressor, no indexer) under THD
-        # CP, run the compressor right after the boundary exchange and launch its CP
-        # all-gather before the Q/KV projections, which then cover it; its backward
+        # CP, run the compressor right after the Q down-projection and launch its CP
+        # all-gather before the rest of the Q/KV path, which then covers it; its backward
         # reduce-scatter is waited by a deferred edge. Same kernels and collectives.
         self.cpd1_hoist_hca_gather = _cpd1_hoist_hca_gather_enabled()
 
@@ -548,12 +548,6 @@ class DSv4HybridAttention(Attention):
                 self.pg_collection.cp,
                 return_local=True,
             )
-            if self.cpd1_hoist_hca_gather and hasattr(
-                self.core_attention, "cpd1_prelaunch_hca_kv_gather"
-            ):
-                self.core_attention.cpd1_prelaunch_hca_kv_gather(
-                    hidden_states, boundary_hidden, packed_seq_params, self.pg_collection.cp
-                )
 
         # =====================
         # Query, Key, and Value
@@ -890,6 +884,17 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         # =========================================
         # q_compressed: [s, b, q_lora_rank]
         q_compressed, _ = self.linear_q_down_proj(hidden_states)
+        if (
+            self.cpd1_hoist_hca_gather
+            and boundary_hidden is not None
+            and hasattr(self.core_attention, "cpd1_prelaunch_hca_kv_gather")
+        ):
+            # CP-D1: run the HCA compressor and launch its CP all-gather here, after Q-down
+            # and before the rest of the Q/KV path (see cpd1_prelaunch_hca_kv_gather for
+            # why this exact position keeps the hidden-gradient summation order).
+            self.core_attention.cpd1_prelaunch_hca_kv_gather(
+                hidden_states, boundary_hidden, packed_seq_params, self.pg_collection.cp
+            )
 
         # Despite their legacy names, these are hidden-state inputs to linear_kv_proj;
         # DSv4's actual compressed KV is produced later by the CSA compressor.
