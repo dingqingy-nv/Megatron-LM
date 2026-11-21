@@ -63,9 +63,14 @@ def dsv4_muong_enabled() -> bool:
 
 
 def dsv4_muong_prefetch_depth() -> int:
-    """DSV4_MUONG_PREFETCH: number of LayerWise groups dispatched ahead of the one being waited
-    on (0, the default, dispatches the whole remaining chain)."""
-    return int(os.environ.get("DSV4_MUONG_PREFETCH", "0"))
+    """DSV4_MUONG_PREFETCH: number of LayerWise groups whose param all-gathers are kept dispatched
+    ahead of the one being waited on (default 3, about one DSV4 layer of dense Muon buckets).
+    Must be >= 1. On the 4-GPU DSV4 toy, depths 1-6 ran clean while depth >= 9 (and dispatching the
+    whole chain at once) failed every run with an unspecified launch failure a few iterations in,
+    cause not yet identified; keep the depth small."""
+    depth = int(os.environ.get("DSV4_MUONG_PREFETCH", "3"))
+    assert depth >= 1, f"DSV4_MUONG_PREFETCH must be >= 1, got {depth}"
+    return depth
 
 try:
     from torch_memory_saver import torch_memory_saver
@@ -350,10 +355,10 @@ class _ParamAndGradBucketGroup:
 
         self.next_param_gather_bucket_group = None
         # DSV4_MUONG: set by DistributedDataParallel on LayerWise (non-DistOpt) groups; such a
-        # group dispatches the next ``dsv4_muong_prefetch_depth`` LayerWise groups (0 = all) of
-        # its prefetch chain before waiting on its own all-gather. False keeps the default path.
+        # group dispatches the next ``dsv4_muong_prefetch_depth`` LayerWise groups of its prefetch
+        # chain before waiting on its own all-gather. False keeps the default path.
         self.dsv4_muong = False
-        self.dsv4_muong_prefetch_depth = 0
+        self.dsv4_muong_prefetch_depth = 1
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
         # the backward pass. start_grad_sync drains this predecessor before dispatching its own
@@ -803,13 +808,14 @@ class _ParamAndGradBucketGroup:
     def _dsv4_muong_prefetch(self):
         """DSV4_MUONG: dispatch the param all-gathers of the following LayerWise groups of the
         prefetch chain (forward order) so they run on the NCCL stream behind this group's
-        gather while the forward computes. Each group's forward pre-hook then waits only on its
-        own gather. The gathers reuse each bucket's idle ``grad_data`` as the receive buffer,
+        gather while the forward computes; TE CUDA-graph layers fire all their pre-hooks right
+        before replay, so a depth of about one layer's buckets keeps the next layer's gathers
+        in flight during this layer. Each group's pre-hook then waits only on its own gather. The gathers reuse each bucket's idle ``grad_data`` as the receive buffer,
         exactly as the default single-group path does, so no memory is added."""
         depth = self.dsv4_muong_prefetch_depth
         nxt = self.next_param_gather_bucket_group
         dispatched = 0
-        while nxt is not None and nxt.dsv4_muong and (depth <= 0 or dispatched < depth):
+        while nxt is not None and nxt.dsv4_muong and dispatched < depth:
             if not nxt.param_gather_dispatched:
                 nxt.start_param_sync()
             dispatched += 1
