@@ -37,6 +37,7 @@ if TYPE_CHECKING:
 # One CGG driver per process serves every MoE layer, each by its construction index.
 _BACKENDS: list = []
 _DRIVER = None
+_SEPLACE_LOGGED = False
 
 
 def _te_attr(param: nn.Parameter, name: str) -> torch.Tensor:
@@ -359,6 +360,17 @@ class CGGMegakernel(MegakernelBackend):
             if se_place:
                 # The routed y is written by the combine on CGG's comm stream: join before it is read.
                 driver.join_forward()
+        if se_place:
+            global _SEPLACE_LOGGED
+            if not _SEPLACE_LOGGED:
+                _SEPLACE_LOGGED = True
+                rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                print(
+                    f"[DSV4_SEPLACE] rank {rank}: shared expert launched in the CGG forward combine window "
+                    f"(defer_join + join_forward, layer {self.layer_index}, "
+                    f"shared_expert_bf16={self.shared_expert_bf16})",
+                    flush=True,
+                )
         if isinstance(shared, tuple):
             shared = shared[0]
         return routed.view(original_shape) + shared
