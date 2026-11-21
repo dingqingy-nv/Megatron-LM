@@ -15,7 +15,13 @@ from ..transformer.transformer_config import TransformerConfig
 from ..utils import PARAM_READY_CALLBACK_ATTR, log_single_rank
 from .data_parallel_base import _BaseDataParallel
 from .distributed_data_parallel_config import DistributedDataParallelConfig
-from .param_and_grad_buffer import _ParamAndGradBuffer, group_params_for_buffers, partition_buckets
+from .param_and_grad_buffer import (
+    _ParamAndGradBuffer,
+    dsv4_muong_enabled,
+    dsv4_muong_prefetch_depth,
+    group_params_for_buffers,
+    partition_buckets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -347,6 +353,29 @@ class DistributedDataParallel(_BaseDataParallel):
                         bucket_groups[num_bucket_groups - i - 1]
                     )
 
+        # DSV4_MUONG: mark the LayerWise (non-DistOpt) bucket groups, which partition_buckets
+        # split into one group per bucket, so their forward pre-hooks prefetch the following
+        # LayerWise gathers of the chain. Off by default: no group is marked.
+        self.dsv4_muong_groups = []
+        if dsv4_muong_enabled() and self.ddp_config.overlap_param_gather:
+            depth = dsv4_muong_prefetch_depth()
+            for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
+                for bucket_group in bucket_groups:
+                    if not bucket_group.ddp_config.use_distributed_optimizer:
+                        bucket_group.dsv4_muong = True
+                        bucket_group.dsv4_muong_prefetch_depth = depth
+                        self.dsv4_muong_groups.append(bucket_group)
+            n_dense = sum(1 for g in self.bucket_groups if g.dsv4_muong)
+            log_single_rank(
+                logger,
+                logging.WARNING,
+                f"[DSV4_MUONG] {len(self.dsv4_muong_groups)} LayerWise bucket groups "
+                f"(dense {n_dense} of {len(self.bucket_groups)}, expert "
+                f"{len(self.dsv4_muong_groups) - n_dense} of "
+                f"{len(self.expert_parallel_bucket_groups)}), prefetch depth "
+                f"{depth if depth > 0 else 'all'}",
+            )
+
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
         # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation,
         # which holds an intermediate all-to-all output tensor pinned until .wait() runs; without
@@ -432,6 +461,31 @@ class DistributedDataParallel(_BaseDataParallel):
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
+
+    def forward(self, *inputs, **kwargs):
+        """Calls the wrapped module's forward() method.
+
+        DSV4_MUONG: afterwards, finish any LayerWise param all-gather that no forward pre-hook
+        waited on, so no gather payload is left in a ``grad_data`` that backward accumulates into.
+        """
+        output = super().forward(*inputs, **kwargs)
+        if self.dsv4_muong_groups and not is_graph_capturing():
+            self._dsv4_muong_drain_param_gathers()
+        return output
+
+    def _dsv4_muong_drain_param_gathers(self):
+        """DSV4_MUONG: wait on and finalize LayerWise gathers still in flight after a forward."""
+        drained = 0
+        for bucket_group in self.dsv4_muong_groups:
+            if bucket_group.param_gather_handle is not None:
+                bucket_group.finish_param_sync(skip_next_bucket_dispatch=True)
+                drained += 1
+        if drained and not getattr(self, '_dsv4_muong_drain_warned', False):
+            self._dsv4_muong_drain_warned = True
+            logger.warning(
+                f"[DSV4_MUONG] rank {torch.distributed.get_rank()}: {drained} LayerWise param "
+                "all-gather(s) were not waited on by a forward pre-hook; finished after forward."
+            )
 
     def enable_forward_pre_hook(self):
         """
