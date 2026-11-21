@@ -365,16 +365,23 @@ class DistributedDataParallel(_BaseDataParallel):
                         bucket_group.dsv4_muong = True
                         bucket_group.dsv4_muong_prefetch_depth = depth
                         self.dsv4_muong_groups.append(bucket_group)
+            # A LayerWise chain ends at the next non-LayerWise group (the default single
+            # LayerWise group links to the last fp8 group, which the embedding's pre-hook has
+            # already dispatched). Cut that link so the LayerWise chain never dispatches or
+            # warns about a DistOpt group; those keep their own chain and pre-hooks.
+            for bucket_group in self.dsv4_muong_groups:
+                nxt = bucket_group.next_param_gather_bucket_group
+                if nxt is not None and not nxt.dsv4_muong:
+                    bucket_group.next_param_gather_bucket_group = None
             n_dense = sum(1 for g in self.bucket_groups if g.dsv4_muong)
-            log_single_rank(
-                logger,
-                logging.WARNING,
-                f"[DSV4_MUONG] {len(self.dsv4_muong_groups)} LayerWise bucket groups "
-                f"(dense {n_dense} of {len(self.bucket_groups)}, expert "
-                f"{len(self.dsv4_muong_groups) - n_dense} of "
-                f"{len(self.expert_parallel_bucket_groups)}), prefetch depth "
-                f"{depth if depth > 0 else 'all'}",
-            )
+            if torch.distributed.get_rank() == 0:
+                print(
+                    f"[DSV4_MUONG] {len(self.dsv4_muong_groups)} LayerWise bucket groups "
+                    f"(dense {n_dense} of {len(self.bucket_groups)}, expert "
+                    f"{len(self.dsv4_muong_groups) - n_dense} of "
+                    f"{len(self.expert_parallel_bucket_groups)}), prefetch depth {depth}",
+                    flush=True,
+                )
 
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
         # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation,
@@ -482,9 +489,10 @@ class DistributedDataParallel(_BaseDataParallel):
                 drained += 1
         if drained and not getattr(self, '_dsv4_muong_drain_warned', False):
             self._dsv4_muong_drain_warned = True
-            logger.warning(
+            print(
                 f"[DSV4_MUONG] rank {torch.distributed.get_rank()}: {drained} LayerWise param "
-                "all-gather(s) were not waited on by a forward pre-hook; finished after forward."
+                "all-gather(s) were not waited on by a forward pre-hook; finished after forward.",
+                flush=True,
             )
 
     def enable_forward_pre_hook(self):
