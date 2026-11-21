@@ -199,6 +199,18 @@ def cat_rows(head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
 # =============================================================================
 
 
+_CPSYM_P2P_LOGGED = set()
+
+
+def _cpsym_p2p_log_once(tag: str, msg: str) -> None:
+    """Print ``msg`` once per process for ``tag`` (CP-SYM P2P proof-of-use / fallback line)."""
+    if tag in _CPSYM_P2P_LOGGED:
+        return
+    _CPSYM_P2P_LOGGED.add(tag)
+    rank = dist.get_rank() if dist.is_initialized() else os.environ.get("RANK", "?")
+    print(f"[DSV4_CPSYM_P2P] rank {rank}: {msg}", flush=True)
+
+
 def _cpsym_p2p_on(tensor: torch.Tensor, d_window: int, cp_group) -> bool:
     """DSV4_CPSYM boundary exchange gate; the same answer on every CP rank (shape-only)."""
     if os.environ.get("DSV4_CPSYM", "0") != "1" and os.environ.get("DSV4_CPSYM_P2P") is None:
@@ -208,7 +220,14 @@ def _cpsym_p2p_on(tensor: torch.Tensor, d_window: int, cp_group) -> bool:
     if not dsv4_symm_comm.p2p_enabled():
         return False
     row_bytes = tensor[0].numel() * tensor.element_size()
-    return dsv4_symm_comm.p2p_eligible(d_window * row_bytes, cp_group)
+    eligible = dsv4_symm_comm.p2p_eligible(d_window * row_bytes, cp_group)
+    if not eligible:
+        _cpsym_p2p_log_once(
+            "fallback",
+            f"symmetric-memory boundary push NOT eligible, NCCL send/recv fallback "
+            f"(cp_size={cp_group.size()}, bytes={d_window * row_bytes})",
+        )
+    return eligible
 
 
 class _LeftBoundaryExchange(torch.autograd.Function):
@@ -250,6 +269,12 @@ class _LeftBoundaryExchange(torch.autograd.Function):
             from megatron.core.fusions import dsv4_symm_comm
 
             boundary = dsv4_symm_comm.boundary_forward(tensor, d_window, cp_group)
+            _cpsym_p2p_log_once(
+                "ran",
+                f"symmetric-memory CP boundary push ran instead of NCCL send/recv "
+                f"(cp_size={cp_size}, cp_rank={cp_rank}, d_window={d_window}, "
+                f"row_shape={tuple(tensor.shape[1:])}, dtype={tensor.dtype})",
+            )
             if return_local:
                 return boundary, tensor
             return boundary
