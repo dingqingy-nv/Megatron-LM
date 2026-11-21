@@ -47,6 +47,11 @@ else:
     TEColumnParallelLinear, TELinear, set_save_original_input = (None, None, None)
 
 
+def _cpd1_hoist_hca_gather_enabled() -> bool:
+    """Return whether DSV4_CPD1=1 hoists the HCA compressor and its CP all-gather."""
+    return os.environ.get("DSV4_CPD1", "0") == "1"
+
+
 def _x13_keep_q_up_enabled() -> bool:
     """Return whether DSV4_X13=1 keeps the Q-up output under mla_up_proj recompute."""
     return os.environ.get("DSV4_X13", "0") == "1"
@@ -141,6 +146,11 @@ class DSv4HybridAttention(Attention):
         # swizzle. The Q norm/RoPE and the whole KV path are still recomputed. Numerics are
         # unchanged: the same GEMM on the same quantized operands, run once instead of twice.
         self.keep_q_up_output = self.recompute_up_proj and _x13_keep_q_up_enabled()
+        # CP-D1 (DSV4_CPD1=1, default off): on HCA layers (compressor, no indexer) under THD
+        # CP, run the compressor right after the boundary exchange and launch its CP
+        # all-gather before the Q/KV projections, which then cover it; its backward
+        # reduce-scatter is waited by a deferred edge. Same kernels and collectives.
+        self.cpd1_hoist_hca_gather = _cpd1_hoist_hca_gather_enabled()
 
         self.softmax_scale = None
 
@@ -451,6 +461,12 @@ class DSv4HybridAttention(Attention):
                 self.pg_collection.cp,
                 return_local=True,
             )
+            if self.cpd1_hoist_hca_gather and hasattr(
+                self.core_attention, "cpd1_prelaunch_hca_kv_gather"
+            ):
+                self.core_attention.cpd1_prelaunch_hca_kv_gather(
+                    hidden_states, boundary_hidden, packed_seq_params, self.pg_collection.cp
+                )
 
         # =====================
         # Query, Key, and Value
