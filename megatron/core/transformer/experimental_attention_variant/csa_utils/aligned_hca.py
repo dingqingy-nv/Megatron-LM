@@ -278,6 +278,7 @@ def aligned_hca_backward_headtail(
     for seg, (v, off) in enumerate(desc.segments()):
         kv_s = torch.cat((kv[seg * d : (seg + 1) * d], kv[2 * d + off : 2 * d + off + c], comp_virtual))
         rows = slice(off, off + c)
+        # dq rows are written in place (contiguous row slices of one dq buffer).
         if out_rot is not None:
             result = aligned_hca_backward_rotated_delta(
                 q[rows],
@@ -290,20 +291,24 @@ def aligned_hca_backward_headtail(
                 cp_rank=v,
                 softmax_scale=softmax_scale,
                 cp_size=v_cp,
+                dq=dq[rows],
             )
         else:
-            result = aligned_hca_backward(
+            _, backward = _get_aligned_hca_backward()
+            result = backward(
                 q[rows],
                 kv_s,
                 out[rows],
                 dout[rows],
                 lse[rows],
-                attn_sink,
+                attn_sink.contiguous(),
                 cp_rank=v,
                 softmax_scale=softmax_scale,
                 cp_size=v_cp,
+                dq=dq[rows],
             )
-        dq[rows].copy_(result["dq"])
+        if result["dq"].data_ptr() != dq[rows].data_ptr():
+            dq[rows].copy_(result["dq"])
         dkv_s = result["dkv"]
         dkv[seg * d : (seg + 1) * d].copy_(dkv_s[:d])
         dkv[2 * d + off : 2 * d + off + c].copy_(dkv_s[d : d + c])
@@ -433,6 +438,7 @@ def aligned_hca_backward_rotated_delta(
     cp_rank: int,
     softmax_scale: float,
     cp_size: int = 16,
+    dq: Optional[Tensor] = None,
 ):
     """Aligned HCA backward with delta from the rotated pair (X10, ``DSV4_X10=1``).
 
@@ -469,7 +475,8 @@ def aligned_hca_backward_rotated_delta(
         plan.compile()
         _ROTATED_DELTA_PLANS[key] = plan
     with torch.cuda.device(q.device):
-        dq = torch.empty_like(q)
+        if dq is None:
+            dq = torch.empty_like(q)
         dkv = torch.empty_like(kv)
         d_sink = torch.empty_like(attn_sink)
         workspace = torch.empty(plan.workspace_size, device=q.device, dtype=torch.uint8)
