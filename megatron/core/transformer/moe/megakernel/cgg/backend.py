@@ -38,6 +38,7 @@ if TYPE_CHECKING:
 _BACKENDS: list = []
 _DRIVER = None
 _SEPLACE_LOGGED = False
+_SMS_LOGGED = False
 
 
 def _te_attr(param: nn.Parameter, name: str) -> torch.Tensor:
@@ -124,6 +125,11 @@ class CGGMegakernel(MegakernelBackend):
         option = lambda key, env, default: options.get(key, os.environ.get(env, default))
         self.dispatch_sms = int(option("cgg_dispatch_sms", "CGG_DISPATCH_SMS", 56))
         self.combine_sms = int(option("cgg_combine_sms", "CGG_COMBINE_SMS", 48))
+        # Per-direction pairs (cgg_smsplit); each falls back to the one pair above, so unset = unchanged behaviour.
+        self.fwd_dispatch_sms = int(option("cgg_fwd_dispatch_sms", "CGG_FWD_DISPATCH_SMS", self.dispatch_sms))
+        self.fwd_combine_sms = int(option("cgg_fwd_combine_sms", "CGG_FWD_COMBINE_SMS", self.combine_sms))
+        self.bwd_dispatch_sms = int(option("cgg_bwd_dispatch_sms", "CGG_BWD_DISPATCH_SMS", self.dispatch_sms))
+        self.bwd_combine_sms = int(option("cgg_bwd_combine_sms", "CGG_BWD_COMBINE_SMS", self.combine_sms))
         self.capacity_factor = float(option("cgg_capacity_factor", "CGG_CAPACITY_FACTOR", 2.0))
         # The native shared expert in BF16 (cgg_shared_expert_bf16): built BF16 by the factory, and run with TE's
         # FP8 autocast off, since the model-wide MXFP8 autocast would otherwise quantize it.
@@ -184,6 +190,10 @@ class CGGMegakernel(MegakernelBackend):
                     "moe_megakernel_backend='cgg' needs EPCompOverlap (branch cgg-quick-hook) on PYTHONPATH "
                     "and libnccl_ep on LD_LIBRARY_PATH"
                 ) from exc
+            fwd = (self.fwd_dispatch_sms, self.fwd_combine_sms)
+            bwd = (self.bwd_dispatch_sms, self.bwd_combine_sms)
+            # A backward pair only when it differs: a one-pair hook (no bwd_* arguments) keeps working unchanged.
+            split = dict(bwd_dispatch_sms=bwd[0], bwd_combine_sms=bwd[1]) if bwd != fwd else {}
             _DRIVER = cgg_layer.CggMoE(
                 ep_group=self.ep_group,
                 num_layers=len(_BACKENDS),
@@ -195,9 +205,21 @@ class CGGMegakernel(MegakernelBackend):
                 capacity=cgg_layer.capacity_rows(
                     tokens, self.topk, self.num_local_experts, self.capacity_factor
                 ),
-                dispatch_sms=self.dispatch_sms,
-                combine_sms=self.combine_sms,
+                dispatch_sms=fwd[0],
+                combine_sms=fwd[1],
+                **split,
             )
+            global _SMS_LOGGED
+            if not _SMS_LOGGED:
+                _SMS_LOGGED = True
+                rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+                used_bwd = (getattr(_DRIVER, "bwd_d", _DRIVER.d), getattr(_DRIVER, "bwd_c", _DRIVER.c))
+                print(
+                    f"[CGG_SMS] rank {rank}: dispatch:combine SMs forward {_DRIVER.d}:{_DRIVER.c}, "
+                    f"backward {used_bwd[0]}:{used_bwd[1]} (nccl-ep resolved "
+                    f"{getattr(_DRIVER, 'nccl_ep_pairs', None)}; {'split' if split else 'one pair'})",
+                    flush=True,
+                )
         if _DRIVER.tokens != tokens:
             raise RuntimeError(f"CGG driver built for {_DRIVER.tokens} tokens per rank, got {tokens}")
         return _DRIVER
