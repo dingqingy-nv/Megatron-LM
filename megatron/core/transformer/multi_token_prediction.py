@@ -760,7 +760,100 @@ def _roll_tensors_packed_seq(
             sequence_fields,
             roll_depth,
         )
+    if cp_partition_mode == 'headtail':
+        if roll_context is not None:
+            raise ValueError(
+                "A prepared sequence-roll context is not supported for packed head/tail CP."
+            )
+        return _roll_tensors_packed_seq_headtail_cp(tensors, dims, cu_seqlens, cp_group, fill_values)
     raise ValueError(f"Unsupported packed sequence CP partition mode: {cp_partition_mode}")
+
+
+def _roll_tensors_packed_seq_headtail_cp(
+    tensors: List[Tensor],
+    dims: int,
+    cu_seqlens: Tensor,
+    cp_group: torch.distributed.ProcessGroup,
+    fill_values: List[Union[bool, int, float]],
+) -> List[Tensor]:
+    """Single-token left roll for the DSV4_ZZ head/tail packed CP layout.
+
+    Each rank holds ``[segA | segB]`` = chunks r and 2N-1-r of the pack. The successor of
+    segment A's last row is the first row of chunk r+1 (rank r+1's segment A, or this rank's
+    own segment B on rank N-1); the successor of segment B's last row is the first row of
+    chunk 2N-r (rank r-1's segment B; none on rank 0). Rows whose global position has no
+    successor in the same packed sequence (or that lie past ``cu_seqlens[-1]``) take the fill
+    value, exactly as the contiguous packed-CP roll.
+    """
+    cp_size = cp_group.size()
+    cp_rank = torch.distributed.get_rank(group=cp_group)
+    global_ranks = torch.distributed.get_process_group_ranks(group=cp_group)
+    last = cp_rank == cp_size - 1
+    local_len = tensors[0].size(dims)
+    assert local_len % 2 == 0, "head/tail CP needs an even local sequence length"
+    c = local_len // 2
+    device = tensors[0].device
+
+    # Global rows of [segA | segB] and the rows without an in-sequence successor.
+    cu = cu_seqlens.to(device=device, dtype=torch.long)
+    vb = 2 * cp_size - 1 - cp_rank
+    global_rows = torch.cat(
+        (
+            torch.arange(cp_rank * c, (cp_rank + 1) * c, device=device, dtype=torch.long),
+            torch.arange(vb * c, (vb + 1) * c, device=device, dtype=torch.long),
+        )
+    )
+    if cu.numel() > 1:
+        seq_idx = torch.bucketize(global_rows, cu[1:], right=True).clamp(max=cu.numel() - 2)
+        seq_ends = cu[1:][seq_idx]
+        invalid_next = ~((global_rows < cu[-1]) & (global_rows + 1 < seq_ends))
+    else:
+        invalid_next = torch.ones(local_len, device=device, dtype=torch.bool)
+
+    heads, tails, recv_a, recv_b = [], [], [], []
+    ops = []
+    for tensor in tensors:
+        head = tensor.narrow(dims, 0, 1).contiguous()
+        tail_first = tensor.narrow(dims, c, 1).contiguous()
+        heads.append(head)
+        tails.append(tail_first)
+        ra = torch.empty_like(head) if not last else None
+        rb = torch.empty_like(head) if cp_rank > 0 else None
+        recv_a.append(ra)
+        recv_b.append(rb)
+        if cp_rank > 0:
+            prev = global_ranks[cp_rank - 1]
+            ops.append(torch.distributed.P2POp(torch.distributed.isend, head, prev, cp_group))
+            ops.append(torch.distributed.P2POp(torch.distributed.irecv, rb, prev, cp_group))
+        if not last:
+            nxt = global_ranks[cp_rank + 1]
+            ops.append(torch.distributed.P2POp(torch.distributed.irecv, ra, nxt, cp_group))
+            ops.append(
+                torch.distributed.P2POp(torch.distributed.isend, tail_first, nxt, cp_group)
+            )
+    if ops:
+        for req in torch.distributed.batch_isend_irecv(ops):
+            req.wait()
+
+    rolled_tensors = []
+    for tensor, fill_value, head, tail_first, ra, rb in zip(
+        tensors, fill_values, heads, tails, recv_a, recv_b
+    ):
+        seg_a = tensor.narrow(dims, 0, c)
+        seg_b = tensor.narrow(dims, c, c)
+        rolled_a = torch.roll(seg_a, shifts=-1, dims=dims)
+        rolled_b = torch.roll(seg_b, shifts=-1, dims=dims)
+        rolled_a.narrow(dims, c - 1, 1).copy_(ra if not last else tail_first)
+        if cp_rank > 0:
+            rolled_b.narrow(dims, c - 1, 1).copy_(rb)
+        else:
+            rolled_b.narrow(dims, c - 1, 1).fill_(fill_value)
+        rolled = torch.cat((rolled_a, rolled_b), dim=dims)
+        mask_shape = [1] * rolled.dim()
+        mask_shape[dims if dims >= 0 else rolled.dim() + dims] = local_len
+        rolled = rolled.masked_fill(invalid_next.view(mask_shape), fill_value)
+        rolled_tensors.append(rolled)
+    return rolled_tensors
 
 
 def _roll_tensor_packed_seq_cp1(tensor, shifts, dims, sequence_end_indices, fill_value=0):
