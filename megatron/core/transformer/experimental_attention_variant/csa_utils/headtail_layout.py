@@ -205,11 +205,17 @@ def debug_dump(layer_number, tensors: dict, packed_seq_params, cp_group, module=
         else packed_seq_params.cu_seqlens_q.detach().cpu(),
     )
     payload = {k: v.detach().float().cpu() for k, v in tensors.items() if v is not None}
-    if module is not None:
-        payload["params"] = {
-            k: (p.dequantize() if hasattr(p, "dequantize") else p).detach().cpu().clone()
-            for k, p in module.named_parameters()
-        }
+    if module is not None and rank == 0:
+        try:
+            from transformer_engine.pytorch.tensor import QuantizedTensor
+        except ImportError:  # pragma: no cover
+            QuantizedTensor = ()
+        params = {}
+        with torch.no_grad():
+            for k, p in module.named_parameters():
+                t = p.dequantize() if isinstance(p, QuantizedTensor) else p
+                params[k] = t.detach().cpu().clone()
+        payload["params"] = params
     torch.save(dict(meta=meta, **payload), os.path.join(out_dir, f"rank{rank}_L{layer_number}.pt"))
     zz_log_once(f"dump{layer_number}", f"debug dump of layer {layer_number} written to {out_dir}")
 
