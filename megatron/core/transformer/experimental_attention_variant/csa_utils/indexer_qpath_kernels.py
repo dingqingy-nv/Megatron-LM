@@ -127,6 +127,8 @@ if _TRITON_AVAILABLE:
         HALF_DIM: tl.constexpr,
         LOG_HALF_DIM: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        POS=None,
+        HAS_POS: tl.constexpr = False,
     ):
         """RoPE on the trailing half of each head, then the scaled Hadamard transform.
 
@@ -137,7 +139,10 @@ if _TRITON_AVAILABLE:
         """
         pid_m = tl.program_id(axis=0)
         pid_h = tl.program_id(axis=1)
-        token_idx = _get_contiguous_thd_token_idx(cu_seqlens, pid_m, seq_num, global_start)
+        if HAS_POS:
+            token_idx = tl.load(POS + pid_m)
+        else:
+            token_idx = _get_contiguous_thd_token_idx(cu_seqlens, pid_m, seq_num, global_start)
         cos_left, sin_left, cos_right, sin_right = _rope_tables(
             COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, BLOCK_H, HALF_DIM
         )
@@ -176,6 +181,8 @@ if _TRITON_AVAILABLE:
         HALF_DIM: tl.constexpr,
         LOG_HALF_DIM: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        POS=None,
+        HAS_POS: tl.constexpr = False,
     ):
         """Backward of ``_rope_hadamard_fwd_kernel``: scaled Hadamard, then inverse RoPE.
 
@@ -185,7 +192,10 @@ if _TRITON_AVAILABLE:
         """
         pid_m = tl.program_id(axis=0)
         pid_h = tl.program_id(axis=1)
-        token_idx = _get_contiguous_thd_token_idx(cu_seqlens, pid_m, seq_num, global_start)
+        if HAS_POS:
+            token_idx = tl.load(POS + pid_m)
+        else:
+            token_idx = _get_contiguous_thd_token_idx(cu_seqlens, pid_m, seq_num, global_start)
         cos_left, sin_left, cos_right, sin_right = _rope_tables(
             COS, SIN, token_idx, stride_cos_seq, stride_sin_seq, BLOCK_H, HALF_DIM
         )
@@ -268,7 +278,9 @@ def scale_by_device_scalar(scale: Tensor, grads: Sequence[Tensor]) -> Optional[T
     return outs
 
 
-def _rope_hadamard_launch(kernel, src, dst, cos, sin, cu_seqlens, global_start, scale):
+def _rope_hadamard_launch(
+    kernel, src, dst, cos, sin, cu_seqlens, global_start, scale, positions=None
+):
     rows, heads, head_dim = src.shape
     half_dim = head_dim // 2
     block_h = min(heads, 32)
@@ -290,6 +302,8 @@ def _rope_hadamard_launch(kernel, src, dst, cos, sin, cu_seqlens, global_start, 
             LOG_HALF_DIM=half_dim.bit_length() - 1,
             BLOCK_H=block_h,
             num_warps=4,
+            # DSV4_ZZ head/tail CP: explicit row positions (default: contiguous mapping).
+            **({} if positions is None else dict(POS=positions, HAS_POS=True)),
         )
     return dst
 
@@ -298,7 +312,7 @@ class _ThdCpLocalRopeHadamard(torch.autograd.Function):
     """RoPE on the trailing half of each indexer-q head, then the Hadamard rotation."""
 
     @staticmethod
-    def forward(ctx, x, cos, sin, cu_seqlens, global_start, scale):
+    def forward(ctx, x, cos, sin, cu_seqlens, global_start, scale, positions=None):
         """Return ``hadamard(rope(x)) * scale`` without modifying ``x``."""
         out = _rope_hadamard_launch(
             _rope_hadamard_fwd_kernel,
@@ -309,7 +323,9 @@ class _ThdCpLocalRopeHadamard(torch.autograd.Function):
             cu_seqlens,
             global_start,
             scale,
+            positions,
         )
+        ctx.positions = positions
         ctx.save_for_backward(cos, sin, cu_seqlens)
         ctx.global_start = global_start
         ctx.scale = scale
@@ -329,8 +345,9 @@ class _ThdCpLocalRopeHadamard(torch.autograd.Function):
             cu_seqlens,
             ctx.global_start,
             ctx.scale,
+            ctx.positions,
         )
-        return grad_x, None, None, None, None, None
+        return grad_x, None, None, None, None, None, None
 
 
 def thd_cp_local_rope_hadamard_supported(x: Tensor, nope_dim: int, pos_dim: int) -> bool:
@@ -355,7 +372,12 @@ def thd_cp_local_rope_hadamard_supported(x: Tensor, nope_dim: int, pos_dim: int)
 
 
 def thd_cp_local_rope_hadamard(
-    x: Tensor, cos: Tensor, sin: Tensor, cu_seqlens_padded: Tensor, global_start: int
+    x: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    cu_seqlens_padded: Tensor,
+    global_start: int,
+    positions: Optional[Tensor] = None,
 ) -> Tensor:
     """``rotate_activation(apply_thd_cp_local_rope_fused(x, ...))`` in one pass each way.
 
@@ -370,7 +392,7 @@ def thd_cp_local_rope_hadamard(
     :func:`thd_cp_local_rope_hadamard_supported` first.
     """
     return _ThdCpLocalRopeHadamard.apply(
-        x, cos, sin, cu_seqlens_padded, int(global_start), x.shape[-1] ** -0.5
+        x, cos, sin, cu_seqlens_padded, int(global_start), x.shape[-1] ** -0.5, positions
     )
 
 
