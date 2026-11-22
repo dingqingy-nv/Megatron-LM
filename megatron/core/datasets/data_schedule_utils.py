@@ -32,7 +32,7 @@ def get_cp_slice_for_thd(
     batch,
     cp_group,
     keys: Optional[Sequence[str]] = None,
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag",
+    cp_partition_mode: Literal["zigzag", "contiguous", "headtail"] = "zigzag",
     partition_total_tokens: Optional[int] = None,
 ):
     """Partition sequence data for context parallelism in THD format.
@@ -93,6 +93,18 @@ def get_cp_slice_for_thd(
         for key in keys:
             if key in batch and batch[key] is not None:
                 batch[key] = batch[key][row_slice]
+        return
+
+    if cp_partition_mode == "headtail":
+        # DSV4_ZZ: rank r takes 2 * cp_size equal chunks r and 2 * cp_size - 1 - r of the
+        # flattened pack (per-pack head/tail; equal to TE zigzag on single-sequence packs).
+        from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+            headtail_layout,
+        )
+
+        for key in keys:
+            if key in batch and batch[key] is not None:
+                batch[key] = headtail_layout.slice_headtail(batch[key], cp_size, cp_rank, dim=0)
         return
 
     if cp_partition_mode != "zigzag":

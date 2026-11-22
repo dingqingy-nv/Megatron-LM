@@ -795,6 +795,22 @@ def get_batch_on_this_rank_for_sequence_packing(
                 index = torch.arange(
                     cp_rank * local_tokens, (cp_rank + 1) * local_tokens, device=cu_seqlens.device
                 )
+            elif cp_partition_mode == "headtail":
+                # DSV4_ZZ: rank r owns chunks r and 2 * cp_size - 1 - r of the padded pack.
+                assert total_tokens % (2 * cp_size) == 0, (
+                    f"Head/tail CP needs the {total_tokens} packed tokens to divide by "
+                    f"{2 * cp_size}; set --pad-packed-seq-alignment."
+                )
+                chunk = total_tokens // (2 * cp_size)
+                tail = 2 * cp_size - 1 - cp_rank
+                index = torch.cat(
+                    (
+                        torch.arange(
+                            cp_rank * chunk, (cp_rank + 1) * chunk, device=cu_seqlens.device
+                        ),
+                        torch.arange(tail * chunk, (tail + 1) * chunk, device=cu_seqlens.device),
+                    )
+                )
             else:
                 assert (
                     tex is not None

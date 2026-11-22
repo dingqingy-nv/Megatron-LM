@@ -66,6 +66,52 @@ except ImportError:
     HAVE_PACKAGING = False
 
 
+def _dsv4_zz_apply_headtail_mode(config) -> None:
+    """DSV4_ZZ=1: switch a DSv4 contiguous-CP config to the head/tail CP layout.
+
+    Idempotent (a config already in ``headtail`` is only re-validated). Default off: with
+    ``DSV4_ZZ`` unset or not ``1`` the config is untouched.
+    """
+    import os
+
+    if config.cp_partition_mode == "contiguous" and os.environ.get("DSV4_ZZ", "0") == "1":
+        if (
+            config.experimental_attention_variant == "dsv4_hybrid"
+            and config.context_parallel_size > 1
+        ):
+            config.cp_partition_mode = "headtail"
+            rank = os.environ.get("RANK", "?")
+            print(
+                f"[DSV4_ZZ] rank {rank}: cp_partition_mode contiguous -> headtail "
+                f"(cp_size={config.context_parallel_size}, chunks r and "
+                f"{2 * config.context_parallel_size - 1}-r)",
+                flush=True,
+            )
+    if config.cp_partition_mode != "headtail":
+        return
+    problems = []
+    if config.experimental_attention_variant != "dsv4_hybrid":
+        problems.append("experimental_attention_variant must be 'dsv4_hybrid'")
+    if config.context_parallel_size <= 1:
+        problems.append("context_parallel_size must be > 1")
+    if config.dynamic_context_parallel:
+        problems.append("dynamic_context_parallel is not supported")
+    if config.dsa_cp_balance_indexer:
+        problems.append("dsa_cp_balance_indexer must be False (head/tail already balances)")
+    if not config.dsa_indexer_use_sparse_loss:
+        problems.append(
+            "dsa_indexer_use_sparse_loss must be True (the dense loss takes one indexer layout)"
+        )
+    max_rows = getattr(config, "max_seqlen_per_dp_cp_rank", None)
+    if max_rows is not None and int(max_rows) % 256 != 0:
+        problems.append(
+            f"max_seqlen_per_dp_cp_rank ({max_rows}) must be a multiple of 256 "
+            "(each half a multiple of 128)"
+        )
+    if problems:
+        raise ValueError("cp_partition_mode='headtail' (DSV4_ZZ=1): " + "; ".join(problems))
+
+
 @dataclass
 @experimental_api
 class TransformerConfig(ModelParallelConfig):
@@ -431,11 +477,13 @@ class TransformerConfig(ModelParallelConfig):
     ``__post_init__`` with a ``DeprecationWarning``.
     """
 
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
+    cp_partition_mode: Literal["zigzag", "contiguous", "headtail"] = "zigzag"
     """How THD sequence rows are partitioned across context-parallel ranks.
 
     Contiguous partitioning is defined only for THD inputs; BSHD context parallelism uses the
-    standard zigzag layout.
+    standard zigzag layout. ``headtail`` (DSv4 only, set from ``contiguous`` when the
+    environment has ``DSV4_ZZ=1``) cuts each pack into 2 * CP chunks and gives CP rank r
+    chunks r and 2 * CP - 1 - r.
     """
 
     experimental_attention_variant_loss_scale_func: Optional[Callable[[torch.Tensor], None]] = None
@@ -2906,10 +2954,12 @@ class TransformerConfig(ModelParallelConfig):
         if self.moe_use_grouped_tensor and not self.moe_grouped_gemm:
             raise ValueError("moe_use_grouped_tensor=True requires moe_grouped_gemm=True.")
 
-        if self.cp_partition_mode not in ("zigzag", "contiguous"):
+        _dsv4_zz_apply_headtail_mode(self)
+
+        if self.cp_partition_mode not in ("zigzag", "contiguous", "headtail"):
             raise ValueError(f"Unsupported cp_partition_mode: {self.cp_partition_mode}")
 
-        if self.cp_partition_mode == "contiguous" and (
+        if self.cp_partition_mode in ("contiguous", "headtail") and (
             self.context_parallel_size > 1 or self.dynamic_context_parallel
         ):
             if self.sequence_packing_scheduler is None and not (
@@ -2936,7 +2986,7 @@ class TransformerConfig(ModelParallelConfig):
                 )
 
         if has_context_parallelism:
-            if self.cp_partition_mode == "contiguous":
+            if self.cp_partition_mode in ("contiguous", "headtail"):
                 if (
                     self.multi_latent_attention
                     and self.experimental_attention_variant != "dsv4_hybrid"

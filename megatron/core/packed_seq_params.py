@@ -45,7 +45,7 @@ class PackedSeqParams:
     total_tokens: int | None = None
     seq_idx: Tensor = None
     pad_between_seqs: Optional[bool] = None
-    cp_partition_mode: Literal["zigzag", "contiguous"] = "zigzag"
+    cp_partition_mode: Literal["zigzag", "contiguous", "headtail"] = "zigzag"
     tokens_per_sample: int = None
     cp_partition_route: Optional["ThdCpRoute"] = None
     cp_scatter_cache: object = None
@@ -355,7 +355,7 @@ def extend_thd_padding_before_cp_slice(
         f"Packed THD length ({global_actual_len}) exceeds global padding target "
         f"({global_target_len})."
     )
-    if cp_size > 1 and cp_partition_mode == "zigzag":
+    if cp_size > 1 and cp_partition_mode in ("zigzag", "headtail"):
         assert global_target_len % (2 * cp_size) == 0, (
             f"Zigzag THD padding target ({global_target_len}) must be "
             f"divisible by 2 * context_parallel_size ({2 * cp_size})."
@@ -672,6 +672,13 @@ def pad_sequence_for_thd(
         cp_size, _ = _resolve_thd_cp_geometry(
             packed_seq_params, cp_group=cp_group, cp_size=cp_size, cp_rank=cp_rank
         )
+        if cp_size > 1 and packed_seq_params.cp_partition_mode == "headtail":
+            # DSV4_ZZ: a dummy sequence appended after head/tail slicing would land in
+            # each rank's tail segment; tail padding must happen before slicing.
+            raise ValueError(
+                "cp_partition_mode='headtail' (DSV4_ZZ=1) does not support a post-slice "
+                "THD dummy padding sequence; pad the pack before CP slicing."
+            )
         if cp_size > 1 and packed_seq_params.cp_partition_mode == "zigzag":
             assert dummy_seq_len % (2 * cp_size) == 0, (
                 f"THD dummy padding length ({dummy_seq_len}) must be divisible by "
