@@ -174,6 +174,19 @@ def debug_dump_wanted(layer_number) -> bool:
     )
 
 
+_DEBUG_EXTRA = {}
+
+
+def debug_record(layer_number, name, tensor) -> None:
+    """Keep a CPU copy of ``tensor`` for this layer's pending debug dump (``DSV4_ZZ_DUMP_DIR``).
+
+    Debug only (B4-1 gate: indexer top-k sets per global row); no-op unless the dump is wanted.
+    """
+    if tensor is None or not debug_dump_wanted(layer_number):
+        return
+    _DEBUG_EXTRA.setdefault(int(layer_number), {})[name] = tensor.detach().cpu().clone()
+
+
 def debug_load_params(module, layer_number) -> None:
     """``DSV4_ZZ_LOAD_PARAMS=<dump file>``: copy the dumped layer parameters into ``module``.
 
@@ -206,6 +219,7 @@ def debug_dump(layer_number, tensors: dict, packed_seq_params, cp_group, module=
         else packed_seq_params.cu_seqlens_q.detach().cpu(),
     )
     payload = {k: v.detach().float().cpu() for k, v in tensors.items() if v is not None}
+    payload.update(_DEBUG_EXTRA.pop(int(layer_number), {}))
     if module is not None and rank == 0:
         try:
             from transformer_engine.pytorch.tensor import QuantizedTensor

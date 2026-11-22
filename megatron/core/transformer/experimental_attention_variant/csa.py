@@ -3759,6 +3759,9 @@ class CompressedSparseAttention(MegatronModule):
                     compressed_kv_local.squeeze(1), group=cp_group
                 )
 
+        if compressed_topk is not None and headtail_layout.debug_dump_wanted(self.layer_number):
+            # DSV4_ZZ_DUMP_DIR (debug only): B4-1 gate, top-k sets per global row.
+            headtail_layout.debug_record(self.layer_number, "compressed_topk", compressed_topk)
         use_indexer_loss = training_with_grad and compressed_topk is not None
         # ``use_indexer_loss`` implies the RS consumer edges above were built,
         # so the fused indexer-loss path always runs with backward overlap.
