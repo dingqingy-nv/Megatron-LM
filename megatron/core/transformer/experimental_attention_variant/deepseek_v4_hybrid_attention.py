@@ -30,7 +30,10 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.attention import Attention, QKVLayout
 from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.experimental_attention_variant.csa import _build_csa_submodule
+from megatron.core.transformer.experimental_attention_variant.csa import (
+    _build_csa_submodule,
+    dsv4_gtp_remat_kwargs,
+)
 from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
@@ -704,6 +707,11 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         q_down_proj_kwargs = {}
         if submodules.linear_q_down_proj in [TELinear]:
             q_down_proj_kwargs['parallel_mode'] = 'duplicated'
+            q_down_proj_kwargs.update(
+                dsv4_gtp_remat_kwargs(
+                    self.config, pg_collection, "dsv4_q_down", submodules.linear_q_down_proj
+                )
+            )
         else:
             raise ValueError(f"Unsupported linear_q_down_proj: {submodules.linear_q_down_proj}")
 

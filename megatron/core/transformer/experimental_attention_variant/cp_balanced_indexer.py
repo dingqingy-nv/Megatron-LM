@@ -355,6 +355,12 @@ def _project_selection_q(linear, qr):
         from megatron.core.fp8_utils import dequantize_fp8_tensor, is_float8tensor
 
         weight = linear.weight
+        if getattr(weight, "is_gtp_weight_remat", False):
+            # The stateless shortcut reads the full weight; a GTP_remat shard holds only rows.
+            raise NotImplementedError(
+                "Delayed-scaling FP8 CP-balanced indexer selection does not support a "
+                "GTP_remat-sharded linear_wq_b (gtp_remat_opt_in_modules='dsv4_indexer')."
+            )
         # TE represents a disabled bias with an empty tensor, whereas F.linear
         # expects None. This is static metadata and remains capture-safe.
         bias = linear.bias

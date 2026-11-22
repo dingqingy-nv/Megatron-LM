@@ -86,6 +86,31 @@ def _build_csa_submodule(spec, *args, **kwargs):
     return spec(*args, **kwargs)
 
 
+def dsv4_gtp_remat_kwargs(config, pg_collection, opt_in_module, linear_spec) -> dict:
+    """GTP_remat kwargs for a DSv4 ``parallel_mode="duplicated"`` TELinear.
+
+    Column/row-parallel wrappers resolve their own GTP_remat group; duplicated TELinears shard
+    only when the caller passes one. Returns ``{}`` (stay replicated) unless ``opt_in_module`` is
+    listed in ``config.gtp_remat_opt_in_modules``. The replica group is the GTP_remat-excluded
+    ``dp_cp`` group, as for the column/row wrappers, so checkpoint writer election is correct.
+    """
+    if opt_in_module not in getattr(config, "gtp_remat_opt_in_modules", ()):
+        return {}
+    from megatron.core.extensions.transformer_engine import TELinear
+    from megatron.core.process_groups_config import resolve_gtp_remat_group
+
+    linear_cls = linear_spec.module if isinstance(linear_spec, ModuleSpec) else linear_spec
+    if not (isinstance(linear_cls, type) and issubclass(linear_cls, TELinear)):
+        raise ValueError(
+            f"gtp_remat_opt_in_modules={opt_in_module!r} requires a TELinear-based linear, "
+            f"got {linear_spec!r}."
+        )
+    return {
+        "gtp_remat_group": resolve_gtp_remat_group(pg_collection, is_expert=False),
+        "gtp_replica_group": getattr(pg_collection, "dp_cp", None),
+    }
+
+
 def _pool_compressor_values(kv, score, output_dtype):
     """Pool compressor groups using FP32 accumulation before casting the result."""
     weights = torch.softmax(score, dim=1, dtype=torch.float32)
@@ -1167,6 +1192,9 @@ class Compressor(MegatronModule):
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
                 name=(name + ".linear_wkv") if name is not None else None,
+                **dsv4_gtp_remat_kwargs(
+                    config, pg_collection, "dsv4_compressor", submodules.linear_wkv
+                ),
             )
 
             self.linear_wgate = _build_csa_submodule(
@@ -1180,6 +1208,9 @@ class Compressor(MegatronModule):
                 skip_weight_param_allocation=False,
                 parallel_mode="duplicated",
                 name=(name + ".linear_wgate") if name is not None else None,
+                **dsv4_gtp_remat_kwargs(
+                    config, pg_collection, "dsv4_compressor", submodules.linear_wgate
+                ),
             )
 
         # keep to high precision (FP32 in the reference DeepSeek V4 checkpoint)
@@ -1779,11 +1810,14 @@ class CSAIndexer(MegatronModule):
             skip_weight_param_allocation=False,
             parallel_mode="duplicated",
             name=(name + ".linear_wq_b") if name is not None else None,
+            **dsv4_gtp_remat_kwargs(config, pg_collection, "dsv4_indexer", submodules.linear_wq_b),
         )
 
         # Weights projection stays in BF16 even under FP8 training (the reference
         # DeepSeek V4 checkpoint keeps it in BF16), so build it outside any
-        # enclosing fp8_model_init context.
+        # enclosing fp8_model_init context. It stays replicated under the dsv4_indexer GTP
+        # opt-in: its n_heads (64) output rows would pad to pad_for_alignment * gtp_remat_size
+        # rows (2048 at MXFP8 x GTP64), gathering ~32x its own size to save ~0.5M params.
         with get_fp8_disabled_context(config, is_init=True):
             self.linear_weights_proj = _build_csa_submodule(
                 submodules.linear_weights_proj,

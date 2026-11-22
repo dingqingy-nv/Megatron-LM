@@ -1443,6 +1443,12 @@ class TransformerConfig(ModelParallelConfig):
       - ``"moe_latent_proj"`` — shard ``fc1_latent_proj`` / ``fc2_latent_proj`` (MoE latent
         projections, ``parallel_mode="duplicated"``). Only beneficial when ``moe_latent_size``
         is large enough for the all-gather to amortize.
+      - ``"dsv4_q_down"`` — shard DSv4 hybrid attention ``linear_q_down_proj``.
+      - ``"dsv4_compressor"`` — shard every DSv4 CSA/HCA ``Compressor``'s ``linear_wkv`` /
+        ``linear_wgate`` (the attention compressor and the indexer's own compressor). These run
+        in BF16 but still pad dim 0 to ``pad_for_alignment * gtp_remat_size`` rows.
+      - ``"dsv4_indexer"`` — shard the DSv4 CSA indexer ``linear_wq_b``. The narrow
+        ``linear_weights_proj`` (n_heads rows) stays replicated.
     """
 
     moe_flex_dispatcher_num_sms: Optional[int] = None
@@ -4731,7 +4737,12 @@ class TransformerConfig(ModelParallelConfig):
             )
 
         if self.gtp_remat_opt_in_modules:
-            _allowed_gtp_remat_opt_in_modules = {"moe_latent_proj"}
+            _allowed_gtp_remat_opt_in_modules = {
+                "moe_latent_proj",
+                "dsv4_q_down",
+                "dsv4_compressor",
+                "dsv4_indexer",
+            }
             invalid = set(self.gtp_remat_opt_in_modules) - _allowed_gtp_remat_opt_in_modules
             assert not invalid, (
                 f"Invalid choices for gtp_remat_opt_in_modules: {invalid}. "
