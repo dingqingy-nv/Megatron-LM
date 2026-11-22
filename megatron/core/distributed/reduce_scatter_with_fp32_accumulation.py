@@ -1,9 +1,12 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
 
 
+import warnings
 from typing import Any, Optional
 
 import torch
+
+_warned_requires_grad_output = False
 
 
 class _ReduceScatterWithFP32AccumulationWorkHandle:
@@ -35,8 +38,19 @@ class _ReduceScatterWithFP32AccumulationWorkHandle:
         )
         assert output_tensor_in_fp32.dtype == torch.float32
 
-        # Copy downcasted sum into output_tensor.
-        self.output_tensor.copy_(output_tensor_in_fp32.view(self.output_tensor.shape))
+        # Copy downcasted sum into output_tensor. Gradient buffers are raw communication storage:
+        # keep the copy out of autograd, like the c10d reduce-scatter it replaces (which never
+        # checks requires_grad on its output).
+        global _warned_requires_grad_output
+        if self.output_tensor.requires_grad and not _warned_requires_grad_output:
+            _warned_requires_grad_output = True
+            warnings.warn(
+                "reduce_scatter_with_fp32_accumulation: output shard requires grad "
+                f"(shape={tuple(self.output_tensor.shape)}, dtype={self.output_tensor.dtype}, "
+                f"is_leaf={self.output_tensor.is_leaf}); copying under torch.no_grad()."
+            )
+        with torch.no_grad():
+            self.output_tensor.copy_(output_tensor_in_fp32.view(self.output_tensor.shape))
 
 
 class _CompletedWorkHandle:
@@ -85,7 +99,8 @@ def reduce_scatter_with_fp32_accumulation(
     # A single-rank reduce-scatter is the identity: no all-to-all, FP32 sum or downcast.
     if world_size == 1:
         if output_tensor.data_ptr() != input_tensor.data_ptr():
-            output_tensor.copy_(input_tensor.view(output_tensor.shape))
+            with torch.no_grad():
+                output_tensor.copy_(input_tensor.view(output_tensor.shape))
         return _CompletedWorkHandle() if async_op else None
 
     # Call all_to_all (every rank should have their respective gradient shards collected from
