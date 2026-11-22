@@ -212,6 +212,36 @@ def register_capture_wgrad_ring_slot(slot: GraphWgradRingSlot, param) -> None:
         _ACTIVE_CAPTURE_COMM_STATE.register_wgrad_ring_slot(slot, param)
 
 
+def is_tracking_gtp_capture_comms() -> bool:
+    """Whether a capture or warmup pass currently owns GTP communication tracking."""
+    return _ACTIVE_CAPTURE_COMM_STATE is not None
+
+
+def begin_gtp_capture_comms() -> GTPCaptureCommState:
+    """Start tracking for a pass whose end is not lexically scoped.
+
+    Transformer Engine captures each callable's backward with one ``autograd.backward`` call
+    that MCore does not wrap. Its integration starts tracking in the first backward node of the
+    callable and ends it in a GraphTask-tail callback; ``track_gtp_capture_comms`` is the
+    lexically scoped equivalent for callers that own the whole pass.
+    """
+    global _ACTIVE_CAPTURE_COMM_STATE
+
+    if _ACTIVE_CAPTURE_COMM_STATE is not None:
+        raise RuntimeError("Nested GTP CUDA-graph communication tracking is unsupported")
+    _ACTIVE_CAPTURE_COMM_STATE = GTPCaptureCommState()
+    return _ACTIVE_CAPTURE_COMM_STATE
+
+
+def end_gtp_capture_comms(state: GTPCaptureCommState) -> None:
+    """Stop the tracking started by ``begin_gtp_capture_comms``."""
+    global _ACTIVE_CAPTURE_COMM_STATE
+
+    if _ACTIVE_CAPTURE_COMM_STATE is not state:
+        raise RuntimeError("GTP CUDA-graph communication tracking ended by a different owner")
+    _ACTIVE_CAPTURE_COMM_STATE = None
+
+
 @contextmanager
 def track_gtp_capture_comms():
     """Track asynchronous GTP work issued during one capture or warmup pass.
@@ -220,17 +250,11 @@ def track_gtp_capture_comms():
     ``UNGRAPHED`` parameters while the context is active, so callers implementing the cross-graph
     handoff must explicitly select the ``GRAPHED`` parameters and their corresponding streams.
     """
-    global _ACTIVE_CAPTURE_COMM_STATE
-
-    if _ACTIVE_CAPTURE_COMM_STATE is not None:
-        raise RuntimeError("Nested GTP CUDA-graph communication tracking is unsupported")
-
-    state = GTPCaptureCommState()
-    _ACTIVE_CAPTURE_COMM_STATE = state
+    state = begin_gtp_capture_comms()
     try:
         yield state
     finally:
-        _ACTIVE_CAPTURE_COMM_STATE = None
+        end_gtp_capture_comms(state)
 
 
 # Slots live outside the shared graph pool so independently replayed graphs cannot reuse an

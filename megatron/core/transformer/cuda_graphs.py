@@ -3909,6 +3909,9 @@ class TECudaGraphHelper:
                 layer.te_cuda_graphs = []
                 layer.te_cuda_graph_manual_hooks = []
                 layer.clear_te_cuda_graph_static_hidden_inputs()
+                # GTP replay plans recorded at capture (see TECudaGraphMixin).
+                layer._te_cuda_graph_gtp_params_to_ensure_ready = ()
+                layer._te_cuda_graph_gtp_finalize_plan = ()
         self._clear_graph_dynamic_route_arenas()
 
         log_on_each_pipeline_stage(
