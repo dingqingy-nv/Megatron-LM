@@ -5,6 +5,7 @@ import inspect
 import warnings
 from dataclasses import dataclass
 from functools import partial
+from types import MethodType
 from typing import Callable, NoReturn, Optional, Union
 
 import torch
@@ -28,7 +29,7 @@ from megatron.core.packed_seq_params import resolve_cp_group
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
-from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.process_groups_config import ProcessGroupCollection, resolve_gtp_remat_group
 from megatron.core.transformer.attention import Attention, QKVLayout
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa import _build_csa_submodule
@@ -39,9 +40,14 @@ from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_size, is_te_min_version
 
 if HAVE_TE:
-    from megatron.core.extensions.transformer_engine import TELinear, set_save_original_input
+    from megatron.core.extensions.transformer_engine import (
+        TELinear,
+        attach_gtp_to_te_batched_linear,
+        set_save_original_input,
+    )
 else:
     TEColumnParallelLinear, TELinear, set_save_original_input = (None, None, None)
+    attach_gtp_to_te_batched_linear = None
 
 
 @torch.compile
@@ -240,6 +246,7 @@ class DSv4HybridAttention(Attention):
             else torch.device("cuda", torch.cuda.current_device())
         )
         self._uses_te_batched_linear = submodules.linear_o_group_proj is not None
+        self._linear_o_group_proj_gtp = False
         if not self._uses_te_batched_linear:
             warnings.warn(
                 "transformer_engine.pytorch.ops.BatchedLinear is unavailable. Please upgrade "
@@ -278,11 +285,19 @@ class DSv4HybridAttention(Attention):
                 name=(name + ".linear_o_group_proj") if name is not None else None,
             )
             set_save_original_input(self.linear_o_group_proj)
-            # TE owns a [groups, rank, input] parameter, but Muon must still
-            # orthogonalize the same complete matrix as the legacy einsum path.
-            self.linear_o_group_proj.weight.muon_matrix_shape = (
-                self._linear_o_group_proj_checkpoint_shape
+            # GTP shards the grouped weight as its [groups * rank, input] matrix rows, which is
+            # already the checkpoint and Muon layout (see attach_gtp_to_te_batched_linear).
+            self._linear_o_group_proj_gtp = attach_gtp_to_te_batched_linear(
+                self.linear_o_group_proj,
+                resolve_gtp_remat_group(self.pg_collection, is_expert=False),
+                replica_group=getattr(self.pg_collection, "dp_cp", None),
             )
+            if not self._linear_o_group_proj_gtp:
+                # TE owns a [groups, rank, input] parameter, but Muon must still
+                # orthogonalize the same complete matrix as the legacy einsum path.
+                self.linear_o_group_proj.weight.muon_matrix_shape = (
+                    self._linear_o_group_proj_checkpoint_shape
+                )
             self._register_state_dict_hook(self._linear_o_group_proj_state_dict_hook)
 
         linear_proj_in_size = self.config.o_groups * self.config.o_lora_rank
@@ -321,12 +336,25 @@ class DSv4HybridAttention(Attention):
             set_save_original_input(self.linear_proj)
 
     def _apply(self, fn, recurse=True):
-        """Restore matrix metadata that TE quantized tensor conversions can drop."""
+        """Restore grouped-projection weight attributes that TE quantized conversions drop.
+
+        ``Module._apply`` moves a quantized parameter with ``swap_tensors``, which exchanges its
+        whole ``__dict__``: the object survives but loses externally attached state (Muon's
+        ``muon_matrix_shape``, GTP's shard metadata). TE modules re-attach that state in their
+        own ``_apply``; TE fusible ops such as ``BatchedLinear`` do not, so do it here.
+        """
+        if not self._uses_te_batched_linear:
+            return super()._apply(fn, recurse=recurse)
+        old_weight = self.linear_o_group_proj.weight
+        attrs = dict(old_weight.__dict__)
         result = super()._apply(fn, recurse=recurse)
-        if self._uses_te_batched_linear:
-            self.linear_o_group_proj.weight.muon_matrix_shape = (
-                self._linear_o_group_proj_checkpoint_shape
-            )
+        new_weight = self.linear_o_group_proj.weight
+        for key, value in attrs.items():
+            if key in new_weight.__dict__:
+                continue  # tensor state that moved with the swap; the new value is right
+            if isinstance(value, MethodType) and value.__self__ is old_weight:
+                value = MethodType(value.__func__, new_weight)
+            setattr(new_weight, key, value)
         return result
 
     @property
@@ -351,9 +379,11 @@ class DSv4HybridAttention(Attention):
         assert module is self
         checkpoint_key = f"{prefix}linear_o_group_proj"
         runtime_key = f"{checkpoint_key}.weight"
-        state_dict[checkpoint_key] = state_dict.pop(runtime_key).reshape(
-            self._linear_o_group_proj_checkpoint_shape
-        )
+        weight = state_dict.pop(runtime_key)
+        if not self._linear_o_group_proj_gtp:
+            # A GTP weight is already this rank's rows of the 2D layout.
+            weight = weight.reshape(self._linear_o_group_proj_checkpoint_shape)
+        state_dict[checkpoint_key] = weight
         state_dict.pop(f"{prefix}linear_o_group_proj._extra_state", None)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
@@ -388,6 +418,12 @@ class DSv4HybridAttention(Attention):
         runtime_sharded_weight = sharded_state_dict.pop(runtime_key)
         sharded_state_dict.pop(f"{prefix}linear_o_group_proj._extra_state", None)
         assert isinstance(runtime_sharded_weight, ShardedTensor)
+        if self._linear_o_group_proj_gtp:
+            # The GTP weight is a row shard of the legacy [groups * rank, input] matrix, and the
+            # generic GTP sharding already placed it there (axis-0 offset, padding, replica id).
+            runtime_sharded_weight.key = checkpoint_key
+            sharded_state_dict[checkpoint_key] = runtime_sharded_weight
+            return sharded_state_dict
         runtime_shape = runtime_sharded_weight.local_shape
         assert len(runtime_shape) == 3, runtime_shape
         local_groups, local_rank, local_in_features = runtime_shape

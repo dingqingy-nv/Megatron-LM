@@ -662,6 +662,74 @@ def _init_gtp_remat_context(
     _gtp_attach_post_init(module, gtp_ctx, is_grouped=is_grouped, replica_group=replica_group)
 
 
+def te_batched_linear_supports_distributed_weight(op_cls: type) -> bool:
+    """Whether a TE ``ops.BatchedLinear`` class accepts a ``DistributedWeight`` (e.g. GTP)."""
+    return bool(getattr(op_cls, "supports_distributed_weight", False))
+
+
+def attach_gtp_to_te_batched_linear(op, gtp_remat_group, replica_group=None) -> bool:
+    """Shard an already-built TE ``ops.BatchedLinear`` weight across ``gtp_remat_group``.
+
+    TE's fusible ops are not built through the TE module constructors that
+    :func:`_init_gtp_remat_context` wraps, so they need their own attach step. The ``[G, R, D]``
+    weight is sharded as the row-major ``[G * R, D]`` matrix along its rows. That keeps
+    ``G * R`` (not ``G``) as the divisibility unit, so ``G < gtp_remat_size`` works, and it is
+    the same 2D matrix as the grouped projection's checkpoint layout and Muon matrix: the
+    generic GTP checkpoint and Muon paths then apply unchanged. BatchedLinear views the
+    materialized ``[G * R, D]`` weight as ``[G, R, D]``.
+
+    The weight is built full-size (with the ordinary initializer and RNG) and then sliced, so
+    the sharded weight holds exactly the rows a GTP-off run would. An MXFP8 weight is re-quantized
+    per shard with compact scales: GTP all-gathers MXFP8 scales by byte concatenation, which
+    GEMM-swizzled scales do not support. MXFP8 re-quantization of already-MXFP8 values is exact.
+
+    Returns:
+        True if the weight was sharded, False when GTP is inactive.
+    """
+    if gtp_remat_group is None or gtp_remat_group.size() <= 1:
+        return False
+    if not te_batched_linear_supports_distributed_weight(type(op)):
+        raise RuntimeError(
+            "GTP weight sharding of transformer_engine.pytorch.ops.BatchedLinear requires a "
+            "Transformer Engine whose BatchedLinear supports DistributedWeight. Upgrade "
+            "Transformer Engine, or disable GTP weight sharding."
+        )
+    from megatron.core.fp8_utils import is_float8tensor
+    from megatron.core.tensor_parallel.gtp_api import (
+        attach_gtp_to_presharded_module,
+        gtp_remat_shard_dim0,
+        gtp_remat_slice_rows,
+        is_gtp_param,
+    )
+
+    weight = op.weight
+    assert not is_gtp_param(weight), "BatchedLinear weight is already GTP-sharded"
+    assert weight.dim() == 3, f"expected a [G, R, D] BatchedLinear weight, got {weight.shape}"
+    if weight.device.type == "meta":
+        raise NotImplementedError("GTP BatchedLinear sharding requires a materialized weight")
+    num_gemms, out_features, in_features = weight.shape
+    rows = num_gemms * out_features
+    _, pad_length = gtp_remat_shard_dim0(rows, gtp_remat_group)
+    quantized = is_float8tensor(weight)
+    with torch.no_grad():
+        full = weight.dequantize() if quantized else weight.detach()
+        shard = gtp_remat_slice_rows(full.reshape(rows, in_features), gtp_remat_group).clone()
+        if quantized:
+            assert (
+                shard.size(0) % 32 == 0
+            ), f"MXFP8 GTP BatchedLinear shard rows ({shard.size(0)}) must be divisible by 32"
+            quantizer = weight._quantizer.copy()
+            quantizer.optimize_for_gemm = False
+            quantizer.internal = False
+            quantizer.set_usage(rowwise=True, columnwise=True)
+            shard = quantizer(shard)
+    sharded_weight = torch.nn.Parameter(shard, requires_grad=weight.requires_grad)
+    op.weight = sharded_weight
+    del weight, full
+    attach_gtp_to_presharded_module(op, gtp_remat_group, pad_length, replica_group=replica_group)
+    return True
+
+
 def split_te_layernorm_column_parallel_linear(
     fused_layer,
     config,
