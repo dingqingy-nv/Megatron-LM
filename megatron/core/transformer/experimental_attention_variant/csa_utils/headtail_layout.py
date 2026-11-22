@@ -160,13 +160,14 @@ _DUMPED = set()
 def debug_dump_wanted(layer_number) -> bool:
     """Whether to dump this attention layer's first forward (``DSV4_ZZ_DUMP_DIR``).
 
-    Debug only (review oracle): dumps the first grad-enabled eager forward of layer
-    ``DSV4_ZZ_DUMP_LAYER`` (default 1) once per process. Costs device->host copies.
+    Debug only (review oracle): dumps the first grad-enabled eager forward of each layer in
+    ``DSV4_ZZ_DUMP_LAYER`` (comma list, default 1) once per process. Costs device->host copies.
     """
     if not os.environ.get("DSV4_ZZ_DUMP_DIR"):
         return False
+    layers = {int(x) for x in os.environ.get("DSV4_ZZ_DUMP_LAYER", "1").split(",") if x}
     return (
-        int(layer_number) == int(os.environ.get("DSV4_ZZ_DUMP_LAYER", "1"))
+        int(layer_number) in layers
         and int(layer_number) not in _DUMPED
         and torch.is_grad_enabled()
         and not torch.cuda.is_current_stream_capturing()
