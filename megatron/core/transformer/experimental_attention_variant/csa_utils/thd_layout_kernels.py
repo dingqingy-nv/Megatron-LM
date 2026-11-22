@@ -508,6 +508,538 @@ if _CUTE_AVAILABLE:
             stream=stream,
         )
 
+    # =========================================================================
+    # DSV4_ZZ head/tail (two-segment) forms of the compressor-input kernels.
+    #
+    # A head/tail rank holds two contiguous virtual CP-2N slices: segment A (rows
+    # [0, seg_rows), global start ``start_a``) and segment B (rows [seg_rows, 2*seg_rows),
+    # global start ``start_b``), with boundary rows [bA | bB] (``d_window`` each). Each
+    # segment is compacted exactly as the contiguous kernel does for one virtual rank,
+    # into its half of one [2 * compact_len] buffer. One launch covers both segments and
+    # writes the merged metadata directly:
+    #   local_cu_seqlens      = [A prefixes | B prefixes + compact_len]   (2 * (n_seq + 1))
+    #   local_cu_seqlens_comp = [A prefixes | B prefixes + c_cap]         (2 * (n_seq + 1))
+    #   cu_seqlens_comp       = global per-sequence group prefixes        (n_seq + 1)
+    # =========================================================================
+    @cute.kernel
+    def _compressor_input_compact_ht_fwd_kernel(
+        hidden_local: cute.Tensor,
+        boundary_hidden: cute.Tensor,
+        hidden_compact: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        comp_ids: cute.Tensor,
+        position_ids: cute.Tensor,
+        local_cu_seqlens: cute.Tensor,
+        local_cu_seqlens_comp: cute.Tensor,
+        cu_seqlens_comp: cute.Tensor,
+        n_seq: cutlass.Int32,
+        start_a: cutlass.Int32,
+        start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
+        ratio: cutlass.Constexpr,
+        d_comp: cutlass.Constexpr,
+        d_window: cutlass.Constexpr,
+        compact_len: cutlass.Int32,
+        c_cap: cutlass.Int32,
+        row_width: cutlass.Constexpr,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        if cutlass.const_expr(hidden_compact.element_type.width == 16 and row_width % 4 == 0):
+            vec_elems = cutlass.Int32(4)
+            vec_cols = row_width // 4
+        else:
+            vec_elems = cutlass.Int32(1)
+            vec_cols = row_width
+
+        seg = cutlass.Int32(0)
+        row = bidx
+        range_start = start_a
+        if bidx >= compact_len:
+            seg = cutlass.Int32(1)
+            row = bidx - compact_len
+            range_start = start_b
+        range_end = range_start + seg_rows
+        first_range_group_start = range_start - d_comp
+        hidden_off = seg * seg_rows
+        boundary_off = seg * d_window
+
+        if row == 0 and tidx == 0:
+            meta_off = seg * (n_seq + 1)
+            token_off = seg * compact_len
+            group_off = seg * c_cap
+            local_running_groups = 0
+            global_running_groups = 0
+            local_cu_seqlens[meta_off] = token_off
+            local_cu_seqlens_comp[meta_off] = group_off
+            if seg == 0:
+                cu_seqlens_comp[0] = 0
+            for seq in range(n_seq):
+                seq_start = cu_seqlens[seq]
+                seq_end = cu_seqlens[seq + 1]
+                global_running_groups = global_running_groups + (seq_end - seq_start) // ratio
+                if seg == 0:
+                    cu_seqlens_comp[seq + 1] = global_running_groups
+
+                local_seq_end = seq_end
+                if local_seq_end > range_end:
+                    local_seq_end = range_end
+                visible_group_count = 0
+                if seq_start < local_seq_end and range_start < local_seq_end:
+                    first_visible_numer = first_range_group_start - seq_start
+                    if first_visible_numer < 0:
+                        first_visible_numer = 0
+                    first_visible_group = (first_visible_numer + ratio - 1) // ratio
+                    stop_visible_group = (local_seq_end - seq_start) // ratio
+                    visible_group_count = stop_visible_group - first_visible_group
+                    if visible_group_count < 0:
+                        visible_group_count = 0
+                local_running_groups = local_running_groups + visible_group_count
+                local_cu_seqlens_comp[meta_off + seq + 1] = local_running_groups + group_off
+                local_cu_seqlens[meta_off + seq + 1] = local_running_groups * ratio + token_off
+
+        src_global = cutlass.Int32(-1)
+        visible_comp_id = cutlass.Int32(-1)
+        if bidx < 2 * compact_len:
+            if tidx == 0 or tidx == 32:
+                running_tokens = 0
+                for seq in range(n_seq):
+                    seq_start = cu_seqlens[seq]
+                    seq_end = cu_seqlens[seq + 1]
+                    local_seq_end = seq_end
+                    if local_seq_end > range_end:
+                        local_seq_end = range_end
+
+                    if seq_start < local_seq_end and range_start < local_seq_end:
+                        first_visible_numer = first_range_group_start - seq_start
+                        if first_visible_numer < 0:
+                            first_visible_numer = 0
+                        first_visible_group = (first_visible_numer + ratio - 1) // ratio
+                        stop_visible_group = (local_seq_end - seq_start) // ratio
+                        visible_group_count = stop_visible_group - first_visible_group
+                        if visible_group_count < 0:
+                            visible_group_count = 0
+                        visible_token_count = visible_group_count * ratio
+
+                        if row >= running_tokens and row < running_tokens + visible_token_count:
+                            local_visible_token = row - running_tokens
+                            comp_id = first_visible_group + local_visible_token // ratio
+                            token_in_group = (
+                                local_visible_token - (local_visible_token // ratio) * ratio
+                            )
+                            src_global = seq_start + comp_id * ratio + token_in_group
+                            visible_comp_id = comp_id
+                        running_tokens = running_tokens + visible_token_count
+
+            src_global = cute.arch.shuffle_sync(src_global, 0, mask=-1, mask_and_clamp=31)
+            if row % ratio == 0 and tidx == 0:
+                comp_ids[bidx // ratio] = visible_comp_id
+                if visible_comp_id < 0:
+                    position_ids[bidx // ratio] = 0
+                else:
+                    position_ids[bidx // ratio] = visible_comp_id * ratio
+
+            vec_col = tidx
+            while vec_col < vec_cols:
+                dst_offset = bidx * row_width + vec_col * vec_elems
+                if cutlass.const_expr(
+                    hidden_compact.element_type.width == 16 and row_width % 4 == 0
+                ):
+                    dst_ptr = cute.recast_ptr(
+                        hidden_compact.iterator + dst_offset, dtype=cutlass.Int64
+                    )
+                    value = cutlass.Int64(0)
+                    if src_global >= 0:
+                        if src_global < range_start:
+                            src_row = src_global - (range_start - d_window) + boundary_off
+                            src_offset = src_row * row_width + vec_col * vec_elems
+                            src_ptr = cute.recast_ptr(
+                                boundary_hidden.iterator + src_offset, dtype=cutlass.Int64
+                            )
+                            value = cute.arch.load(
+                                src_ptr.llvm_ptr,
+                                cutlass.Int64,
+                                level1_eviction_priority="evict_no_allocate",
+                            )
+                        else:
+                            src_row = src_global - range_start + hidden_off
+                            src_offset = src_row * row_width + vec_col * vec_elems
+                            src_ptr = cute.recast_ptr(
+                                hidden_local.iterator + src_offset, dtype=cutlass.Int64
+                            )
+                            value = cute.arch.load(
+                                src_ptr.llvm_ptr,
+                                cutlass.Int64,
+                                level1_eviction_priority="evict_no_allocate",
+                            )
+                    cute.arch.store(dst_ptr.llvm_ptr, value, level1_eviction_priority="evict_first")
+                else:
+                    value = cutlass.Float32(0.0).to(hidden_compact.element_type)
+                    if src_global >= 0:
+                        if src_global < range_start:
+                            src_row = src_global - (range_start - d_window) + boundary_off
+                            value = boundary_hidden[src_row, vec_col]
+                        else:
+                            src_row = src_global - range_start + hidden_off
+                            value = hidden_local[src_row, vec_col]
+                    hidden_compact[bidx, vec_col] = value
+                vec_col = vec_col + 64
+
+    @cute.jit
+    def _compressor_input_compact_ht_fwd_launch(
+        hidden_local: cute.Tensor,
+        boundary_hidden: cute.Tensor,
+        hidden_compact: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        comp_ids: cute.Tensor,
+        position_ids: cute.Tensor,
+        local_cu_seqlens: cute.Tensor,
+        local_cu_seqlens_comp: cute.Tensor,
+        cu_seqlens_comp: cute.Tensor,
+        n_seq: cutlass.Int32,
+        start_a: cutlass.Int32,
+        start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
+        ratio: cutlass.Constexpr,
+        d_comp: cutlass.Constexpr,
+        d_window: cutlass.Constexpr,
+        compact_len: cutlass.Int32,
+        c_cap: cutlass.Int32,
+        row_width: cutlass.Constexpr,
+        stream: cuda.CUstream,
+    ):
+        _launch_named(
+            _compressor_input_compact_ht_fwd_kernel,
+            "dsv4_cp_compressor_input_compact_ht_fwd",
+            (
+                hidden_local,
+                boundary_hidden,
+                hidden_compact,
+                cu_seqlens,
+                comp_ids,
+                position_ids,
+                local_cu_seqlens,
+                local_cu_seqlens_comp,
+                cu_seqlens_comp,
+                n_seq,
+                start_a,
+                start_b,
+                seg_rows,
+                ratio,
+                d_comp,
+                d_window,
+                compact_len,
+                c_cap,
+                row_width,
+            ),
+            grid=(2 * compact_len, 1, 1),
+            block=(64, 1, 1),
+            stream=stream,
+        )
+
+    # Head/tail rank-row map: the contiguous virtual CP-2N map with the owning virtual
+    # rank v placed at physical block 2v (v < N, head) or 2(2N-1-v)+1 (tail), i.e. the
+    # all-gather order [p0A | p0B | p1A | p1B | ...]. Replaces the eager remap pass.
+    @cute.kernel
+    def _compressor_rank_row_ht_kernel(
+        cu_seqlens: cute.Tensor,
+        cu_seqlens_comp: cute.Tensor,
+        seq_to_rank_row: cute.Tensor,
+        n_seq: cutlass.Int32,
+        l_local: cutlass.Int32,
+        cp_size: cutlass.Int32,
+        ratio: cutlass.Constexpr,
+        d_comp: cutlass.Constexpr,
+        c_cap: cutlass.Int32,
+        seq_major_rows: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        logical_row = bidx * 128 + tidx
+
+        if logical_row < seq_major_rows:
+            physical_row = cutlass.Int32(-1)
+            if logical_row < cu_seqlens_comp[n_seq]:
+                seq_id = cutlass.Int32(0)
+                for seq in range(n_seq):
+                    if logical_row >= cu_seqlens_comp[seq + 1]:
+                        seq_id = seq + 1
+
+                comp_id = logical_row - cu_seqlens_comp[seq_id]
+                group_last_row = cu_seqlens[seq_id] + (comp_id + 1) * ratio - 1
+                owner_rank = group_last_row // l_local
+                if owner_rank < 0:
+                    owner_rank = 0
+                if owner_rank >= cp_size:
+                    owner_rank = cp_size - 1
+
+                rank_start = owner_rank * l_local
+                first_seq_id = cutlass.Int32(0)
+                for seq in range(n_seq):
+                    if rank_start >= cu_seqlens[seq + 1]:
+                        first_seq_id = seq + 1
+                if first_seq_id >= n_seq:
+                    first_seq_id = n_seq - 1
+
+                first_visible_numer = rank_start - d_comp - cu_seqlens[first_seq_id]
+                if first_visible_numer < 0:
+                    first_visible_numer = 0
+                first_comp_id = (first_visible_numer + ratio - 1) // ratio
+                first_logical_row = cu_seqlens_comp[first_seq_id] + first_comp_id
+                half = cp_size // 2
+                block = 2 * owner_rank
+                if owner_rank >= half:
+                    block = 2 * (cp_size - 1 - owner_rank) + 1
+                physical_row = block * c_cap + logical_row - first_logical_row
+            seq_to_rank_row[logical_row] = physical_row
+
+    @cute.jit
+    def _compressor_rank_row_ht_launch(
+        cu_seqlens: cute.Tensor,
+        cu_seqlens_comp: cute.Tensor,
+        seq_to_rank_row: cute.Tensor,
+        n_seq: cutlass.Int32,
+        l_local: cutlass.Int32,
+        cp_size: cutlass.Int32,
+        ratio: cutlass.Constexpr,
+        d_comp: cutlass.Constexpr,
+        c_cap: cutlass.Int32,
+        seq_major_rows: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        _launch_named(
+            _compressor_rank_row_ht_kernel,
+            "dsv4_cp_compressor_rank_row_ht",
+            (
+                cu_seqlens,
+                cu_seqlens_comp,
+                seq_to_rank_row,
+                n_seq,
+                l_local,
+                cp_size,
+                ratio,
+                d_comp,
+                c_cap,
+                seq_major_rows,
+            ),
+            grid=(cute.ceil_div(seq_major_rows, 128), 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
+    # Head/tail backward scatter: one launch over [segA: d_window + seg_rows rows |
+    # segB: d_window + seg_rows rows]; each output row reads its segment's half of the
+    # compact gradient (the contiguous rule per virtual rank).
+    @cute.kernel
+    def _compressor_input_compact_ht_bwd_kernel(
+        grad_hidden_compact: cute.Tensor,
+        grad_hidden_local: cute.Tensor,
+        grad_boundary_hidden: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        n_seq: cutlass.Int32,
+        start_a: cutlass.Int32,
+        start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
+        ratio: cutlass.Constexpr,
+        d_comp: cutlass.Constexpr,
+        d_window: cutlass.Constexpr,
+        compact_len: cutlass.Int32,
+        row_width: cutlass.Constexpr,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+
+        if cutlass.const_expr(grad_hidden_compact.element_type.width == 16 and row_width % 4 == 0):
+            vec_elems = cutlass.Int32(4)
+            vec_cols = row_width // 4
+        else:
+            vec_elems = cutlass.Int32(1)
+            vec_cols = row_width
+
+        seg = cutlass.Int32(0)
+        out_row = bidx
+        range_start = start_a
+        if bidx >= seg_rows + d_window:
+            seg = cutlass.Int32(1)
+            out_row = bidx - (seg_rows + d_window)
+            range_start = start_b
+        compact_row = cutlass.Int32(-1)
+        range_end = range_start + seg_rows
+        first_range_group_start = range_start - d_comp
+        src_global = range_start + (out_row - d_window)
+        is_boundary = out_row < d_window
+        dst_row = seg * seg_rows + out_row - d_window
+        if is_boundary:
+            dst_row = seg * d_window + out_row
+
+        if tidx == 0 or tidx == 32:
+            running_tokens = 0
+            for seq in range(n_seq):
+                seq_start = cu_seqlens[seq]
+                seq_end = cu_seqlens[seq + 1]
+                local_seq_end = seq_end
+                if local_seq_end > range_end:
+                    local_seq_end = range_end
+
+                if seq_start < local_seq_end and range_start < local_seq_end:
+                    first_visible_numer = first_range_group_start - seq_start
+                    if first_visible_numer < 0:
+                        first_visible_numer = 0
+                    first_visible_group = (first_visible_numer + ratio - 1) // ratio
+                    stop_visible_group = (local_seq_end - seq_start) // ratio
+                    visible_group_count = stop_visible_group - first_visible_group
+                    if visible_group_count < 0:
+                        visible_group_count = 0
+                    visible_token_count = visible_group_count * ratio
+
+                    if src_global >= seq_start and src_global < seq_end:
+                        seq_offset = src_global - seq_start
+                        comp_id = seq_offset // ratio
+                        token_in_group = seq_offset - comp_id * ratio
+                        if comp_id >= first_visible_group and comp_id < stop_visible_group:
+                            compact_row = (
+                                running_tokens
+                                + (comp_id - first_visible_group) * ratio
+                                + token_in_group
+                            )
+                    running_tokens = running_tokens + visible_token_count
+
+        compact_row = cute.arch.shuffle_sync(compact_row, 0, mask=-1, mask_and_clamp=31)
+        compact_src = seg * compact_len + compact_row
+
+        vec_col = tidx
+        while vec_col < vec_cols:
+            dst_offset = dst_row * row_width + vec_col * vec_elems
+            if cutlass.const_expr(
+                grad_hidden_compact.element_type.width == 16 and row_width % 4 == 0
+            ):
+                value = cutlass.Int64(0)
+                if compact_row >= 0 and compact_row < compact_len:
+                    src_offset = compact_src * row_width + vec_col * vec_elems
+                    src_ptr = cute.recast_ptr(
+                        grad_hidden_compact.iterator + src_offset, dtype=cutlass.Int64
+                    )
+                    value = cute.arch.load(
+                        src_ptr.llvm_ptr,
+                        cutlass.Int64,
+                        level1_eviction_priority="evict_no_allocate",
+                    )
+                if is_boundary:
+                    dst_ptr = cute.recast_ptr(
+                        grad_boundary_hidden.iterator + dst_offset, dtype=cutlass.Int64
+                    )
+                    cute.arch.store(dst_ptr.llvm_ptr, value, level1_eviction_priority="evict_first")
+                else:
+                    dst_ptr = cute.recast_ptr(
+                        grad_hidden_local.iterator + dst_offset, dtype=cutlass.Int64
+                    )
+                    cute.arch.store(dst_ptr.llvm_ptr, value, level1_eviction_priority="evict_first")
+            else:
+                value = cutlass.Float32(0.0).to(grad_hidden_compact.element_type)
+                if compact_row >= 0 and compact_row < compact_len:
+                    value = grad_hidden_compact[compact_src, vec_col]
+                if is_boundary:
+                    grad_boundary_hidden[dst_row, vec_col] = value
+                else:
+                    grad_hidden_local[dst_row, vec_col] = value
+            vec_col = vec_col + 64
+
+    @cute.jit
+    def _compressor_input_compact_ht_bwd_launch(
+        grad_hidden_compact: cute.Tensor,
+        grad_hidden_local: cute.Tensor,
+        grad_boundary_hidden: cute.Tensor,
+        cu_seqlens: cute.Tensor,
+        n_seq: cutlass.Int32,
+        start_a: cutlass.Int32,
+        start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
+        ratio: cutlass.Constexpr,
+        d_comp: cutlass.Constexpr,
+        d_window: cutlass.Constexpr,
+        compact_len: cutlass.Int32,
+        row_width: cutlass.Constexpr,
+        stream: cuda.CUstream,
+    ):
+        _launch_named(
+            _compressor_input_compact_ht_bwd_kernel,
+            "dsv4_cp_compressor_input_compact_ht_bwd",
+            (
+                grad_hidden_compact,
+                grad_hidden_local,
+                grad_boundary_hidden,
+                cu_seqlens,
+                n_seq,
+                start_a,
+                start_b,
+                seg_rows,
+                ratio,
+                d_comp,
+                d_window,
+                compact_len,
+                row_width,
+            ),
+            grid=(2 * (seg_rows + d_window), 1, 1),
+            block=(64, 1, 1),
+            stream=stream,
+        )
+
+    # DSV4_ZZ head/tail per-row positions of the local KV rows [bA | bB | segA | segB]
+    # (the q rows are the trailing 2 * seg_rows). Same values as cp_utils.thd_cp_position_ids
+    # per interval: the position within the packed sequence holding the global row, or 0
+    # for rows outside every sequence (rank 0's bA). One launch replaces ~45 eager ops.
+    @cute.kernel
+    def _headtail_positions_kernel(
+        cu_seqlens: cute.Tensor,
+        positions: cute.Tensor,
+        n_seq: cutlass.Int32,
+        start_a: cutlass.Int32,
+        start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
+        d_window: cutlass.Int32,
+        total_rows: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        row = bidx * 128 + tidx
+        if row < total_rows:
+            g = start_b + (row - 2 * d_window - seg_rows)
+            if row < d_window:
+                g = start_a - d_window + row
+            elif row < 2 * d_window:
+                g = start_b - d_window + (row - d_window)
+            elif row < 2 * d_window + seg_rows:
+                g = start_a + (row - 2 * d_window)
+            pos = cutlass.Int32(0)
+            for seq in range(n_seq):
+                seq_start = cu_seqlens[seq]
+                seq_end = cu_seqlens[seq + 1]
+                if g >= seq_start and g < seq_end:
+                    pos = g - seq_start
+            positions[row] = pos
+
+    @cute.jit
+    def _headtail_positions_launch(
+        cu_seqlens: cute.Tensor,
+        positions: cute.Tensor,
+        n_seq: cutlass.Int32,
+        start_a: cutlass.Int32,
+        start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
+        d_window: cutlass.Int32,
+        total_rows: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        _launch_named(
+            _headtail_positions_kernel,
+            "dsv4_cp_headtail_positions",
+            (cu_seqlens, positions, n_seq, start_a, start_b, seg_rows, d_window, total_rows),
+            grid=(cute.ceil_div(total_rows, 128), 1, 1),
+            block=(128, 1, 1),
+            stream=stream,
+        )
+
     @cute.kernel
     def _build_attention_indices_kernel(
         cu_seqlens: cute.Tensor,
@@ -530,9 +1062,12 @@ if _CUTE_AVAILABLE:
         compressed_rows: cutlass.Int32,
         compressed_base: cutlass.Int32,
         total_width: cutlass.Int32,
+        global_start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
         index_mode: cutlass.Constexpr,
         compressed_is_sequence_major: cutlass.Constexpr,
         has_unpadded_seqlens: cutlass.Constexpr,
+        headtail: cutlass.Constexpr,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -545,7 +1080,23 @@ if _CUTE_AVAILABLE:
             row = bidx
 
         if row < l_local:
-            global_q = global_start + row
+            # DSV4_ZZ head/tail (``headtail``): rows [0, seg_rows) are segment A at
+            # ``global_start`` and rows [seg_rows, 2*seg_rows) segment B at ``global_start_b``.
+            # Window ids are written straight into the local KV layout
+            # [bA | bB | segA | segB]: boundary ids shift by ``lo_shift`` and local ids by
+            # ``hi_shift`` (contiguous: both 0, so the math below is unchanged).
+            seg_start = global_start
+            q_row = row
+            lo_shift = cutlass.Int32(0)
+            hi_shift = cutlass.Int32(0)
+            if cutlass.const_expr(headtail):
+                hi_shift = d_window
+                if row >= seg_rows:
+                    seg_start = global_start_b
+                    q_row = row - seg_rows
+                    lo_shift = d_window
+                    hi_shift = d_window + seg_rows
+            global_q = seg_start + q_row
             seq_start_found = cutlass.Int32(-1)
             seq_comp_start = cutlass.Int32(0)
             seq_comp_len = cutlass.Int32(0)
@@ -630,10 +1181,10 @@ if _CUTE_AVAILABLE:
                                 window_col = col - compressed_width
                                 if window_col < window_count:
                                     pos = window_start + window_col
-                                    if pos < global_start:
-                                        topk_value = pos - (global_start - d_window)
+                                    if pos < seg_start:
+                                        topk_value = pos - (seg_start - d_window) + lo_shift
                                     else:
-                                        topk_value = d_window + pos - global_start
+                                        topk_value = d_window + pos - seg_start + hi_shift
                         else:
                             comp_count = cutlass.Int32(0)
                             if ratio > 1 and compressed_width > 0:
@@ -645,10 +1196,10 @@ if _CUTE_AVAILABLE:
                             length = window_count + comp_count
                             if col < window_count:
                                 pos = window_start + col
-                                if pos < global_start:
-                                    topk_value = pos - (global_start - d_window)
+                                if pos < seg_start:
+                                    topk_value = pos - (seg_start - d_window) + lo_shift
                                 else:
-                                    topk_value = d_window + pos - global_start
+                                    topk_value = d_window + pos - seg_start + hi_shift
                             elif col < length:
                                 seq_major_id = seq_comp_start + col - window_count
                                 if seq_major_id < seq_major_rows:
@@ -683,10 +1234,10 @@ if _CUTE_AVAILABLE:
                     for window_col in range(window_size):
                         if window_col < window_count:
                             pos = window_start + window_col
-                            if pos < global_start:
-                                topk_idxs[row, write_col] = pos - (global_start - d_window)
+                            if pos < seg_start:
+                                topk_idxs[row, write_col] = pos - (seg_start - d_window) + lo_shift
                             else:
-                                topk_idxs[row, write_col] = d_window + pos - global_start
+                                topk_idxs[row, write_col] = d_window + pos - seg_start + hi_shift
                             write_col = write_col + 1
 
                     if ratio > 1 and compressed_width > 0:
@@ -729,9 +1280,12 @@ if _CUTE_AVAILABLE:
         compressed_rows: cutlass.Int32,
         compressed_base: cutlass.Int32,
         total_width: cutlass.Int32,
+        global_start_b: cutlass.Int32,
+        seg_rows: cutlass.Int32,
         index_mode: cutlass.Constexpr,
         compressed_is_sequence_major: cutlass.Constexpr,
         has_unpadded_seqlens: cutlass.Constexpr,
+        headtail: cutlass.Constexpr,
         launch_work: cutlass.Int32,
         stream: cuda.CUstream,
     ):
@@ -759,9 +1313,12 @@ if _CUTE_AVAILABLE:
                 compressed_rows,
                 compressed_base,
                 total_width,
+                global_start_b,
+                seg_rows,
                 index_mode,
                 compressed_is_sequence_major,
                 has_unpadded_seqlens,
+                headtail,
             ),
             grid=(cute.ceil_div(launch_work, 128), 1, 1),
             block=(128, 1, 1),
@@ -1024,6 +1581,8 @@ def build_attention_indices(
     compressed_is_sequence_major: bool = False,
     cu_seqlens_unpadded: Optional[torch.Tensor] = None,
     output_alignment: int = 1,
+    headtail_start_b: Optional[int] = None,
+    headtail_seg_rows: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Build final sparse-attention and optional indexer-loss indices.
 
@@ -1047,6 +1606,11 @@ def build_attention_indices(
             describes CUDA-graph-padded rows.
         output_alignment: pad the final attention-index width to this multiple.
             The logical window/compressed widths and ``topk_length`` are unchanged.
+        headtail_start_b/headtail_seg_rows: DSV4_ZZ head/tail layout (both or neither).
+            ``l_local == 2 * headtail_seg_rows``; rows ``[0, C)`` start at ``global_start``
+            and rows ``[C, 2C)`` at ``headtail_start_b``. Window ids address the local KV
+            ``[bA | bB | segA | segB]`` (``d_window`` boundary rows per segment), so one
+            launch replaces two per-segment launches plus the id remap and row concat.
 
     Outputs:
         ``topk_idxs`` int32, shape ``(l_local, padded_width)`` where
@@ -1071,6 +1635,17 @@ def build_attention_indices(
     if cu_seqlens_unpadded is not None and cu_seqlens_unpadded.shape != cu_seqlens.shape:
         raise ValueError("padded and unpadded cumulative lengths must have the same shape")
     global_start, l_local = int(global_start), int(l_local)
+    headtail = headtail_start_b is not None
+    if headtail != (headtail_seg_rows is not None):
+        raise ValueError("headtail_start_b and headtail_seg_rows must be given together")
+    if headtail:
+        global_start_b, seg_rows = int(headtail_start_b), int(headtail_seg_rows)
+        if l_local != 2 * seg_rows:
+            raise ValueError(
+                f"head/tail final indices need l_local == 2 * seg_rows, got {l_local}, {seg_rows}"
+            )
+    else:
+        global_start_b, seg_rows = 0, l_local
     compressed_width = int(compressed_width)
     output_alignment = int(output_alignment)
     if output_alignment <= 0:
@@ -1148,12 +1723,15 @@ def build_attention_indices(
             compressed_rows,
             compressed_base,
             total_width,
+            global_start_b,
+            seg_rows,
             index_mode,
             compressed_is_sequence_major,
             has_unpadded_seqlens,
+            headtail,
             launch_work,
         ),
-        static_arg_indices=(11, 12, 13),
+        static_arg_indices=(13, 14, 15, 16),
     )
     q_padding_mask = q_padding_mask_kernel.view(torch.bool) if has_unpadded_seqlens else None
     if for_indexer_loss:

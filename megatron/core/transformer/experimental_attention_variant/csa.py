@@ -3287,7 +3287,10 @@ class CompressedSparseAttention(MegatronModule):
         zz_layout = zz_q_pos = None
         if headtail_layout.is_headtail(packed_seq_params):
             zz_layout = headtail_layout.make_layout(cp_group, l_local)
-            zz_q_pos = headtail_layout.q_positions(cu_seqlens, zz_layout)
+            # Reuses the hybrid attention's positions for this microbatch (one launch).
+            zz_q_pos, _ = headtail_layout.cached_positions(
+                packed_seq_params, cu_seqlens, zz_layout, None
+            )
         # Self-attention only on this path, so the q cu_seqlens double as the kv
         # ones and keep the CP row-to-position mapping self-consistent.
         if zz_layout is None:
@@ -3930,6 +3933,9 @@ class CompressedSparseAttention(MegatronModule):
             hca_cp_size = cp_size
             if self.config.hca_aligned_backward and indexer is None and zz_layout is not None:
                 # DSV4_ZZ: two aligned calls (virtual ranks r and 2N-1-r of CP 2N).
+                # A None descriptor on an HCA layer is reported by aligned_hca (one
+                # [DSV4_ZZ] FALLBACK line per reason and layer, counted; raises under
+                # DSV4_ZZ_STRICT=1) instead of silently running the generic backward.
                 hca_cp_rank = aligned_hca_headtail_desc(
                     query,
                     kv_full_thd,
@@ -3938,6 +3944,7 @@ class CompressedSparseAttention(MegatronModule):
                     window_size=self.window_size,
                     compress_ratio=ratio,
                     boundary_rows=d_window,
+                    layer_number=self.layer_number,
                 )
                 if hca_cp_rank is not None:
                     hca_cp_size = 2 * cp_size

@@ -453,6 +453,8 @@ class DSv4HybridAttention(Attention):
         if use_thd_cp and packed_seq_params.cp_partition_mode not in ("contiguous", "headtail"):
             raise ValueError("DSv4 THD CP requires a contiguous CP partition.")
         self.pg_collection.cp = cp_group
+        _zz_dump = headtail_layout.debug_dump_wanted(self.layer_number)
+        _zz_dump_in = hidden_states if _zz_dump else None
 
         boundary_hidden = None
         if use_thd_cp and headtail_layout.is_headtail(packed_seq_params):
@@ -550,10 +552,19 @@ class DSv4HybridAttention(Attention):
         # =================
         # Output. [sq, b, h]
         # =================
+        _zz_dump_core = core_attn_out.detach().float().cpu() if _zz_dump else None
         attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
         with attn_proj_manager as core_attn_out:
             output, bias = self.linear_proj(core_attn_out)
         output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
+        if _zz_dump:
+            # DSV4_ZZ_DUMP_DIR (debug only): model-level virtual-CP oracle of the review.
+            headtail_layout.debug_dump(
+                self.layer_number,
+                dict(hidden_in=_zz_dump_in, core_attn_out=_zz_dump_core, output=output),
+                packed_seq_params,
+                cp_group,
+            )
 
         self.pg_collection.cp = _orig_cp_group
         return output, bias
@@ -736,6 +747,8 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
 
         # DSV4_ZZ head/tail CP: explicit per-row positions replace ``cp_rank * rows``.
         # Deterministic from cu_seqlens, so the mla_up_proj recompute sees equal values.
+        # One launch per microbatch in eager (cached on packed_seq_params and reused by
+        # every layer and by CSA); one launch per attention graph under CUDA graphs.
         zz_q_pos = zz_kv_pos = None
         if (
             packed_seq
@@ -745,12 +758,11 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             zz_layout = headtail_layout.make_layout(
                 self.pg_collection.cp, hidden_states.shape[0]
             )
-            zz_q_pos = headtail_layout.q_positions(cu_seqlens_q, zz_layout)
-            zz_kv_pos = headtail_layout.kv_positions(
+            zz_q_pos, zz_kv_pos = headtail_layout.cached_positions(
+                packed_seq_params,
                 cu_seqlens_q,
                 zz_layout,
                 0 if boundary_hidden is None else boundary_hidden.shape[0] // 2,
-                q_pos=zz_q_pos,
             )
 
         # =========================================

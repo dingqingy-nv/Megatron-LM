@@ -151,21 +151,90 @@ def slice_headtail(val: torch.Tensor, cp_size: int, cp_rank: int, dim: int = -1)
 
 
 # =============================================================================
+# Debug: model-level virtual-CP oracle dump (off unless DSV4_ZZ_DUMP_DIR is set)
+# =============================================================================
+
+_DUMPED = set()
+
+
+def debug_dump_wanted(layer_number) -> bool:
+    """Whether to dump this attention layer's first forward (``DSV4_ZZ_DUMP_DIR``).
+
+    Debug only (review oracle): dumps the first grad-enabled eager forward of layer
+    ``DSV4_ZZ_DUMP_LAYER`` (default 1) once per process. Costs device->host copies.
+    """
+    if not os.environ.get("DSV4_ZZ_DUMP_DIR"):
+        return False
+    return (
+        int(layer_number) == int(os.environ.get("DSV4_ZZ_DUMP_LAYER", "1"))
+        and int(layer_number) not in _DUMPED
+        and torch.is_grad_enabled()
+        and not torch.cuda.is_current_stream_capturing()
+    )
+
+
+def debug_dump(layer_number, tensors: dict, packed_seq_params, cp_group) -> None:
+    """Save ``tensors`` (CPU copies) plus the CP layout to ``$DSV4_ZZ_DUMP_DIR``."""
+    _DUMPED.add(int(layer_number))
+    out_dir = os.environ["DSV4_ZZ_DUMP_DIR"]
+    os.makedirs(out_dir, exist_ok=True)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    meta = dict(
+        layer_number=int(layer_number),
+        cp_size=int(cp_group.size()),
+        cp_rank=int(cp_group.rank()),
+        mode=getattr(packed_seq_params, "cp_partition_mode", None),
+        cu_seqlens=None
+        if packed_seq_params is None or packed_seq_params.cu_seqlens_q is None
+        else packed_seq_params.cu_seqlens_q.detach().cpu(),
+    )
+    payload = {k: v.detach().float().cpu() for k, v in tensors.items() if v is not None}
+    torch.save(dict(meta=meta, **payload), os.path.join(out_dir, f"rank{rank}_L{layer_number}.pt"))
+    zz_log_once(f"dump{layer_number}", f"debug dump of layer {layer_number} written to {out_dir}")
+
+
+# =============================================================================
 # Positions
 # =============================================================================
 
 
+def headtail_positions(
+    cu_seqlens: torch.Tensor, layout: HeadTailCPLayout, boundary_rows: int = 0
+) -> torch.Tensor:
+    """Positions of the local KV rows ``[bA | bB | segA | segB]`` in one CuTe launch.
+
+    The q positions are the trailing ``2 * seg_rows`` entries (a view). Same values as
+    :func:`cp_utils.thd_cp_position_ids` per interval; boundary rows left of the packed
+    buffer (rank 0's bA) map to position 0, as on the contiguous path.
+    """
+    from . import thd_layout_kernels as tlk
+
+    d = int(boundary_rows)
+    c = layout.seg_rows
+    total = 2 * d + 2 * c
+    out = torch.empty((total,), dtype=cu_seqlens.dtype, device=cu_seqlens.device)
+    if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_cuda:
+        # Reference path (tests on CPU / int64 metadata): the per-interval helper.
+        from .cp_utils import thd_cp_position_ids
+
+        parts = []
+        if d > 0:
+            parts.append(thd_cp_position_ids(cu_seqlens, layout.start_a - d, d))
+            parts.append(thd_cp_position_ids(cu_seqlens, layout.start_b - d, d))
+        parts.append(thd_cp_position_ids(cu_seqlens, layout.start_a, c))
+        parts.append(thd_cp_position_ids(cu_seqlens, layout.start_b, c))
+        return torch.cat(parts)
+    tlk._run_compiled_launch(
+        tlk._headtail_positions_launch,
+        (cu_seqlens, out),
+        (cu_seqlens.shape[0] - 1, layout.start_a, layout.start_b, c, d, total),
+    )
+    return out
+
+
 def q_positions(cu_seqlens: torch.Tensor, layout: HeadTailCPLayout) -> torch.Tensor:
     """Positions within packed sequences of this rank's local rows ``[segA | segB]``."""
-    from .cp_utils import thd_cp_position_ids
-
-    c = layout.seg_rows
-    return torch.cat(
-        (
-            thd_cp_position_ids(cu_seqlens, layout.start_a, c),
-            thd_cp_position_ids(cu_seqlens, layout.start_b, c),
-        )
-    )
+    return headtail_positions(cu_seqlens, layout, 0)
 
 
 def kv_positions(
@@ -177,19 +246,60 @@ def kv_positions(
     """Positions of the KV projection rows ``[bA | bB | segA | segB]``.
 
     Boundary rows left of the packed buffer (rank 0's bA) map to position 0, as the
-    contiguous path does.
+    contiguous path does. ``q_pos`` is accepted for API compatibility and ignored: the
+    single launch computes every row.
     """
-    from .cp_utils import thd_cp_position_ids
+    del q_pos
+    return headtail_positions(cu_seqlens, layout, boundary_rows)
 
-    d = int(boundary_rows)
-    if q_pos is None:
-        q_pos = q_positions(cu_seqlens, layout)
-    parts = []
-    if d > 0:
-        parts.append(thd_cp_position_ids(cu_seqlens, layout.start_a - d, d))
-        parts.append(thd_cp_position_ids(cu_seqlens, layout.start_b - d, d))
-    parts.append(q_pos)
-    return torch.cat(parts)
+
+_POS_CACHE_ATTR = "_dsv4_zz_positions"
+
+
+def cached_positions(
+    packed_seq_params,
+    cu_seqlens: torch.Tensor,
+    layout: HeadTailCPLayout,
+    boundary_rows: Optional[int],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(q_pos, kv_pos)`` computed once per microbatch and reused by later layers.
+
+    The entry lives on ``packed_seq_params`` (one object per microbatch) and is keyed on
+    the identity and version counter of ``cu_seqlens`` plus the layout, so an in-place
+    metadata update recomputes. ``boundary_rows=None`` (CSA) accepts an entry with any
+    boundary count: q positions are the trailing rows of every entry.
+
+    CUDA graphs: an entry made while capturing is only reused while capturing and is
+    consumed by its first reader (CSA, in the same attention graph); an eager entry is
+    never read during capture. The hybrid attention (``boundary_rows`` given) always
+    recomputes during capture, so no tensor crosses a graph boundary.
+    """
+    capturing = torch.cuda.is_current_stream_capturing()
+    cacheable = packed_seq_params is not None and not cu_seqlens.is_inference()
+    entry = getattr(packed_seq_params, _POS_CACHE_ATTR, None) if cacheable else None
+    if entry is not None:
+        e_cu, e_ver, e_layout, e_d, e_capt, e_q, e_kv = entry
+        hit = (
+            e_cu is cu_seqlens
+            and e_ver == cu_seqlens._version
+            and e_layout == layout
+            and e_capt == capturing
+            and (boundary_rows is None or (e_d == int(boundary_rows) and not capturing))
+        )
+        if hit:
+            if capturing:
+                setattr(packed_seq_params, _POS_CACHE_ATTR, None)
+            return e_q, e_kv
+    d = 0 if boundary_rows is None else int(boundary_rows)
+    kv_pos = headtail_positions(cu_seqlens, layout, d)
+    q_pos = kv_pos[2 * d :]
+    if cacheable and boundary_rows is not None:
+        setattr(
+            packed_seq_params,
+            _POS_CACHE_ATTR,
+            (cu_seqlens, cu_seqlens._version, layout, d, capturing, q_pos, kv_pos),
+        )
+    return q_pos, kv_pos
 
 
 # =============================================================================
@@ -242,28 +352,30 @@ class _HeadTailBoundaryExchange(torch.autograd.Function):
         if ctx.cpsym:
             from megatron.core.fusions import dsv4_symm_comm
 
-            # Head chain r -> r+1 (bA); tail chain r -> r-1 (bB).
-            dsv4_symm_comm.p2p_push(
-                head_tail.contiguous() if not last else None,
-                b_a,
+            # One launch for both chains: head r -> r+1 (bA), tail r -> r-1 (bB).
+            dsv4_symm_comm.p2p_push2(
+                (
+                    head_tail.contiguous() if not last else None,
+                    b_a,
+                    cp_rank + 1 if not last else -1,
+                    cp_rank - 1 if cp_rank > 0 else -1,
+                    "zz_bx_fwd_h",
+                    True,
+                ),
+                (
+                    tail_tail.contiguous() if cp_rank > 0 else None,
+                    b_b if not last else None,
+                    cp_rank - 1 if cp_rank > 0 else -1,
+                    cp_rank + 1 if not last else -1,
+                    "zz_bx_fwd_t",
+                    False,
+                ),
                 cp_group,
-                cp_rank + 1 if not last else -1,
-                cp_rank - 1 if cp_rank > 0 else -1,
-                "zz_bx_fwd_h",
-                zero_out=True,
-            )
-            dsv4_symm_comm.p2p_push(
-                tail_tail.contiguous() if cp_rank > 0 else None,
-                b_b if not last else None,
-                cp_group,
-                cp_rank - 1 if cp_rank > 0 else -1,
-                cp_rank + 1 if not last else -1,
-                "zz_bx_fwd_t",
             )
             zz_log_once(
                 "bx_symm",
-                f"symmetric-memory two-neighbour boundary push ran (cp_size={cp_size}, "
-                f"d_window={d_window})",
+                f"symmetric-memory two-neighbour boundary push ran as one bidirectional "
+                f"launch (cp_size={cp_size}, d_window={d_window})",
             )
         else:
             ops = []
@@ -310,21 +422,24 @@ class _HeadTailBoundaryExchange(torch.autograd.Function):
         if ctx.cpsym:
             from megatron.core.fusions import dsv4_symm_comm
 
-            dsv4_symm_comm.p2p_push(
-                g_a if cp_rank > 0 else None,
-                recv_h,
+            dsv4_symm_comm.p2p_push2(
+                (
+                    g_a if cp_rank > 0 else None,
+                    recv_h,
+                    cp_rank - 1 if cp_rank > 0 else -1,
+                    cp_rank + 1 if not last else -1,
+                    "zz_bx_bwd_h",
+                    False,
+                ),
+                (
+                    g_b if not last else None,
+                    recv_t,
+                    cp_rank + 1 if not last else -1,
+                    cp_rank - 1 if cp_rank > 0 else -1,
+                    "zz_bx_bwd_t",
+                    False,
+                ),
                 cp_group,
-                cp_rank - 1 if cp_rank > 0 else -1,
-                cp_rank + 1 if not last else -1,
-                "zz_bx_bwd_h",
-            )
-            dsv4_symm_comm.p2p_push(
-                g_b if not last else None,
-                recv_t,
-                cp_group,
-                cp_rank + 1 if not last else -1,
-                cp_rank - 1 if cp_rank > 0 else -1,
-                "zz_bx_bwd_t",
             )
         else:
             ops = []
@@ -396,17 +511,17 @@ def remap_virtual_rows(
 class _CompressorInputCompactHeadTail(torch.autograd.Function):
     """Head/tail form of ``thd_layout_kernels.CompressorInputCompact``.
 
-    Launches the existing CuTe compaction kernel once per segment, as virtual contiguous
-    CP-2N ranks ``vA`` and ``vB``, writing into one ``[2 * c_cap * ratio]`` compact buffer.
-    Outputs follow the contiguous contract with merged metadata:
+    One CuTe launch compacts both segments (virtual contiguous CP-2N ranks ``vA`` and
+    ``vB``) into one ``[2 * c_cap * ratio]`` buffer and writes the merged metadata
+    directly; a second launch writes ``seq_to_rank_row`` in physical ``[pA | pB]``
+    rank-major order (the virtual->physical block map is applied in-kernel):
 
     * token/group prefixes: segment A's prefixes, a padding pseudo-segment up to
       ``c_cap`` groups, then segment B's prefixes shifted by ``c_cap`` groups
       (``2 * (n_seq + 1)`` entries);
     * ``seq_to_rank_row`` in physical ``[pA | pB]`` rank-major order.
 
-    The backward runs the existing scatter kernel once per segment into views of one
-    full-size hidden gradient (no autograd slicing of the 2C-row hidden input).
+    The backward scatter is one launch over both segments.
     """
 
     @staticmethod
@@ -430,67 +545,51 @@ class _CompressorInputCompactHeadTail(torch.autograd.Function):
         row_width = math.prod(hidden_local.shape[1:])
         compact_len = c_cap * ratio
         device = hidden_local.device
-        hidden_flat = hidden_local.reshape(2 * c, row_width)
-        boundary_flat = boundary_hidden.reshape(2 * d_window, row_width)
         hidden_compact = hidden_local.new_empty((2 * compact_len,) + tuple(hidden_local.shape[1:]))
-        compact_flat = hidden_compact.view(2 * compact_len, row_width)
         n_meta = cu_seqlens.shape[0]
-        comp_ids, position_ids, local_cu, local_cu_comp, cu_comp = [], [], [], [], []
-        for seg, (_, start, off) in enumerate(layout.segments()):
-            ids = torch.empty((c_cap,), dtype=torch.int32, device=device)
-            pos = torch.empty_like(ids)
-            lcu = torch.empty((n_meta,), dtype=torch.int32, device=device)
-            lcuc = torch.empty_like(lcu)
-            gcuc = torch.empty_like(lcu)
-            tlk._run_compiled_launch(
-                tlk._compressor_input_compact_fwd_launch,
-                (
-                    hidden_flat[off : off + c],
-                    boundary_flat[seg * d_window : (seg + 1) * d_window],
-                    compact_flat[seg * compact_len : (seg + 1) * compact_len],
-                    cu_seqlens,
-                    ids,
-                    pos,
-                    lcu,
-                    lcuc,
-                    gcuc,
-                ),
-                (
-                    n_meta - 1,
-                    int(start),
-                    int(c),
-                    ratio,
-                    int(d_comp),
-                    int(d_window),
-                    compact_len,
-                    row_width,
-                ),
-                static_arg_indices=(3, 4, 5, 7),
-            )
-            comp_ids.append(ids)
-            position_ids.append(pos)
-            local_cu.append(lcu)
-            local_cu_comp.append(lcuc)
-            cu_comp.append(gcuc)
-        comp_ids = torch.cat(comp_ids)
-        position_ids = torch.cat(position_ids)
-        # A's prefixes, then B's shifted by one segment capacity: the step from A's end to
-        # c_cap is a padding pseudo-segment over A's zero-filled tail groups.
-        local_cu_seqlens = torch.cat((local_cu[0], local_cu[1] + compact_len))
-        local_cu_seqlens_comp = torch.cat((local_cu_comp[0], local_cu_comp[1] + c_cap))
-        cu_seqlens_comp = cu_comp[0]
+        comp_ids = torch.empty((2 * c_cap,), dtype=torch.int32, device=device)
+        position_ids = torch.empty_like(comp_ids)
+        local_cu_seqlens = torch.empty((2 * n_meta,), dtype=torch.int32, device=device)
+        local_cu_seqlens_comp = torch.empty_like(local_cu_seqlens)
+        cu_seqlens_comp = torch.empty((n_meta,), dtype=torch.int32, device=device)
+        tlk._run_compiled_launch(
+            tlk._compressor_input_compact_ht_fwd_launch,
+            (
+                hidden_local.reshape(2 * c, row_width),
+                boundary_hidden.reshape(2 * d_window, row_width),
+                hidden_compact.view(2 * compact_len, row_width),
+                cu_seqlens,
+                comp_ids,
+                position_ids,
+                local_cu_seqlens,
+                local_cu_seqlens_comp,
+                cu_seqlens_comp,
+            ),
+            (
+                n_meta - 1,
+                layout.start_a,
+                layout.start_b,
+                int(c),
+                ratio,
+                int(d_comp),
+                int(d_window),
+                compact_len,
+                c_cap,
+                row_width,
+            ),
+            static_arg_indices=(4, 5, 6, 9),
+        )
 
         virtual_cp = layout.virtual_cp_size
         seq_major_rows = (int(c) * virtual_cp) // ratio
         seq_to_rank_row = torch.empty((seq_major_rows,), dtype=torch.int32, device=device)
         if seq_major_rows > 0:
             tlk._run_compiled_launch(
-                tlk._compressor_rank_row_launch,
+                tlk._compressor_rank_row_ht_launch,
                 (cu_seqlens, cu_seqlens_comp, seq_to_rank_row),
                 (n_meta - 1, int(c), int(virtual_cp), ratio, int(d_comp), c_cap, seq_major_rows),
                 static_arg_indices=(3, 4),
             )
-            seq_to_rank_row = remap_virtual_rows(seq_to_rank_row, c_cap, layout.cp_size)
 
         ctx.save_for_backward(cu_seqlens)
         ctx.args = (layout, ratio, int(d_comp), int(d_window), c_cap)
@@ -534,31 +633,27 @@ class _CompressorInputCompactHeadTail(torch.autograd.Function):
             dtype=grad_hidden_compact.dtype,
             device=grad_hidden_compact.device,
         )
-        g_compact = grad_hidden_compact.contiguous().view(2 * compact_len, row_width)
-        g_hidden = grad_hidden.view(2 * c, row_width)
-        g_boundary = grad_boundary.view(2 * d_window, row_width)
-        for seg, (_, start, off) in enumerate(layout.segments()):
-            tlk._run_compiled_launch(
-                tlk._compressor_input_compact_bwd_launch,
-                (
-                    g_compact[seg * compact_len : (seg + 1) * compact_len],
-                    g_hidden[off : off + c],
-                    g_boundary[seg * d_window : (seg + 1) * d_window],
-                    cu_seqlens,
-                ),
-                (
-                    cu_seqlens.shape[0] - 1,
-                    int(start),
-                    int(c),
-                    ratio,
-                    d_comp,
-                    d_window,
-                    compact_len,
-                    row_width,
-                    int(c) + d_window,
-                ),
-                static_arg_indices=(3, 4, 5, 7),
-            )
+        tlk._run_compiled_launch(
+            tlk._compressor_input_compact_ht_bwd_launch,
+            (
+                grad_hidden_compact.contiguous().view(2 * compact_len, row_width),
+                grad_hidden.view(2 * c, row_width),
+                grad_boundary.view(2 * d_window, row_width),
+                cu_seqlens,
+            ),
+            (
+                cu_seqlens.shape[0] - 1,
+                layout.start_a,
+                layout.start_b,
+                int(c),
+                ratio,
+                d_comp,
+                d_window,
+                compact_len,
+                row_width,
+            ),
+            static_arg_indices=(4, 5, 6, 8),
+        )
         return (grad_hidden, grad_boundary, None, None, None, None, None)
 
 
@@ -613,42 +708,34 @@ def build_attention_indices_headtail(
 ):
     """Head/tail form of ``thd_layout_kernels.build_attention_indices``.
 
-    Runs the CuTe builder once per segment (virtual contiguous slice of C rows) with
-    ``compressed_base = 2d + 2C`` and the physical ``seq_to_rank_row``, then remaps window
-    ids into the head/tail local KV layout and concatenates the rows.
+    One CuTe launch over both segments (virtual contiguous slices of C rows) with
+    ``compressed_base = 2d + 2C`` and the physical ``seq_to_rank_row``. Window ids are
+    written directly in the head/tail local KV layout ``[bA | bB | segA | segB]``
+    (the kernel's two-segment mode), so no remap or row concatenation follows.
     """
     from .thd_layout_kernels import build_attention_indices
 
     c = layout.seg_rows
     d = int(d_window)
-    base = 2 * d + 2 * c
-    results = []
-    for seg, (_, start, off) in enumerate(layout.segments()):
-        topk_seg = None if compressed_topk is None else compressed_topk[off : off + c]
-        idx, length, phys, pad = build_attention_indices(
-            cu_seqlens,
-            start,
-            c,
-            d,
-            window_size,
-            ratio,
-            compressed_width,
-            topk_seg,
-            cu_seqlens_compressed=cu_seqlens_compressed,
-            seq_to_rank_row=seq_to_rank_row,
-            for_indexer_loss=for_indexer_loss,
-            compressed_base=base,
-            compressed_rows=compressed_rows,
-            cu_seqlens_unpadded=cu_seqlens_unpadded,
-            output_alignment=output_alignment,
-        )
-        results.append((remap_window_ids_(idx, seg, d, c), length, phys, pad))
-
-    def _cat(i):
-        a, b = results[0][i], results[1][i]
-        return None if a is None else torch.cat((a, b))
-
-    return _cat(0), _cat(1), _cat(2), _cat(3)
+    return build_attention_indices(
+        cu_seqlens,
+        layout.start_a,
+        2 * c,
+        d,
+        window_size,
+        ratio,
+        compressed_width,
+        compressed_topk,
+        cu_seqlens_compressed=cu_seqlens_compressed,
+        seq_to_rank_row=seq_to_rank_row,
+        for_indexer_loss=for_indexer_loss,
+        compressed_base=2 * d + 2 * c,
+        compressed_rows=compressed_rows,
+        cu_seqlens_unpadded=cu_seqlens_unpadded,
+        output_alignment=output_alignment,
+        headtail_start_b=layout.start_b,
+        headtail_seg_rows=c,
+    )
 
 
 # =============================================================================

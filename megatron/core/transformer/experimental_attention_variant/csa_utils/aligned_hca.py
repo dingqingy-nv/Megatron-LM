@@ -148,6 +148,123 @@ class HeadTailHCADesc:
 
 
 _HEADTAIL_LOGGED = set()
+# DSV4_ZZ aligned-HCA fallback counters: reason -> count (per process).
+HEADTAIL_FALLBACKS = {}
+_HEADTAIL_FALLBACK_LOGGED = set()
+
+
+def _zz_rank() -> int:
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def headtail_fallback_summary() -> str:
+    """One-line summary of the aligned-HCA fallbacks seen by this process."""
+    if not HEADTAIL_FALLBACKS:
+        return "aligned HCA head/tail fallbacks: 0"
+    parts = ", ".join(f"{k}: {v}" for k, v in sorted(HEADTAIL_FALLBACKS.items()))
+    return f"aligned HCA head/tail fallbacks: {sum(HEADTAIL_FALLBACKS.values())} ({parts})"
+
+
+def _print_fallback_summary_at_exit() -> None:
+    if HEADTAIL_FALLBACKS:
+        print(f"[DSV4_ZZ] rank {_zz_rank()}: {headtail_fallback_summary()}", flush=True)
+
+
+def _headtail_fallback(reason: str, layer_number) -> None:
+    """Report an HCA layer whose head/tail aligned backward cannot run.
+
+    The generic sparse backward is functionally correct but costs 0.26-0.34 s/step at
+    CP16 (LEVERS #8), so a silent fallback would invalidate a B4-2 A/B. Every (reason,
+    layer) prints one ``[DSV4_ZZ] FALLBACK`` line; the count per reason is printed again
+    at 10, 100, 1000, ... and at process exit. ``DSV4_ZZ_STRICT=1`` raises instead.
+    """
+    import os
+
+    count = HEADTAIL_FALLBACKS.get(reason, 0) + 1
+    HEADTAIL_FALLBACKS[reason] = count
+    if not _HEADTAIL_FALLBACK_LOGGED:
+        import atexit
+
+        atexit.register(_print_fallback_summary_at_exit)
+    msg = (
+        f"aligned HCA backward FALLBACK to the generic sparse backward on HCA layer "
+        f"{layer_number}: {reason}"
+    )
+    if os.environ.get("DSV4_ZZ_STRICT", "0") == "1":
+        raise RuntimeError(f"[DSV4_ZZ] {msg} (DSV4_ZZ_STRICT=1)")
+    key = (reason, layer_number)
+    if key not in _HEADTAIL_FALLBACK_LOGGED:
+        _HEADTAIL_FALLBACK_LOGGED.add(key)
+        print(f"[DSV4_ZZ] rank {_zz_rank()}: FALLBACK {msg} (count {count})", flush=True)
+    elif count in (10, 100, 1000, 10000, 100000):
+        print(f"[DSV4_ZZ] rank {_zz_rank()}: FALLBACK count {headtail_fallback_summary()}", flush=True)
+
+
+def _headtail_desc_reason(
+    query: Tensor,
+    kv: Tensor,
+    packed_seq_params: PackedSeqParams,
+    cp_group,
+    *,
+    window_size: int,
+    compress_ratio: int,
+    boundary_rows: int,
+) -> Optional[str]:
+    """First failing predicate of the head/tail aligned-HCA layout, or None if eligible."""
+    if query.ndim != 3:
+        return f"query.ndim={query.ndim} (expected 3)"
+    local_tokens, cp_size = query.shape[0], cp_group.size()
+    seg_rows = local_tokens // 2
+    virtual_cp = 2 * cp_size
+    sequence_length = local_tokens * cp_size
+    c_cap = seg_rows // 128 + 1
+    checks = (
+        (local_tokens % 2 != 0, f"odd local_tokens={local_tokens}"),
+        (virtual_cp not in (4, 8, 16, 32), f"virtual cp_size={virtual_cp} not in (4, 8, 16, 32)"),
+        (
+            not 8192 <= sequence_length <= 131072,
+            f"sequence_length={sequence_length} outside [8192, 131072]",
+        ),
+        (seg_rows % 128 != 0, f"seg_rows={seg_rows} not a multiple of 128"),
+        (packed_seq_params.qkv_format != "thd", f"qkv_format={packed_seq_params.qkv_format}"),
+        (
+            packed_seq_params.cp_partition_mode != "headtail",
+            f"cp_partition_mode={packed_seq_params.cp_partition_mode}",
+        ),
+        (
+            packed_seq_params.max_seqlen_q != sequence_length,
+            f"max_seqlen_q={packed_seq_params.max_seqlen_q} != local_tokens*cp={sequence_length}",
+        ),
+        (window_size != 128, f"window_size={window_size} (expected 128)"),
+        (compress_ratio != 128, f"compress_ratio={compress_ratio} (expected 128)"),
+        (boundary_rows != 256, f"boundary_rows={boundary_rows} (expected 2*128)"),
+        (tuple(query.shape[1:]) != (128, 512), f"query shape {tuple(query.shape)}"),
+        (
+            tuple(kv.shape) != (256 + local_tokens + 2 * cp_size * c_cap, 512),
+            f"kv shape {tuple(kv.shape)} != {(256 + local_tokens + 2 * cp_size * c_cap, 512)} "
+            f"(c_cap {c_cap} per segment)",
+        ),
+        (query.dtype != torch.bfloat16 or kv.dtype != torch.bfloat16, "dtype not bf16"),
+        (not query.is_cuda or kv.device != query.device, "device mismatch / not CUDA"),
+    )
+    for failed, reason in checks:
+        if failed:
+            return reason
+    cu = packed_seq_params.cu_seqlens_q_padded
+    if cu is None:
+        cu = packed_seq_params.cu_seqlens_q
+    if cu is None or cu.ndim != 1 or cu.numel() < 2 or cu.device != query.device:
+        return "cu_seqlens missing or not a 1-D device tensor"
+    capturing = torch.cuda.is_current_stream_capturing()
+    if not capturing and not _is_single_sequence(packed_seq_params, cu, sequence_length):
+        return "multi-sequence pack (aligned HCA needs one aligned padded sequence)"
+    api, _ = _get_aligned_hca_backward()
+    if not api.supports_configuration(seg_rows, virtual_cp, query.device):
+        return (
+            f"cuDNN-FE supports_configuration({seg_rows}, {virtual_cp}) is False (virtual "
+            f"cp_size 32 needs the bundle-4 ZZ overlay: CFE_OVERLAY=bundle4_20261122/ZZ/overlay)"
+        )
+    return None
 
 
 def aligned_hca_headtail_desc(
@@ -159,51 +276,40 @@ def aligned_hca_headtail_desc(
     window_size: int,
     compress_ratio: int,
     boundary_rows: int,
+    layer_number=None,
 ) -> Optional[HeadTailHCADesc]:
     """Head/tail (DSV4_ZZ) form of :func:`aligned_hca_cp_rank`.
 
     ``boundary_rows`` is the total boundary row count ``[bA | bB]`` (2 * 128). Returns a
     descriptor for two aligned calls with ``(cp_rank = v, local_tokens = C,
-    cp_size = 2N)``, or None when the layout is not supported.
+    cp_size = 2N)``, or None when the layout is not supported. For an HCA layer
+    (``compress_ratio > 1``) a None result is reported by :func:`_headtail_fallback`
+    (logged once per reason and layer and counted; raises under ``DSV4_ZZ_STRICT=1``).
+    Window-only layers (``compress_ratio <= 1``) return None silently: they never use the
+    aligned backward.
     """
-    if query.ndim != 3:
+    if compress_ratio is None or compress_ratio <= 1:
+        return None
+    reason = _headtail_desc_reason(
+        query,
+        kv,
+        packed_seq_params,
+        cp_group,
+        window_size=window_size,
+        compress_ratio=compress_ratio,
+        boundary_rows=boundary_rows,
+    )
+    if reason is not None:
+        _headtail_fallback(reason, layer_number)
         return None
     local_tokens, cp_size = query.shape[0], cp_group.size()
     seg_rows = local_tokens // 2
     virtual_cp = 2 * cp_size
     sequence_length = local_tokens * cp_size
-    c_cap = seg_rows // 128 + 1
-    if (
-        local_tokens % 2 != 0
-        or virtual_cp not in (4, 8, 16, 32)
-        or not 8192 <= sequence_length <= 131072
-        or seg_rows % 128 != 0
-        or packed_seq_params.qkv_format != "thd"
-        or packed_seq_params.cp_partition_mode != "headtail"
-        or packed_seq_params.max_seqlen_q != sequence_length
-        or window_size != 128
-        or compress_ratio != 128
-        or boundary_rows != 256
-        or tuple(query.shape[1:]) != (128, 512)
-        or tuple(kv.shape) != (256 + local_tokens + 2 * cp_size * c_cap, 512)
-        or query.dtype != torch.bfloat16
-        or kv.dtype != torch.bfloat16
-        or not query.is_cuda
-        or kv.device != query.device
-    ):
-        return None
-    cu = packed_seq_params.cu_seqlens_q_padded
-    if cu is None:
-        cu = packed_seq_params.cu_seqlens_q
-    if cu is None or cu.ndim != 1 or cu.numel() < 2 or cu.device != query.device:
-        return None
-    capturing = torch.cuda.is_current_stream_capturing()
-    if not capturing and not _is_single_sequence(packed_seq_params, cu, sequence_length):
-        return None
-    api, _ = _get_aligned_hca_backward()
-    if not api.supports_configuration(seg_rows, virtual_cp, query.device):
-        return None
-    if capturing:
+    if torch.cuda.is_current_stream_capturing():
+        cu = packed_seq_params.cu_seqlens_q_padded
+        if cu is None:
+            cu = packed_seq_params.cu_seqlens_q
         torch._assert_async(
             (cu[0] == 0) & (cu[1:] == sequence_length).all(),
             "hca_aligned_backward CUDA graphs require one aligned padded sequence; "
@@ -212,9 +318,8 @@ def aligned_hca_headtail_desc(
     desc = HeadTailHCADesc(cp_size, cp_group.rank(), seg_rows)
     if "active" not in _HEADTAIL_LOGGED:
         _HEADTAIL_LOGGED.add("active")
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         print(
-            f"[DSV4_ZZ] rank {rank}: aligned HCA backward active for both head/tail segments "
+            f"[DSV4_ZZ] rank {_zz_rank()}: aligned HCA backward active for both head/tail segments "
             f"(virtual ranks {desc.segments()[0][0]} and {desc.segments()[1][0]} of "
             f"{virtual_cp}, local_tokens={seg_rows})",
             flush=True,
