@@ -11,7 +11,10 @@ from torch._utils import _flatten_dense_tensors, _unflatten_dense_tensors
 
 from megatron.core.dist_checkpointing.dict_utils import nested_values
 from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
-from megatron.core.distributed.param_and_grad_buffer import group_params_for_buffers
+from megatron.core.distributed.param_and_grad_buffer import (
+    dsv4_muonr_enabled,
+    group_params_for_buffers,
+)
 from megatron.core.full_cuda_graph import FullIterationGradCopy
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.utils import get_model_config, get_pg_rank, get_pg_size, log_single_rank
@@ -1536,6 +1539,108 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
                     if pin:
                         bucket_group.param_gather_pinned_before_master_offload = True
+
+    def _dsv4_muonr_splittable(self, optimizer) -> bool:
+        """DSV4_MUONR: whether a child can be stepped as a dense pass then an expert pass.
+
+        Needs a Float16-wrapped non-DistOpt LayerWise child without a chunked state offloader
+        whose torch param groups carry ``is_expert_parallel`` (``float16_groups`` and the
+        ``fp32_from_*`` lists are index-aligned with those groups by construction).
+        """
+        if getattr(optimizer, 'is_stub_optimizer', False):
+            return True
+        inner = getattr(optimizer, 'optimizer', None)
+        return (
+            getattr(optimizer, '_layer_wise_non_distopt_child', False)
+            and getattr(optimizer, '_optimizer_state_offloader', None) is None
+            and inner is not None
+            and hasattr(optimizer, 'float16_groups')
+            and len(optimizer.float16_groups) == len(inner.param_groups)
+            and all('is_expert_parallel' in g for g in inner.param_groups)
+        )
+
+    @staticmethod
+    def _dsv4_muonr_child_step_subset(optimizer, expert: bool) -> bool:
+        """DSV4_MUONR: run ``step_with_ready_grads`` of one Float16 LayerWise child on only its
+        dense (``expert=False``) or expert param groups.
+
+        Muon's step and the master->model copy are per parameter with no cross-group state, so
+        a dense pass followed by an expert pass computes exactly what one pass computes.
+        """
+        if getattr(optimizer, 'is_stub_optimizer', False):
+            return optimizer.step_with_ready_grads() if not expert else True
+        inner = optimizer.optimizer
+        keep = [
+            i for i, g in enumerate(inner.param_groups) if bool(g['is_expert_parallel']) == expert
+        ]
+        saved = (
+            inner.param_groups,
+            optimizer.float16_groups,
+            optimizer.fp32_from_float16_groups,
+            optimizer.fp32_from_fp32_groups,
+        )
+        inner.param_groups = [saved[0][i] for i in keep]
+        optimizer.float16_groups = [saved[1][i] for i in keep]
+        optimizer.fp32_from_float16_groups = [saved[2][i] for i in keep]
+        optimizer.fp32_from_fp32_groups = [saved[3][i] for i in keep]
+        try:
+            return optimizer.step_with_ready_grads()
+        finally:
+            (
+                inner.param_groups,
+                optimizer.float16_groups,
+                optimizer.fp32_from_float16_groups,
+                optimizer.fp32_from_fp32_groups,
+            ) = saved
+
+    def _step(self) -> bool:
+        """Step all children; under DSV4_MUONR, dense pass, dense param all-gather, expert pass.
+
+        Grad unscaling, the global grad norm and clipping already ran in the outer
+        ``ChainedOptimizer.step`` before this, over all parameters, so the reordering does not
+        change any input of either pass. The dense param gather then runs on the NCCL stream
+        while the expert Newton-Schulz kernels run on the compute stream.
+        """
+        if not (
+            dsv4_muonr_enabled()
+            and self.overlap_param_gather
+            and self.decouple_ddp_layout
+            and not self.use_buffer_param_sync
+            and not self.config.overlap_param_gather_with_optimizer_step
+            and any(getattr(c, 'dsv4_muonr_groups', None) for c in self.model_chunks)
+        ):
+            return super()._step()
+        if not all(self._dsv4_muonr_splittable(c) for c in self.chained_optimizers):
+            if not getattr(self, '_dsv4_muonr_inactive_logged', False):
+                self._dsv4_muonr_inactive_logged = True
+                print(
+                    f"[DSV4_MUONR] rank {torch.distributed.get_rank()}: a LayerWise child cannot "
+                    "be split into dense and expert passes; using the default step",
+                    flush=True,
+                )
+            return super()._step()
+
+        success = True
+        # Same staging hold as ChainedOptimizer._step (a no-op without optimizer-state offload,
+        # which _dsv4_muonr_splittable already excludes for every child).
+        with self._hold_optimizer_state_staging():
+            for idx, optimizer in enumerate(self.chained_optimizers):
+                self._before_child_step(idx)
+                success &= self._dsv4_muonr_child_step_subset(optimizer, expert=False)
+            n_dispatched = 0
+            for model_chunk in self.model_chunks:
+                if getattr(model_chunk, 'dsv4_muonr_groups', None):
+                    n_dispatched += model_chunk.dsv4_muonr_start_dense_param_sync()
+            for optimizer in self.chained_optimizers:
+                success &= self._dsv4_muonr_child_step_subset(optimizer, expert=True)
+        if not getattr(self, '_dsv4_muonr_logged', False):
+            self._dsv4_muonr_logged = True
+            print(
+                f"[DSV4_MUONR] rank {torch.distributed.get_rank()}: dense Muon pass, "
+                f"{n_dispatched} dense param all-gather group(s) dispatched, then expert pass",
+                flush=True,
+            )
+        return success
 
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:

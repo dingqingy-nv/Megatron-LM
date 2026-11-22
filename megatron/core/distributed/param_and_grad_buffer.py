@@ -72,6 +72,18 @@ def dsv4_muong_prefetch_depth() -> int:
     assert depth >= 1, f"DSV4_MUONG_PREFETCH must be >= 1, got {depth}"
     return depth
 
+
+def dsv4_muonr_enabled() -> bool:
+    """DSV4_MUONR=1 (bundle-3 item MUON-R, off by default): one bucket group per decouple-LayerWise
+    (Muon) bucket so each bucket's grad all-reduce starts when its grads are ready, and the dense
+    LayerWise param all-gathers are dispatched by the optimizer right after the dense Muon step
+    (before the expert Newton-Schulz step) and waited on once at the next ``zero_grad_buffer``.
+    There is no per-layer prefetch chain. Not combinable with DSV4_MUONG."""
+    on = os.environ.get("DSV4_MUONR", "0") == "1"
+    if on:
+        assert not dsv4_muong_enabled(), "DSV4_MUONR and DSV4_MUONG are mutually exclusive"
+    return on
+
 try:
     from torch_memory_saver import torch_memory_saver
 
@@ -390,6 +402,12 @@ class _ParamAndGradBucketGroup:
         # chain before waiting on its own all-gather. False keeps the default path.
         self.dsv4_muong = False
         self.dsv4_muong_prefetch_depth = 1
+        # DSV4_MUONR: set by DistributedDataParallel on the dense LayerWise (non-DistOpt) groups.
+        # ``dsv4_muonr_synced`` is True from the moment DDP.zero_grad_buffer finished this
+        # group's optimizer-time all-gather until the next finish_grad_sync; while it is True the
+        # params already hold this iteration's values, so forward-time param syncs are no-ops.
+        self.dsv4_muonr = False
+        self.dsv4_muonr_synced = False
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
         # the backward pass. start_grad_sync drains this predecessor before dispatching its own
@@ -600,6 +618,13 @@ class _ParamAndGradBucketGroup:
         """
         assert self.ddp_config.param_sync_via_bucket_group
 
+        if self.dsv4_muonr_synced and not force_sync:
+            # DSV4_MUONR: this iteration's gather already ran (dispatched after the dense optimizer
+            # step, finished in zero_grad_buffer). Gathering again would only rewrite the same
+            # values and leave an unconsumed payload in grad_data.
+            self.param_gather_dispatched = True
+            return
+
         if force_sync:
             if self.param_gather_handle is not None:
                 self.param_gather_handle.wait()
@@ -781,6 +806,20 @@ class _ParamAndGradBucketGroup:
                 bucket's communication if available.
         """
         assert self.ddp_config.overlap_param_gather
+
+        if self.dsv4_muonr_synced:
+            # DSV4_MUONR: params were gathered and finalized in zero_grad_buffer. Keep the default
+            # chain behaviour for a successor that is not part of the early gather.
+            self.param_gather_dispatched = True
+            nxt = self.next_param_gather_bucket_group
+            if (
+                nxt is not None
+                and not skip_next_bucket_dispatch
+                and not nxt.dsv4_muonr
+                and not nxt.param_gather_dispatched
+            ):
+                nxt.start_param_sync()
+            return
 
         # If current bucket's param AG has not been dispatched, dispatch it now (e.g., first
         # AG bucket in first model chunk if ddp_config.align_param_gather is False).
@@ -1046,6 +1085,9 @@ class _ParamAndGradBucketGroup:
         """
         self.param_gather_dispatched = False
         self.param_gather_pinned_before_master_offload = False
+        # DSV4_MUONR: grads of a new iteration exist, so the next optimizer step will produce new
+        # params; the forward-time no-op of the early gather ends here.
+        self.dsv4_muonr_synced = False
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
@@ -2421,10 +2463,12 @@ def partition_buckets(
         if not reduce_scatter_with_fp32_accumulation:
             for distopt in ordered_differing_distopt_values:
                 differing_buckets, differing_ddp_config = differing_non_fp8_by_distopt[distopt]
-                if dsv4_muong_enabled():
-                    # DSV4_MUONG: one group per decouple-LayerWise bucket, so each bucket's param
-                    # all-gather is waited on by its own layers' forward pre-hooks and each
+                if dsv4_muong_enabled() or dsv4_muonr_enabled():
+                    # DSV4_MUONG / DSV4_MUONR: one group per decouple-LayerWise bucket, so each
                     # bucket's grad all-reduce starts as soon as that bucket's grads are ready.
+                    # DSV4_MUONG also waits on each bucket's param all-gather in its own layers'
+                    # forward pre-hooks; DSV4_MUONR gathers all dense buckets after the dense
+                    # optimizer step instead.
                     for differing_bucket in differing_buckets:
                         bucket_groups.append(
                             _ParamAndGradBucketGroup(
