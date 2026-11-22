@@ -455,6 +455,8 @@ class DSv4HybridAttention(Attention):
         self.pg_collection.cp = cp_group
         _zz_dump = headtail_layout.debug_dump_wanted(self.layer_number)
         _zz_dump_in = hidden_states if _zz_dump else None
+        if _zz_dump:
+            headtail_layout.debug_load_params(self, self.layer_number)
 
         boundary_hidden = None
         if use_thd_cp and headtail_layout.is_headtail(packed_seq_params):
@@ -564,6 +566,7 @@ class DSv4HybridAttention(Attention):
                 dict(hidden_in=_zz_dump_in, core_attn_out=_zz_dump_core, output=output),
                 packed_seq_params,
                 cp_group,
+                module=self,
             )
 
         self.pg_collection.cp = _orig_cp_group

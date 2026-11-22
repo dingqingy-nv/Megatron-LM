@@ -173,7 +173,23 @@ def debug_dump_wanted(layer_number) -> bool:
     )
 
 
-def debug_dump(layer_number, tensors: dict, packed_seq_params, cp_group) -> None:
+def debug_load_params(module, layer_number) -> None:
+    """``DSV4_ZZ_LOAD_PARAMS=<dump file>``: copy the dumped layer parameters into ``module``.
+
+    Debug only (review oracle): runs with different CP sizes do not initialize identical
+    attention weights, so the model-level comparison loads one run's layer parameters.
+    """
+    path = os.environ.get("DSV4_ZZ_LOAD_PARAMS")
+    if not path:
+        return
+    saved = torch.load(path, map_location="cpu")["params"]
+    with torch.no_grad():
+        for name, p in module.named_parameters():
+            p.copy_(saved[name].to(device=p.device))
+    zz_log_once(f"load{layer_number}", f"debug: loaded layer {layer_number} parameters from {path}")
+
+
+def debug_dump(layer_number, tensors: dict, packed_seq_params, cp_group, module=None) -> None:
     """Save ``tensors`` (CPU copies) plus the CP layout to ``$DSV4_ZZ_DUMP_DIR``."""
     _DUMPED.add(int(layer_number))
     out_dir = os.environ["DSV4_ZZ_DUMP_DIR"]
@@ -189,6 +205,11 @@ def debug_dump(layer_number, tensors: dict, packed_seq_params, cp_group) -> None
         else packed_seq_params.cu_seqlens_q.detach().cpu(),
     )
     payload = {k: v.detach().float().cpu() for k, v in tensors.items() if v is not None}
+    if module is not None:
+        payload["params"] = {
+            k: (p.dequantize() if hasattr(p, "dequantize") else p).detach().cpu().clone()
+            for k, p in module.named_parameters()
+        }
     torch.save(dict(meta=meta, **payload), os.path.join(out_dir, f"rank{rank}_L{layer_number}.pt"))
     zz_log_once(f"dump{layer_number}", f"debug dump of layer {layer_number} written to {out_dir}")
 
