@@ -19,6 +19,7 @@ from .param_and_grad_buffer import (
     _ParamAndGradBuffer,
     dsv4_muong_enabled,
     dsv4_muong_prefetch_depth,
+    dsv4_muonr_enabled,
     group_params_for_buffers,
     partition_buckets,
 )
@@ -383,6 +384,28 @@ class DistributedDataParallel(_BaseDataParallel):
                     flush=True,
                 )
 
+        # DSV4_MUONR: mark the dense LayerWise (non-DistOpt) bucket groups. The LayerWise optimizer
+        # dispatches their param all-gathers right after the dense Muon step (inside the expert
+        # Newton-Schulz window) and zero_grad_buffer waits on them once. Off by default.
+        self.dsv4_muonr_groups = []
+        if dsv4_muonr_enabled() and self.ddp_config.overlap_param_gather:
+            for bucket_group in self.bucket_groups:
+                if not bucket_group.ddp_config.use_distributed_optimizer:
+                    bucket_group.dsv4_muonr = True
+                    self.dsv4_muonr_groups.append(bucket_group)
+            n_lw_expert = sum(
+                1
+                for g in self.expert_parallel_bucket_groups
+                if not g.ddp_config.use_distributed_optimizer
+            )
+            print(
+                f"[DSV4_MUONR] rank {torch.distributed.get_rank()}: "
+                f"{len(self.dsv4_muonr_groups)} dense LayerWise bucket groups gathered after the "
+                f"dense optimizer step (of {len(self.bucket_groups)} dense groups; "
+                f"{n_lw_expert} expert LayerWise groups unchanged)",
+                flush=True,
+            )
+
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
         # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation,
         # which holds an intermediate all-to-all output tensor pinned until .wait() runs; without
@@ -698,11 +721,40 @@ class DistributedDataParallel(_BaseDataParallel):
         for buffer in self.buffers + self.expert_parallel_buffers:
             buffer.scale_gradients(scaling_factor)
 
+    def dsv4_muonr_start_dense_param_sync(self) -> int:
+        """DSV4_MUONR: dispatch the async param all-gathers of the dense LayerWise groups.
+
+        Called by the LayerWise optimizer after the dense Muon step and before the expert one.
+        The gathers stage the updated fp32 masters (or bf16 params) into each bucket's idle
+        ``grad_data``; the dense grads there were consumed by the dense step, and nothing writes
+        dense grad buffers until zero_grad_buffer, which waits on these gathers first.
+        Returns the number of groups dispatched.
+        """
+        n = 0
+        for bucket_group in self.dsv4_muonr_groups:
+            if bucket_group.param_gather_handle is not None or bucket_group.dsv4_muonr_synced:
+                continue
+            bucket_group.start_param_sync()
+            if bucket_group.param_gather_handle is not None:
+                n += 1
+        return n
+
+    def _dsv4_muonr_finish_early_param_sync(self):
+        """DSV4_MUONR: wait on the optimizer-time dense gathers, copy the params back and zero the
+        receive buffers (finish_param_sync), and mark the groups synced for this iteration."""
+        for bucket_group in self.dsv4_muonr_groups:
+            if bucket_group.param_gather_handle is not None:
+                bucket_group.finish_param_sync(skip_next_bucket_dispatch=True)
+                bucket_group.dsv4_muonr_synced = True
+
     def zero_grad_buffer(self):
         """
         Zeros out all grad buffers. Needs to be called at the beginning of each
         training iteration.
         """
+        if getattr(self, 'dsv4_muonr_groups', None):
+            # The dense gathers write into grad_data; finish them before it is zeroed.
+            self._dsv4_muonr_finish_early_param_sync()
         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
             # Because in CUDA Graph it no longer has the opportunity to set it back
