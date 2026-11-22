@@ -825,9 +825,10 @@ def _cfe_overlay_check():
     """
     import cudnn
 
-    pkg_dir = os.path.dirname(os.path.abspath(cudnn.__file__))
-    manifest = os.path.join(pkg_dir, "DSV4_OVERLAY_MANIFEST.txt")
-    if not os.path.isfile(manifest):
+    pkg_file = getattr(cudnn, "__file__", None)
+    pkg_dir = os.path.dirname(os.path.abspath(pkg_file)) if pkg_file else repr(cudnn)
+    manifest = os.path.join(pkg_dir, "DSV4_OVERLAY_MANIFEST.txt") if pkg_file else ""
+    if not (manifest and os.path.isfile(manifest)):
         raise RuntimeError(
             f"DSV4_CFE133F=1 but the imported cudnn-frontend ({pkg_dir}) has no DSV4_OVERLAY_MANIFEST.txt; "
             "mount the CFE-BASE overlay (CFE_OVERLAY=<overlay>/cudnn:<site-packages>/cudnn) or unset DSV4_CFE133F."
