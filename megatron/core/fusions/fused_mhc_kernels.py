@@ -20,6 +20,7 @@ Determinism:
   not been certified. The accelerated backends use timing-based autotuning.
 """
 
+import inspect
 import logging
 import math
 import os
@@ -520,6 +521,119 @@ if _TRITON_AVAILABLE:
         )
         return out
 
+    # -- H_aggregate backward ------------------------------------------------
+    #
+    # g_x[s, i, c] = go[s, c] * h[s, i] and g_h[s, i] = sum_c go[s, c] * x[s, i, c], with fp32
+    # products as in _ct_h_agg_bwd_kernel. One program owns BLOCK_S tokens and walks C, so g_h needs
+    # no cross-program reduction. With HAS_ACC the program adds the mHC input gradient accumulated
+    # so far (MHCGradAccumulator) and writes the sum in place of it. On Rubin (sm_107) at sb=4096,
+    # n=4, C=7168: 42.9 us (cuTile 48.3 us), 58.9 us with the accumulator. Used on Rubin only.
+
+    @triton.jit
+    def _triton_h_agg_bwd_kernel(
+        go_ptr,
+        x_ptr,
+        h_ptr,
+        acc_ptr,
+        g_x_ptr,
+        g_h_ptr,
+        sb,
+        C: tl.constexpr,
+        N: tl.constexpr,
+        N_P2: tl.constexpr,
+        HAS_ACC: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        BLOCK_S: tl.constexpr,
+    ):
+        """g_x = go (x) h [+ acc], g_h = sum_c go * x."""
+        pid_s = tl.program_id(0)
+        offs_s = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
+        offs_n = tl.arange(0, N_P2)
+        mask_s = offs_s < sb
+        mask_sn = mask_s[:, None] & (offs_n[None, :] < N)
+        h = tl.load(h_ptr + offs_s[:, None] * N + offs_n[None, :], mask=mask_sn, other=0.0).to(
+            tl.float32
+        )
+        g_h_acc = tl.zeros((BLOCK_S, N_P2), dtype=tl.float32)
+        for c_start in range(0, C, BLOCK_C):
+            offs_c = c_start + tl.arange(0, BLOCK_C)
+            mask_c = offs_c < C
+            mask_2d = mask_s[:, None] & mask_c[None, :]
+            mask_3d = mask_sn[:, :, None] & mask_c[None, None, :]
+            go_offs = offs_s[:, None] * C + offs_c[None, :]
+            go = tl.load(go_ptr + go_offs, mask=mask_2d, other=0.0).to(tl.float32)
+            x_offs = (
+                offs_s[:, None, None] * (N * C)
+                + offs_n[None, :, None] * C
+                + offs_c[None, None, :]
+            )
+            x = tl.load(x_ptr + x_offs, mask=mask_3d, other=0.0).to(tl.float32)
+            g_x = go[:, None, :] * h[:, :, None]
+            if HAS_ACC:
+                g_x += tl.load(acc_ptr + x_offs, mask=mask_3d, other=0.0).to(tl.float32)
+            tl.store(g_x_ptr + x_offs, g_x.to(g_x_ptr.dtype.element_ty), mask=mask_3d)
+            g_h_acc += tl.sum(go[:, None, :] * x, axis=2)
+        tl.store(
+            g_h_ptr + offs_s[:, None] * N + offs_n[None, :],
+            g_h_acc.to(g_h_ptr.dtype.element_ty),
+            mask=mask_sn,
+        )
+
+    # The accumulate path updates g_x in place, so autotuning restores it between configs.
+    _triton_h_agg_bwd_autotuned = triton.autotune(
+        configs=[
+            triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
+            for bc in (256, 512, 1024)
+            for bs in (1, 2, 4)
+            for nw in (4, 8)
+        ],
+        key=["C", "N", "HAS_ACC"],
+        restore_value=["g_x_ptr"],
+    )(_triton_h_agg_bwd_kernel)
+
+    # Pinned launch configs, keyed by (device capability, dtype, C, N). DSv4 Pro training shape on
+    # Rubin; the best of the autotune space with and without the accumulator.
+    _H_AGG_BWD_PINNED = {
+        ((10, 7), torch.bfloat16, 7168, 4): {
+            "BLOCK_C": 1024,
+            "BLOCK_S": 1,
+            "num_warps": 4,
+            "num_stages": 3,
+        }
+    }
+
+    # Unpinned shapes use this config under CUDA graph capture instead of autotuning, which
+    # synchronizes the device (forbidden in a capture).
+    _H_AGG_BWD_CAPTURE_CONFIG = {"BLOCK_S": 1, "num_warps": 4, "num_stages": 3}
+
+    def _triton_h_aggregate_bwd(
+        grad_output: Tensor, x: Tensor, h_pre: Tensor, acc: Optional[Tensor] = None
+    ) -> Tuple[Tensor, Tensor]:
+        """Return (g_x, g_h); with ``acc``, g_x is ``acc`` updated in place to acc + go (x) h."""
+        s, b, n, C = x.shape
+        sb = s * b
+        go_flat = grad_output.contiguous().view(sb, C)
+        x_flat = x.contiguous().view(sb, n, C)
+        h_flat = h_pre.contiguous().view(sb, n)
+        if acc is None:
+            g_x = torch.empty(sb, n, C, dtype=x.dtype, device=x.device)
+        else:
+            g_x = acc.view(sb, n, C)
+        g_h = torch.empty(sb, n, dtype=h_pre.dtype, device=x.device)
+        args = (go_flat, x_flat, h_flat, g_x, g_x, g_h, sb, C, n, triton.next_power_of_2(n))
+        capability = torch.cuda.get_device_capability(x.device)
+        pinned = _H_AGG_BWD_PINNED.get((capability, x.dtype, C, n))
+        if pinned is None and torch.cuda.is_current_stream_capturing():
+            pinned = dict(_H_AGG_BWD_CAPTURE_CONFIG, BLOCK_C=min(1024, triton.next_power_of_2(C)))
+        if pinned is not None:
+            _triton_h_agg_bwd_kernel[(triton.cdiv(sb, pinned["BLOCK_S"]),)](
+                *args, HAS_ACC=acc is not None, **pinned
+            )
+        else:
+            grid = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
+            _triton_h_agg_bwd_autotuned[grid](*args, HAS_ACC=acc is not None)
+        return g_x.view(s, b, n, C), g_h.view(s, b, n)
+
     # ============================================================================
     # H_post BDA
     # ============================================================================
@@ -710,15 +824,115 @@ if _TRITON_AVAILABLE:
                 mask=mask_2d,
             )
 
-    @triton.autotune(
-        configs=[
-            triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
-            for bc in (64, 128, 256, 512)
-            for bs in (1, 2, 4, 8)
-            for nw in (2, 4, 8)
-        ],
-        key=["C", "N"],
-    )
+    # -- H_post BDA backward: g_hp / g_hr dot products -----------------------
+    #
+    # Every BLOCK_C step reduces N + N*N row dot products sum_c a[s, c] * b[s, c]. Each thread first
+    # folds the 8 consecutive columns it owns, then a cross-lane tl.sum combines the partials.
+    # Triton 3.7 emitted the per-thread fold as one mul.f32 plus seven fma.rn.f32.bf16 (SASS FHFMA:
+    # bf16 multiplicands, fp32 accumulator). Triton 3.8 lowers the identical TTGIR to bf16->fp32
+    # converts, scalar multiplies and packed f32x2 adds, so nothing is fused: on Rubin (sm_107) at
+    # sb=4096, C=7168, N=4 the kernel went from 48.3 us to >= 80 us for every autotune config.
+    # _hpb_rowdot writes the per-thread fold out with tl.split + tl.fma in the same column order,
+    # which restores fma.rn.f32.bf16 on Triton 3.8 (48.2 us) and leaves Triton 3.7 at 48.3 us.
+    # bf16 x bf16 products are exact in fp32, so the result is bitwise equal to Triton 3.7's.
+
+    def _triton_config_supports_maxnreg() -> bool:
+        """Whether triton.Config takes ``maxnreg`` (the PTX .maxnreg cap; CUDA only)."""
+        if torch.version.hip is not None:
+            return False
+        try:
+            return "maxnreg" in inspect.signature(triton.Config).parameters
+        except (TypeError, ValueError):
+            return False
+
+    _TRITON_HAS_MAXNREG = _triton_config_supports_maxnreg()
+    _HPB_FMA_CHAIN = all(hasattr(tl, name) for name in ("fma", "reshape", "split"))
+
+    if _HPB_FMA_CHAIN:
+
+        @triton.jit
+        def _hpb_split8(x, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr):
+            """Split [BLOCK_S, BLOCK_C] into 8 [BLOCK_S, BLOCK_C // 8] tiles; tile k holds columns
+            8 * g + k. The reshape writes column 8 * g + 4 * p + 2 * q + r as (g, p, q, r), and each
+            tl.split peels the trailing size-2 axis (r, then q, then p)."""
+            x = tl.reshape(x, (BLOCK_S, BLOCK_C // 8, 2, 2, 2))
+            x_r0, x_r1 = tl.split(x)
+            x_r0q0, x_r0q1 = tl.split(x_r0)
+            x_r1q0, x_r1q1 = tl.split(x_r1)
+            x0, x4 = tl.split(x_r0q0)
+            x2, x6 = tl.split(x_r0q1)
+            x1, x5 = tl.split(x_r1q0)
+            x3, x7 = tl.split(x_r1q1)
+            return x0, x1, x2, x3, x4, x5, x6, x7
+
+        @triton.jit
+        def _hpb_rowdot(a, b, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr):
+            """Row-wise sum_c a[s, c] * b[s, c] in fp32 with an explicit FMA chain per 8 columns.
+
+            Correct for any layout and any BLOCK_C divisible by 8; it matches Triton 3.7's
+            summation order (and so its bits) when each thread owns 8 consecutive columns.
+            """
+            a0, a1, a2, a3, a4, a5, a6, a7 = _hpb_split8(a, BLOCK_S, BLOCK_C)
+            b0, b1, b2, b3, b4, b5, b6, b7 = _hpb_split8(b, BLOCK_S, BLOCK_C)
+            acc = a0.to(tl.float32) * b0.to(tl.float32)
+            acc = tl.fma(a1.to(tl.float32), b1.to(tl.float32), acc)
+            acc = tl.fma(a2.to(tl.float32), b2.to(tl.float32), acc)
+            acc = tl.fma(a3.to(tl.float32), b3.to(tl.float32), acc)
+            acc = tl.fma(a4.to(tl.float32), b4.to(tl.float32), acc)
+            acc = tl.fma(a5.to(tl.float32), b5.to(tl.float32), acc)
+            acc = tl.fma(a6.to(tl.float32), b6.to(tl.float32), acc)
+            acc = tl.fma(a7.to(tl.float32), b7.to(tl.float32), acc)
+            return tl.sum(acc, axis=1)
+
+    else:
+
+        @triton.jit
+        def _hpb_rowdot(a, b, BLOCK_S: tl.constexpr, BLOCK_C: tl.constexpr):
+            """Row-wise sum_c a[s, c] * b[s, c] in fp32 (Tritons without tl.split / tl.fma)."""
+            return tl.sum(a.to(tl.float32) * b.to(tl.float32), axis=1)
+
+    def _hpb_bwd_g_hp_hr_configs():
+        """Autotune space for _triton_hpb_bwd_g_hp_hr_kernel.
+
+        With the FMA chain, tiles smaller than the CTA's thread footprint
+        (BLOCK_S * BLOCK_C < 8 * 32 * num_warps) are dropped: their layouts replicate rows across
+        threads, the per-thread split then needs layout conversions, and on Rubin they ran 3-7x
+        slower (C=7168, N=4: C128_S2_w2 484 us, C256_S2_w4 329 us vs 48-80 us). When
+        triton.Config supports maxnreg, each config also gets a maxnreg=96 twin; the FMA chain
+        needs that cap for its best time (C256_S2_w2: 64.3 us uncapped, 48.2 us capped).
+        """
+        configs = []
+        for bc in (64, 128, 256, 512):
+            for bs in (1, 2, 4, 8):
+                for nw in (2, 4, 8):
+                    if _HPB_FMA_CHAIN and bs * bc < 8 * 32 * nw:
+                        continue
+                    meta = {"BLOCK_C": bc, "BLOCK_S": bs}
+                    configs.append(triton.Config(meta, num_warps=nw))
+                    if _HPB_FMA_CHAIN and _TRITON_HAS_MAXNREG:
+                        configs.append(triton.Config(meta, num_warps=nw, maxnreg=96))
+        return configs
+
+    # Pinned launch configs, keyed by (device capability, dtype, C, N). DSv4 Pro training shape on
+    # Rubin: 48.2 us on Triton 3.8 and 48.3 us on Triton 3.7 at sb=4096, bitwise equal across both;
+    # pinning also avoids an autotune pick that only wins within benchmark noise. Needs maxnreg,
+    # without which this config is 64-75 us.
+    _HPB_BWD_G_HP_HR_PINNED = {
+        ((10, 7), torch.bfloat16, 7168, 4): {
+            "BLOCK_C": 256,
+            "BLOCK_S": 2,
+            "num_warps": 2,
+            "num_stages": 3,
+            "maxnreg": 96,
+        }
+    }
+
+    def _hpb_bwd_g_hp_hr_pinned_config(device, dtype, C, n):
+        if not (_HPB_FMA_CHAIN and _TRITON_HAS_MAXNREG):
+            return None
+        capability = torch.cuda.get_device_capability(device)
+        return _HPB_BWD_G_HP_HR_PINNED.get((capability, dtype, C, n))
+
     @triton.jit
     def _triton_hpb_bwd_g_hp_hr_kernel(
         go_ptr,
@@ -756,20 +970,21 @@ if _TRITON_AVAILABLE:
             mask_c = offs_c < C
             mask_2d = mask_s[:, None] & mask_c[None, :]
 
-            x_tile = tl.load(
-                x_ptr + offs_s[:, None] * C + offs_c[None, :], mask=mask_2d, other=0.0
-            ).to(tl.float32)
+            # Operands stay in their load dtype; _hpb_rowdot upcasts them at the multiply-add.
+            x_tile = tl.load(x_ptr + offs_s[:, None] * C + offs_c[None, :], mask=mask_2d, other=0.0)
             if HAS_BIAS:
                 bias_tile = tl.load(bias_ptr + offs_c, mask=mask_c, other=0.0).to(tl.float32)
-                x_tile += bias_tile[None, :]
+                x_val = x_tile.to(tl.float32) + bias_tile[None, :]
+            else:
+                x_val = x_tile
 
             for i in tl.static_range(N):
                 go_i = tl.load(
                     go_ptr + offs_s[:, None] * stride_go_s + i * stride_go_n + offs_c[None, :],
                     mask=mask_2d,
                     other=0.0,
-                ).to(tl.float32)
-                dot_hp = tl.sum(go_i * x_tile, axis=1)
+                )
+                dot_hp = _hpb_rowdot(go_i, x_val, BLOCK_S, BLOCK_C)
                 g_hp_acc += tl.where(
                     tl.arange(0, N)[None, :] == i,
                     dot_hp[:, None],
@@ -783,8 +998,8 @@ if _TRITON_AVAILABLE:
                         + offs_c[None, :],
                         mask=mask_2d,
                         other=0.0,
-                    ).to(tl.float32)
-                    dot_hr = tl.sum(go_i * orig_j, axis=1)
+                    )
+                    dot_hr = _hpb_rowdot(go_i, orig_j, BLOCK_S, BLOCK_C)
                     g_hr_acc += tl.where(
                         tl.arange(0, N * N)[None, :] == j * N + i,
                         dot_hr[:, None],
@@ -809,6 +1024,12 @@ if _TRITON_AVAILABLE:
                     val.to(g_hr_ptr.dtype.element_ty),
                     mask=mask_s,
                 )
+
+    # Shapes without a pinned config autotune. The JIT kernel keeps its name, so profiles still show
+    # _triton_hpb_bwd_g_hp_hr_kernel on both paths.
+    _triton_hpb_bwd_g_hp_hr_autotuned = triton.autotune(
+        configs=_hpb_bwd_g_hp_hr_configs(), key=["C", "N"]
+    )(_triton_hpb_bwd_g_hp_hr_kernel)
 
     def _triton_h_post_bda_bwd(
         grad_output: Tensor,
@@ -854,8 +1075,7 @@ if _TRITON_AVAILABLE:
             g_res.stride(2),
         )
 
-        grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
-        _triton_hpb_bwd_g_hp_hr_kernel[grid_b](
+        g_hp_hr_args = (
             go_flat,
             orig_flat,
             x_flat,
@@ -874,8 +1094,15 @@ if _TRITON_AVAILABLE:
             g_hr.stride(0),
             g_hr.stride(1),
             g_hr.stride(2),
-            HAS_BIAS=(bias is not None),
         )
+        pinned = _hpb_bwd_g_hp_hr_pinned_config(dev, go_flat.dtype, C, n)
+        if pinned is not None:
+            _triton_hpb_bwd_g_hp_hr_kernel[(triton.cdiv(sb, pinned["BLOCK_S"]),)](
+                *g_hp_hr_args, HAS_BIAS=(bias is not None), **pinned
+            )
+        else:
+            grid_b = lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)
+            _triton_hpb_bwd_g_hp_hr_autotuned[grid_b](*g_hp_hr_args, HAS_BIAS=(bias is not None))
 
         g_bias = g_x.sum(dim=0).to(dtype=bias.dtype) if bias is not None else None
         return (
@@ -886,16 +1113,152 @@ if _TRITON_AVAILABLE:
             g_bias,
         )
 
+    # ============================================================================
+    # Proj RMS forward: mapping projection and sum of squares as split-K partials
+    # ============================================================================
+    #
+    # x [M, K] is the bf16 n-stream activation and W [N, K] the keep_in_fp32 mapping weight. W is
+    # split into bf16 hi + lo parts, so the projection runs as two bf16 MMAs with fp32
+    # accumulation. x is exact in bf16, so each product keeps ~16 mantissa bits of W, where the
+    # tf32 MMA of _ct_proj_rms_fwd_kernel keeps 10 (relative error vs fp64: 3-5e-6 vs 1.9e-4).
+    # The partials use _ct_proj_rms_fwd_kernel's layout ([split_k * M, N] and [split_k * M, 1],
+    # fp32), so _cutile_reduce_compute_h finishes either kernel. Rubin (sm_107), M=4096,
+    # K=28672, N=24, split_k=16: 36.4 us vs 46.6 us for the cuTile kernel. Used on Rubin only.
+
+    @triton.jit
+    def _triton_proj_rms_fwd_kernel(
+        x_ptr,
+        w_ptr,
+        proj_ptr,
+        norm_ptr,
+        M,
+        K,
+        k_per_split,
+        N: tl.constexpr,
+        TILE_N: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """Partial proj = x @ W.T and sum(x * x) over this program's K range."""
+        pid_m = tl.program_id(0)
+        pid_k = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, TILE_N)
+        mask_m = offs_m < M
+        acc = tl.zeros((BLOCK_M, TILE_N), dtype=tl.float32)
+        sum_sq = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        k_start = pid_k * k_per_split
+        for k0 in range(k_start, k_start + k_per_split, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            mask_k = offs_k < K
+            x = tl.load(
+                x_ptr + offs_m[:, None] * K + offs_k[None, :],
+                mask=mask_m[:, None] & mask_k[None, :],
+                other=0.0,
+            )
+            w = tl.load(
+                w_ptr + offs_n[None, :] * K + offs_k[:, None],
+                mask=mask_k[:, None] & (offs_n[None, :] < N),
+                other=0.0,
+            )
+            w_hi = w.to(tl.bfloat16)
+            w_lo = (w - w_hi.to(tl.float32)).to(tl.bfloat16)
+            acc = tl.dot(x, w_hi, acc=acc)
+            acc = tl.dot(x, w_lo, acc=acc)
+            x_f32 = x.to(tl.float32)
+            sum_sq += tl.sum(x_f32 * x_f32, axis=1)
+        rows = pid_k * M + offs_m
+        tl.store(
+            proj_ptr + rows[:, None] * N + offs_n[None, :],
+            acc,
+            mask=mask_m[:, None] & (offs_n[None, :] < N),
+        )
+        tl.store(norm_ptr + rows, sum_sq, mask=mask_m)
+
+    def _triton_proj_rms_fwd(x: Tensor, weight: Tensor) -> Tuple[Tensor, Tensor, int]:
+        """Split-K partials of x @ W.T and sum(x * x).
+
+        Returns ([split_k * M, N], [split_k * M, 1], split_k).
+        """
+        M, K = x.shape
+        N = weight.shape[0]
+        # Best measured on Rubin for the DSv4 Pro shape; split_k is then chosen so that the grid
+        # has at least two programs per SM, which gives that shape's split_k = 16 (512 programs).
+        block_m, block_k, num_warps, num_stages = 128, 64, 4, 3
+        num_sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+        m_tiles = triton.cdiv(M, block_m)
+        split_k = 1
+        while split_k < 32 and m_tiles * split_k < 2 * num_sms and K >= 2 * split_k * block_k:
+            split_k *= 2
+        k_per_split = triton.cdiv(triton.cdiv(K, split_k), block_k) * block_k
+        proj_acc = torch.empty(split_k * M, N, dtype=torch.float32, device=x.device)
+        norm_acc = torch.empty(split_k * M, 1, dtype=torch.float32, device=x.device)
+        _triton_proj_rms_fwd_kernel[(m_tiles, split_k)](
+            x,
+            weight,
+            proj_acc,
+            norm_acc,
+            M,
+            K,
+            k_per_split,
+            N,
+            max(16, triton.next_power_of_2(N)),
+            BLOCK_M=block_m,
+            BLOCK_K=block_k,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
+        return proj_acc, norm_acc, split_k
+
+    # -- Sum of split-M partials ---------------------------------------------
+
+    @triton.jit
+    def _triton_sum_partials_kernel(
+        part_ptr, out_ptr, numel, part_stride, SPLIT: tl.constexpr, BLOCK: tl.constexpr
+    ):
+        """out[i] = part[0, i] + part[1, i] + ... in split order, in fp32."""
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < numel
+        acc = tl.load(part_ptr + offs, mask=mask, other=0.0)
+        for split in tl.static_range(1, SPLIT):
+            acc += tl.load(part_ptr + split * part_stride + offs, mask=mask, other=0.0)
+        tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+    def _triton_sum_partials(partials: Tensor, out: Tensor) -> None:
+        """out = sum over dim 0 of partials[:, :out.numel()] (flattened), in a fixed order.
+
+        Each partial is a contiguous block whose leading out.numel() elements line up with the
+        contiguous ``out`` (e.g. [TILE_N, K] partials of an [N, K] output with N <= TILE_N).
+        """
+        split = partials.shape[0]
+        flat = partials.view(split, -1)
+        numel = out.numel()
+        block = 2048
+        _triton_sum_partials_kernel[(triton.cdiv(numel, block),)](
+            flat, out, numel, flat.stride(0), SPLIT=split, BLOCK=block, num_warps=4
+        )
+
 
 _TRITON_IMPLS = (
     {
         "sinkhorn": triton_fused_sinkhorn,
         "h_aggregate_fwd": _triton_h_aggregate_fwd,
+        "h_aggregate_bwd": _triton_h_aggregate_bwd,
         "h_post_bda_fwd": _triton_h_post_bda_fwd,
         "h_post_bda_bwd": _triton_h_post_bda_bwd,
+        "proj_rms_fwd": _triton_proj_rms_fwd,
+        "sum_partials": _triton_sum_partials,
     }
     if _TRITON_AVAILABLE
-    else {"sinkhorn": None, "h_aggregate_fwd": None, "h_post_bda_fwd": None, "h_post_bda_bwd": None}
+    else {
+        "sinkhorn": None,
+        "h_aggregate_fwd": None,
+        "h_aggregate_bwd": None,
+        "h_post_bda_fwd": None,
+        "h_post_bda_bwd": None,
+        "proj_rms_fwd": None,
+        "sum_partials": None,
+    }
 )
 
 
@@ -1828,6 +2191,7 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
+        backend: MHCBackend = "auto",
     ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Fused proj_rms + compute_h forward.
 
@@ -1851,6 +2215,29 @@ if _CUTILE_AVAILABLE:
         # arrive in bf16, otherwise this path is ~170x less accurate than native.
         acc_dtype = torch.float32
         stream = torch.cuda.current_stream()
+
+        triton_proj = _get_triton_proj_rms_fwd(x, weight, backend)
+        if triton_proj is not None:
+            # Same partials, computed by the Triton split-K kernel (bf16 hi/lo MMAs).
+            proj_acc, norm_acc, split_k = triton_proj(x, weight)
+            return _cutile_reduce_compute_h(
+                proj_acc,
+                norm_acc,
+                bias,
+                alpha_pre,
+                alpha_post,
+                alpha_res,
+                n,
+                M,
+                N,
+                K,
+                eps,
+                compute_h_eps,
+                None,
+                TILE_N,
+                split_k,
+                torch.promote_types(x.dtype, weight.dtype),
+            )
 
         cache_key = (M, N, K)
         cached = _proj_rms_fwd_best_cfg.get(cache_key)
@@ -2420,6 +2807,148 @@ if _CUTILE_AVAILABLE:
                     tile=accumulator_da.astype(GRAD_X.dtype),
                 )
 
+    # -- Split-M grad_x + grad_weight (bf16 activations) ---------------------
+    #
+    # _ct_fused_grad_x_weight_kernel gives each K-tile one program that walks all of M. At the
+    # DSv4 Pro shape (M=4096, K=28672) that is 224 programs holding 256 KB of shared memory each,
+    # i.e. one per SM on Rubin's 212 SMs: a full wave plus a 12-program second wave, at ~20% of
+    # DRAM bandwidth (113 us). Splitting M over SPLIT_M programs per K-tile removes the tail; each
+    # program writes one grad_weight partial, and the partials are added up afterwards in a fixed
+    # order (_triton_sum_partials, or _ct_sum_split_partials_kernel without Triton). grad_weight
+    # uses bf16 MMAs: x is bf16 already and grad_proj is split into bf16 hi + lo parts, which keeps
+    # ~16 mantissa bits of grad_proj where tf32 keeps 10. grad_x keeps the tf32 MMA and the order
+    # of operations of _ct_fused_grad_x_weight_kernel. With HAS_ACC, grad_x is added to ACC (the
+    # accumulated mHC input gradient, MHCGradAccumulator) and written in its place. Rubin,
+    # SPLIT_M=4: 74.5 us plus the partial sum (113.9 us before). Used on Rubin only.
+
+    @ct.kernel(occupancy=2)
+    def _ct_fused_grad_x_weight_split_kernel(
+        X,  # [M, K] bf16
+        WEIGHT,  # [N, K]
+        GRAD_PROJ,  # [M, TILE_SIZE_N] precomputed
+        GRAD_R_TOTAL,  # [M, 1] precomputed
+        R,  # [M, 1]
+        ACC,  # [M, K], read when HAS_ACC
+        GRAD_X,  # [M, K] output (may alias ACC)
+        GRAD_WEIGHT_PARTIALS,  # [SPLIT_M * TILE_SIZE_N, K] output
+        M: int,
+        N: int,
+        K: int,
+        TILE_SIZE_M: ConstInt,
+        TILE_SIZE_N: ConstInt,
+        TILE_SIZE_K: ConstInt,
+        SPLIT_M: ConstInt,
+        HAS_ACC: ConstInt,
+    ):
+        """Compute grad_x and a grad_weight partial.
+
+        Grid: (ceil(K / TILE_SIZE_K), SPLIT_M).
+        Each block handles one K-tile and loops over its share of the M-tiles.
+        """
+        tile_k_id = ct.bid(0)
+        split_id = ct.bid(1)
+        num_m_tiles = ct.cdiv(M, TILE_SIZE_M)
+        m_tiles_per_split = ct.cdiv(num_m_tiles, SPLIT_M)
+        tile_m_begin = split_id * m_tiles_per_split
+        tile_m_end = ct.minimum(tile_m_begin + m_tiles_per_split, num_m_tiles)
+
+        # Load weight tile once — only depends on K-tile
+        weight_tile = ct.load(
+            WEIGHT, index=(0, tile_k_id), shape=(TILE_SIZE_N, TILE_SIZE_K), padding_mode=PAD_ZERO
+        )
+
+        acc_grad_weight = ct.full((TILE_SIZE_K, TILE_SIZE_N), 0.0, dtype=ct.float32)
+
+        for tile_m_id in range(tile_m_begin, tile_m_end):
+            grad_proj_tile = ct.load(
+                GRAD_PROJ,
+                index=(tile_m_id, 0),
+                shape=(TILE_SIZE_M, TILE_SIZE_N),
+                padding_mode=PAD_ZERO,
+            )
+            x_tile = ct.load(
+                X,
+                index=(tile_m_id, tile_k_id),
+                shape=(TILE_SIZE_M, TILE_SIZE_K),
+                padding_mode=PAD_ZERO,
+            )
+            grad_r_total = ct.load(
+                GRAD_R_TOTAL, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO
+            )
+            r_tile = ct.load(R, index=(tile_m_id, 0), shape=(TILE_SIZE_M, 1), padding_mode=PAD_ZERO)
+            r_tile = ct.astype(r_tile, ct.float32)
+
+            # grad_x = grad_proj @ weight + grad_r_total * x / (r * K) [+ acc]
+            inv_rK = 1.0 / (r_tile * K)
+            acc_grad_x = (grad_r_total * inv_rK) * ct.astype(x_tile, ct.float32)
+            acc_grad_x = ct.mma(
+                grad_proj_tile.astype(ct.tfloat32), weight_tile.astype(ct.tfloat32), acc=acc_grad_x
+            )
+            if HAS_ACC:
+                acc_tile = ct.load(
+                    ACC,
+                    index=(tile_m_id, tile_k_id),
+                    shape=(TILE_SIZE_M, TILE_SIZE_K),
+                    padding_mode=PAD_ZERO,
+                )
+                acc_grad_x = acc_grad_x + ct.astype(acc_tile, ct.float32)
+            ct.store(GRAD_X, index=(tile_m_id, tile_k_id), tile=acc_grad_x.astype(GRAD_X.dtype))
+
+            # Accumulate grad_weight += x.T @ (grad_proj_hi + grad_proj_lo) in bf16 MMAs
+            grad_proj_hi = grad_proj_tile.astype(ct.bfloat16)
+            grad_proj_lo = (grad_proj_tile - grad_proj_hi.astype(ct.float32)).astype(ct.bfloat16)
+            x_t = x_tile.transpose()
+            acc_grad_weight = ct.mma(x_t, grad_proj_hi, acc=acc_grad_weight)
+            acc_grad_weight = ct.mma(x_t, grad_proj_lo, acc=acc_grad_weight)
+
+        ct.store(
+            GRAD_WEIGHT_PARTIALS,
+            index=(split_id, tile_k_id),
+            tile=acc_grad_weight.transpose().astype(GRAD_WEIGHT_PARTIALS.dtype),
+        )
+
+    @ct.kernel
+    def _ct_sum_split_partials_kernel(
+        PARTIALS,  # [SPLIT_M * TILE_SIZE_N, K]
+        OUT,  # [N, K]
+        SPLIT_M: ConstInt,
+        TILE_SIZE_N: ConstInt,
+        TILE_SIZE_K: ConstInt,
+    ):
+        """OUT[:, K-tile] = sum of the SPLIT_M partials, in split order.
+
+        Grid: (ceil(K / TILE_SIZE_K),).
+        """
+        tile_k_id = ct.bid(0)
+        acc = ct.full((TILE_SIZE_N, TILE_SIZE_K), 0.0, dtype=ct.float32)
+        for split_id in ct.static_iter(range(SPLIT_M)):
+            partial = ct.load(
+                PARTIALS,
+                index=(split_id, tile_k_id),
+                shape=(TILE_SIZE_N, TILE_SIZE_K),
+                padding_mode=PAD_ZERO,
+            )
+            acc = acc + partial
+        ct.store(OUT, index=(0, tile_k_id), tile=acc.astype(OUT.dtype))
+
+    # Split-M launch config, keyed by (device capability, M, K). DSv4 Pro training shape on Rubin.
+    _FUSED_GRAD_X_WEIGHT_SPLIT_PINNED = {((10, 7), 4096, 28672): (128, 128, 4)}
+
+    def _fused_grad_x_weight_split_config(M: int, K: int, device) -> Tuple[int, int, int]:
+        """(TILE_SIZE_M, TILE_SIZE_K, SPLIT_M) for _ct_fused_grad_x_weight_split_kernel."""
+        capability = torch.cuda.get_device_capability(device)
+        pinned = _FUSED_GRAD_X_WEIGHT_SPLIT_PINNED.get((capability, M, K))
+        if pinned is not None:
+            return pinned
+        # Otherwise about four programs per SM, each with at least two M-tiles.
+        tm, tk = 128, 128
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        k_tiles, m_tiles = math.ceil(K / tk), math.ceil(M / tm)
+        split_m = 1
+        while split_m < 8 and k_tiles * split_m < 4 * num_sms and m_tiles >= 4 * split_m:
+            split_m *= 2
+        return tm, tk, split_m
+
     def _fused_grad_x_weight_autotune_configs(N):
         """Autotune search space for fused grad_x + grad_weight kernel."""
         TILE_N = _next_power_of_2(N)
@@ -2450,11 +2979,15 @@ if _CUTILE_AVAILABLE:
         n: int,
         eps: float,
         compute_h_eps: float,
-    ) -> Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        grad_accumulator=None,
+    ) -> Tuple[Optional[Tensor], Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Fused compute_h + proj_rms backward.
 
+        With a grad_accumulator (MHCGradAccumulator) and the split-M kernel (K >= 8192),
+        grad_x is added into the accumulated mHC input gradient in place and returned as None.
+
         Returns:
-            grad_x: [M, K]
+            grad_x: [M, K], or None when folded into grad_accumulator
             grad_weight: [N, K]
             grad_alpha_pre: [1]
             grad_alpha_post: [1]
@@ -2468,7 +3001,13 @@ if _CUTILE_AVAILABLE:
         dev = x.device
         stream = torch.cuda.current_stream()
 
-        grad_x = torch.empty_like(x)
+        # The split-M kernel takes bf16 activations (exact as bf16 MMA operands) and can add
+        # grad_x into the accumulated mHC input gradient.
+        use_split = K >= 8192 and x.dtype == torch.bfloat16 and _rubin_mhc_kernels_enabled(dev)
+        acc = None
+        if use_split and grad_accumulator is not None and grad_accumulator.grad is not None:
+            acc = grad_accumulator.grad.view(M, K)
+        grad_x = acc if acc is not None else torch.empty_like(x)
         grad_weight = torch.empty_like(weight)
         has_grad_r_ext = grad_r_ext is not None
         has_grad_r_ext_flag = int(has_grad_r_ext)
@@ -2519,7 +3058,50 @@ if _CUTILE_AVAILABLE:
             ),
         )
 
-        if K >= 8192:
+        if use_split:
+            # 1. grad_x + grad_weight partials — 2D grid (K-tiles, M-splits) — then the partial sum
+            tm, tk, split_m = _fused_grad_x_weight_split_config(M, K, dev)
+            grad_weight_partials = torch.empty(
+                split_m * TILE_N, K, dtype=torch.float32, device=dev
+            )
+            ct.launch(
+                stream,
+                (math.ceil(K / tk), split_m),
+                _ct_fused_grad_x_weight_split_kernel,
+                (
+                    x,
+                    weight,
+                    grad_proj_buf,
+                    grad_r_total_buf,
+                    r,
+                    acc if acc is not None else grad_x,
+                    grad_x,
+                    grad_weight_partials,
+                    M,
+                    N,
+                    K,
+                    tm,
+                    TILE_N,
+                    tk,
+                    split_m,
+                    int(acc is not None),
+                ),
+            )
+            if _TRITON_AVAILABLE and grad_weight.is_contiguous():
+                # Coalesced flat sum (~3 us); the cuTile tile-wise sum takes ~8 us here.
+                _TRITON_IMPLS["sum_partials"](
+                    grad_weight_partials.view(split_m, TILE_N, K), grad_weight
+                )
+            else:
+                ct.launch(
+                    stream,
+                    (math.ceil(K / tk),),
+                    _ct_sum_split_partials_kernel,
+                    (grad_weight_partials, grad_weight, split_m, TILE_N, tk),
+                )
+            if grad_accumulator is not None:
+                grad_accumulator.grad, grad_x = grad_x, None
+        elif K >= 8192:
             # 1. Fused grad_x + grad_weight kernel — 1D grid (K-tiles), loops M
             cache_key = ('grad_x_weight', M, N, K)
             cached = _fused_grad_x_weight_best_cfg.get(cache_key)
@@ -2689,8 +3271,9 @@ if _CUTILE_AVAILABLE:
 #   sinkhorn fwd/bwd:       Triton -> cuTile -> torch
 #   h_post_bda fwd/bwd:     Triton -> cuTile -> torch
 #   h_aggregate fwd:        Triton -> cuTile -> torch
-#   h_aggregate bwd:        cuTile -> torch
-#   proj_rms/proj_rms_compute_h: cuTile -> torch
+#   h_aggregate bwd:        Triton (Rubin) -> cuTile -> torch
+#   proj_rms/proj_rms_compute_h: cuTile -> torch (on Rubin: Triton forward projection,
+#                                split-M backward for bf16 activations with n*C >= 8192)
 #
 # Runtime CUDA launch failures are intentionally not swallowed; after such an
 # error the CUDA context may not be safely reusable for fallback work.
@@ -2719,10 +3302,16 @@ def _mhc_backend_status(backend: MHCBackend = "auto") -> Tuple[str, bool]:
     _validate_mhc_backend(backend)
     sinkhorn = _select_triton_cutile_native(_get_triton_sinkhorn(backend), backend)
     h_aggregate_fwd = _select_triton_cutile_native(_get_triton_h_aggregate_fwd(backend), backend)
-    h_aggregate_bwd = "cutile" if _backend_uses_cutile(backend) else "native"
+    h_aggregate_bwd = _select_triton_cutile_native(_get_triton_h_aggregate_bwd(backend), backend)
     h_post_bda_fwd = _select_triton_cutile_native(_get_triton_h_post_bda_fwd(backend), backend)
     h_post_bda_bwd = _select_triton_cutile_native(_get_triton_h_post_bda_bwd(backend), backend)
     proj_rms_compute_h = "cutile" if _backend_uses_cutile(backend) else "native"
+    if (
+        _backend_uses_cutile(backend)
+        and _backend_uses_triton(backend)
+        and _rubin_mhc_kernels_enabled()
+    ):
+        proj_rms_compute_h = "cutile(fwd projection: triton, bwd: split-M)"
     selected = (
         sinkhorn,
         h_aggregate_fwd,
@@ -2783,6 +3372,51 @@ def _get_triton_h_aggregate_fwd(backend: MHCBackend = "auto"):
     if not _backend_uses_triton(backend):
         return None
     return _TRITON_IMPLS["h_aggregate_fwd"]
+
+
+# The Triton h_aggregate backward, the Triton proj_rms projection and the split-M grad_x /
+# grad_weight kernel (and with them the input-gradient accumulation) were measured against the
+# cuTile kernels they replace on Rubin only. Other devices keep the cuTile kernels.
+_MHC_RUBIN_KERNEL_CAPABILITIES = frozenset({(10, 7)})
+
+
+def _rubin_mhc_kernels_enabled(device=None) -> bool:
+    """Whether this device uses the mHC kernels measured on Rubin (sm_107)."""
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device) in _MHC_RUBIN_KERNEL_CAPABILITIES
+    )
+
+
+def _get_triton_h_aggregate_bwd(backend: MHCBackend = "auto", device=None):
+    if not _backend_uses_triton(backend) or not _rubin_mhc_kernels_enabled(device):
+        return None
+    return _TRITON_IMPLS["h_aggregate_bwd"]
+
+
+def _get_triton_proj_rms_fwd(x: Tensor, weight: Tensor, backend: MHCBackend = "auto"):
+    """Triton split-K projection for the cuTile proj_rms_compute_h forward (bf16 x, fp32 W)."""
+    if not _backend_uses_triton(backend):
+        return None
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.float32:
+        return None
+    if not (x.is_contiguous() and weight.is_contiguous()):
+        return None
+    if not _rubin_mhc_kernels_enabled(x.device):
+        return None
+    return _TRITON_IMPLS["proj_rms_fwd"]
+
+
+def fused_mhc_input_grad_accumulation_enabled(backend: MHCBackend = "auto") -> bool:
+    """Whether HyperConnectionModule folds its input gradient into the fused backward kernels.
+
+    Needs the backward kernels that can fold it (Triton h_aggregate, cuTile split-M proj_rms),
+    which are used on Rubin only. Set MHC_DISABLE_INPUT_GRAD_ACCUMULATION=1 to sum the three
+    gradients in BroadcastTensorFused's backward instead (the pre-accumulation behavior).
+    """
+    if _env_flag("MHC_DISABLE_INPUT_GRAD_ACCUMULATION"):
+        return False
+    return _get_triton_h_aggregate_bwd(backend) is not None and _backend_uses_cutile(backend)
 
 
 def _get_triton_h_post_bda_fwd(backend: MHCBackend = "auto"):
@@ -2939,10 +3573,12 @@ if _CUTILE_AVAILABLE:
             n: int,
             eps: float = 1e-6,
             compute_h_eps: float = 1e-6,
+            grad_accumulator=None,
+            backend: MHCBackend = "auto",
         ):
             """Run fused cuTile projection, RMS normalization, and compute_h forward."""
             h_pre, h_post, h_res, r, proj_reduced = _cutile_proj_rms_compute_h_fwd(
-                x, weight, bias, alpha_pre, alpha_post, alpha_res, n, eps, compute_h_eps
+                x, weight, bias, alpha_pre, alpha_post, alpha_res, n, eps, compute_h_eps, backend
             )
             ctx.save_for_backward(
                 x,
@@ -2960,6 +3596,7 @@ if _CUTILE_AVAILABLE:
             ctx.n = n
             ctx.eps = eps
             ctx.compute_h_eps = compute_h_eps
+            ctx.grad_accumulator = grad_accumulator
             return h_pre, h_post, h_res, r
 
         @staticmethod
@@ -2999,17 +3636,49 @@ if _CUTILE_AVAILABLE:
                     ctx.n,
                     ctx.eps,
                     ctx.compute_h_eps,
+                    grad_accumulator=ctx.grad_accumulator,
                 )
             )
 
-            return (grad_x, grad_weight, grad_ap, grad_apo, grad_ar, grad_bias, None, None, None)
+            return (
+                grad_x,
+                grad_weight,
+                grad_ap,
+                grad_apo,
+                grad_ar,
+                grad_bias,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+
+
+def _h_aggregate_bwd(
+    grad_output: Tensor, x: Tensor, h_pre: Tensor, grad_accumulator, backend: MHCBackend = "auto"
+):
+    """h_aggregate backward according to the configured backend policy.
+
+    With a grad_accumulator and the Triton backend, grad_x is folded into the
+    accumulator (see MHCGradAccumulator) and None is returned in its place.
+    """
+    triton_bwd = _get_triton_h_aggregate_bwd(backend, x.device)
+    if triton_bwd is not None:
+        if grad_accumulator is None:
+            return triton_bwd(grad_output, x, h_pre)
+        grad_accumulator.grad, grad_h = triton_bwd(grad_output, x, h_pre, acc=grad_accumulator.grad)
+        return None, grad_h
+    if _backend_uses_cutile(backend):
+        return _cutile_h_aggregate_bwd(grad_output, x, h_pre)
+    return _torch_h_aggregate_bwd(grad_output, x, h_pre)
 
 
 class FusedHAggregate(torch.autograd.Function):
     """H_aggregate dispatched according to the configured backend policy."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, h_pre: Tensor, backend: MHCBackend):
+    def forward(ctx, x: Tensor, h_pre: Tensor, backend: MHCBackend, grad_accumulator=None):
         """Run h_aggregate forward using the best available backend."""
         triton_fwd = _get_triton_h_aggregate_fwd(backend)
         if triton_fwd is not None:
@@ -3020,24 +3689,26 @@ class FusedHAggregate(torch.autograd.Function):
             output = native_h_aggregate(x, h_pre)
         ctx.save_for_backward(x, h_pre)
         ctx.backend = backend
+        ctx.grad_accumulator = grad_accumulator
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
         """Run h_aggregate backward using the best available backend."""
         x, h_pre = ctx.saved_tensors
-        if _backend_uses_cutile(ctx.backend):
-            grad_x, grad_h_pre = _cutile_h_aggregate_bwd(grad_output, x, h_pre)
-        else:
-            grad_x, grad_h_pre = _torch_h_aggregate_bwd(grad_output, x, h_pre)
-        return grad_x, grad_h_pre, None
+        grad_x, grad_h = _h_aggregate_bwd(
+            grad_output, x, h_pre, ctx.grad_accumulator, ctx.backend
+        )
+        return grad_x, grad_h, None, None
 
 
 class FusedHAggregateInto(torch.autograd.Function):
     """H-aggregate that writes into a fixed-address caller-owned tensor."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor, backend: MHCBackend):
+    def forward(
+        ctx, x: Tensor, h_pre: Tensor, out: Tensor, backend: MHCBackend, grad_accumulator=None
+    ):
         """Aggregate into caller-owned ``out`` using the best available backend."""
         expected_shape = x.shape[:2] + x.shape[3:]
         if out.shape != expected_shape:
@@ -3062,17 +3733,17 @@ class FusedHAggregateInto(torch.autograd.Function):
             output = out
         ctx.save_for_backward(x, h_pre)
         ctx.backend = backend
+        ctx.grad_accumulator = grad_accumulator
         return output
 
     @staticmethod
     def backward(ctx, grad_output):
         """Run h_aggregate backward; the caller-owned output needs no grad slot."""
         x, h_pre = ctx.saved_tensors
-        if _backend_uses_cutile(ctx.backend):
-            grad_x, grad_h = _cutile_h_aggregate_bwd(grad_output, x, h_pre)
-        else:
-            grad_x, grad_h = _torch_h_aggregate_bwd(grad_output, x, h_pre)
-        return grad_x, grad_h, None, None
+        grad_x, grad_h = _h_aggregate_bwd(
+            grad_output, x, h_pre, ctx.grad_accumulator, ctx.backend
+        )
+        return grad_x, grad_h, None, None, None
 
 
 class FusedHPostBDA(torch.autograd.Function):
@@ -3087,6 +3758,7 @@ class FusedHPostBDA(torch.autograd.Function):
         x: Tensor,
         bias: Optional[Tensor],
         backend: MHCBackend,
+        grad_accumulator=None,
     ):
         """Run h_post_bda forward using the best available backend."""
         triton_fwd = _get_triton_h_post_bda_fwd(backend)
@@ -3103,6 +3775,7 @@ class FusedHPostBDA(torch.autograd.Function):
             ctx.save_for_backward(h_res, original_residual, h_post, x)
             ctx.has_bias = False
         ctx.backend = backend
+        ctx.grad_accumulator = grad_accumulator
         return output
 
     @staticmethod
@@ -3121,7 +3794,14 @@ class FusedHPostBDA(torch.autograd.Function):
             grads = _cutile_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
         else:
             grads = _torch_h_post_bda_bwd(grad_output, h_res, orig_res, h_post, x, bias)
-        return (*grads, None)
+        g_hr, g_res, g_hp, g_x, g_bias = grads
+        accumulator = ctx.grad_accumulator
+        if accumulator is not None and accumulator.grad is None and g_res.is_contiguous():
+            # The residual gradient is the first contribution to the mHC input gradient
+            # (this backward precedes h_aggregate's and compute_mappings'): it seeds the
+            # accumulator, whose later contributors add into it in place.
+            accumulator.grad, g_res = g_res, None
+        return g_hr, g_res, g_hp, g_x, g_bias, None, None
 
 
 def fused_sinkhorn(
@@ -3137,21 +3817,26 @@ def fused_sinkhorn(
     return native_sinkhorn(input_logits, num_iterations, eps)
 
 
-def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto") -> Tensor:
-    """Aggregate n streams into one according to the configured backend policy."""
+def fused_h_aggregate(
+    x: Tensor, h_pre: Tensor, grad_accumulator=None, *, backend: MHCBackend = "auto"
+) -> Tensor:
+    """Aggregate n streams into one according to the configured backend policy.
+
+    ``grad_accumulator`` (an MHCGradAccumulator) lets the backward fold x's gradient into it.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHAggregate.apply(x, h_pre, backend)
+        return FusedHAggregate.apply(x, h_pre, backend, grad_accumulator)
     return native_h_aggregate(x, h_pre)
 
 
 def fused_h_aggregate_into(
-    x: Tensor, h_pre: Tensor, out: Tensor, *, backend: MHCBackend = "auto"
+    x: Tensor, h_pre: Tensor, out: Tensor, grad_accumulator=None, *, backend: MHCBackend = "auto"
 ) -> Tensor:
     """Weighted aggregation that writes directly to fixed-address ``out``."""
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHAggregateInto.apply(x, h_pre, out, backend)
+        return FusedHAggregateInto.apply(x, h_pre, out, backend, grad_accumulator)
     from megatron.core.transformer.hyper_connection import native_h_aggregate_into
 
     return native_h_aggregate_into(x, h_pre, out)
@@ -3163,13 +3848,20 @@ def fused_h_post_bda(
     h_post: Tensor,
     x: Tensor,
     bias: Optional[Tensor],
+    grad_accumulator=None,
     *,
     backend: MHCBackend = "auto",
 ) -> Tensor:
-    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy."""
+    """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy.
+
+    ``grad_accumulator`` (an MHCGradAccumulator) lets the backward seed it with the
+    residual's gradient.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
-        return FusedHPostBDA.apply(h_res, original_residual, h_post, x, bias, backend)
+        return FusedHPostBDA.apply(
+            h_res, original_residual, h_post, x, bias, backend, grad_accumulator
+        )
     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
 
 
@@ -3183,14 +3875,28 @@ def fused_proj_rms_compute_h(
     n: int,
     eps: float = 1e-6,
     compute_h_eps: float = 1e-6,
+    grad_accumulator=None,
     *,
     backend: MHCBackend = "auto",
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Compute projection, RMS norm, and H outputs using the backend policy."""
+    """Compute projection, RMS norm, and H outputs using the backend policy.
+
+    ``grad_accumulator`` (an MHCGradAccumulator) lets the backward fold x's gradient into it.
+    """
     _validate_mhc_backend(backend)
     if _backend_uses_cutile(backend):
         return CutileProjRmsComputeH.apply(
-            x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps
+            x,
+            weight,
+            alpha_pre,
+            alpha_post,
+            alpha_res,
+            bias,
+            n,
+            eps,
+            compute_h_eps,
+            grad_accumulator,
+            backend,
         )
     return _torch_proj_rms_compute_h(
         x, weight, alpha_pre, alpha_post, alpha_res, bias, n, eps, compute_h_eps

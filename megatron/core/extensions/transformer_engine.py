@@ -1380,6 +1380,15 @@ class TENorm:
                 norm_module = TEFusedResidualRMSNorm
             else:
                 norm_module = te.pytorch.RMSNorm
+                # G11b (DSV4_G11B=1, default off): CuTe DSL RMSNorm for the wide sites only
+                # (hidden >= DSV4_G11B_MIN_WIDTH, default 4096); narrow norms stay on TE/cuDNN.
+                from megatron.core.fusions.fused_wide_rmsnorm import (
+                    g11b_wants,
+                    make_g11b_rmsnorm_class,
+                )
+
+                if g11b_wants(hidden_size):
+                    norm_module = make_g11b_rmsnorm_class()
         else:
             raise Exception("Only LayerNorm and RMSNorm are currently supported")
 

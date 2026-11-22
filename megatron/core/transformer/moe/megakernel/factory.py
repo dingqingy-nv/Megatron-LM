@@ -28,6 +28,9 @@ def megakernel_fuses_shared_expert(config: TransformerConfig) -> bool:
     """Resolve shared execution from structural compatibility, independently of activation."""
     if config.moe_megakernel_backend is None:
         return False
+    if config.moe_megakernel_backend == "cgg":
+        # CGG replaces only the routed experts; MoELayer runs the native shared expert.
+        return False
     if config.moe_megakernel_backend != "mok":
         raise ValueError(f"Unsupported MoE megakernel backend: {config.moe_megakernel_backend!r}")
     mode, _ = split_megakernel_backend_config(config)
@@ -65,6 +68,16 @@ def build_megakernel_backend(
         from megatron.core.transformer.moe.megakernel.mok.backend import MoKMegakernel
 
         return MoKMegakernel(
+            config=config,
+            ep_group=ep_group,
+            routed_experts=routed_experts,
+            shared_experts=shared_experts,
+            num_local_experts=num_local_experts,
+        )
+    if backend == "cgg":
+        from megatron.core.transformer.moe.megakernel.cgg.backend import CGGMegakernel
+
+        return CGGMegakernel(
             config=config,
             ep_group=ep_group,
             routed_experts=routed_experts,

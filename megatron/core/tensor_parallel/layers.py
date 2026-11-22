@@ -460,8 +460,11 @@ class VocabParallelEmbedding(torch.nn.Module):
         """Whether the backward adds the weight gradient into ``main_grad`` itself.
 
         With ``gradient_accumulation_fusion``, for a weight whose ``main_grad`` is owned by
-        Megatron's DDP (not Megatron-FSDP, GTP or ``zero_out_wgrad``, which mixes the gradients
-        of a weight shared on one stage through ``param.grad``).
+        Megatron's DDP (not Megatron-FSDP or GTP). A ``zero_out_wgrad`` weight (shared by layers
+        on one stage, e.g. the embedding of the main model and of MTP with PP=1) is included: the
+        DDP hook then adds ``param.grad`` whatever ``grad_added_to_main_grad`` says, and the
+        ZeroTensor this backward contributes to ``param.grad`` adds nothing, so every use still
+        reaches ``main_grad`` once.
         """
         return (
             self.config.gradient_accumulation_fusion
@@ -470,7 +473,6 @@ class VocabParallelEmbedding(torch.nn.Module):
             and torch.is_grad_enabled()
             and hasattr(weight, "main_grad")
             and hasattr(weight, "grad_added_to_main_grad")
-            and not getattr(weight, "zero_out_wgrad", False)
             and not hasattr(weight, "__fsdp_param__")
         )
 
@@ -917,6 +919,15 @@ class LinearWithGradAccumulationAndAsyncCommunication(torch.autograd.Function):
                             device=torch.cuda.current_device(),
                             requires_grad=False,
                         )
+                elif getattr(weight, "zero_tensor_dummy_wgrad", False):
+                    # A ZeroTensor has no storage, so when autograd sums the dummies of a
+                    # weight used more than once in one backward pass (the output layer
+                    # with MTP), the add costs nothing. The DDP hook skips ZeroTensor grads.
+                    grad_weight = torch._efficientzerotensor(
+                        weight.main_grad.shape,
+                        dtype=input.dtype,
+                        device=torch.cuda.current_device(),
+                    )
                 else:
                     if HAVE_TE:
                         grad_weight = get_dummy_wgrad(list(weight.main_grad.shape), input.dtype)

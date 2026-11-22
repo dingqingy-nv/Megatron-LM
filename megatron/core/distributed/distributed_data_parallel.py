@@ -25,6 +25,8 @@ from .distributed_data_parallel_config import DistributedDataParallelConfig
 from .param_and_grad_buffer import (
     _ParamAndGradBucketGroup,
     _ParamAndGradBuffer,
+    dsv4_muong_enabled,
+    dsv4_muong_prefetch_depth,
     group_params_for_buffers,
     partition_buckets,
 )
@@ -455,6 +457,36 @@ class DistributedDataParallel(_BaseDataParallel):
                         bucket_groups[num_bucket_groups - i - 1]
                     )
 
+        # DSV4_MUONG: mark the LayerWise (non-DistOpt) bucket groups, which partition_buckets
+        # split into one group per bucket, so their forward pre-hooks prefetch the following
+        # LayerWise gathers of the chain. Off by default: no group is marked.
+        self.dsv4_muong_groups = []
+        if dsv4_muong_enabled() and self.ddp_config.overlap_param_gather:
+            depth = dsv4_muong_prefetch_depth()
+            for bucket_groups in [self.bucket_groups, self.expert_parallel_bucket_groups]:
+                for bucket_group in bucket_groups:
+                    if not bucket_group.ddp_config.use_distributed_optimizer:
+                        bucket_group.dsv4_muong = True
+                        bucket_group.dsv4_muong_prefetch_depth = depth
+                        self.dsv4_muong_groups.append(bucket_group)
+            # A LayerWise chain ends at the next non-LayerWise group (the default single
+            # LayerWise group links to the last fp8 group, which the embedding's pre-hook has
+            # already dispatched). Cut that link so the LayerWise chain never dispatches or
+            # warns about a DistOpt group; those keep their own chain and pre-hooks.
+            for bucket_group in self.dsv4_muong_groups:
+                nxt = bucket_group.next_param_gather_bucket_group
+                if nxt is not None and not nxt.dsv4_muong:
+                    bucket_group.next_param_gather_bucket_group = None
+            n_dense = sum(1 for g in self.bucket_groups if g.dsv4_muong)
+            if torch.distributed.get_rank() == 0:
+                print(
+                    f"[DSV4_MUONG] {len(self.dsv4_muong_groups)} LayerWise bucket groups "
+                    f"(dense {n_dense} of {len(self.bucket_groups)}, expert "
+                    f"{len(self.dsv4_muong_groups) - n_dense} of "
+                    f"{len(self.expert_parallel_bucket_groups)}), prefetch depth {depth}",
+                    flush=True,
+                )
+
         # Set `previous_grad_reduce_bucket_group` so each bucket group can drain its predecessor's
         # reduce-scatter at dispatch time. Only needed for reduce_scatter_with_fp32_accumulation,
         # which holds an intermediate all-to-all output tensor pinned until .wait() runs; without
@@ -558,6 +590,32 @@ class DistributedDataParallel(_BaseDataParallel):
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
 
+    def forward(self, *inputs, **kwargs):
+        """Calls the wrapped module's forward() method.
+
+        DSV4_MUONG: afterwards, finish any LayerWise param all-gather that no forward pre-hook
+        waited on, so no gather payload is left in a ``grad_data`` that backward accumulates into.
+        """
+        output = super().forward(*inputs, **kwargs)
+        if self.dsv4_muong_groups and not is_graph_capturing():
+            self._dsv4_muong_drain_param_gathers()
+        return output
+
+    def _dsv4_muong_drain_param_gathers(self):
+        """DSV4_MUONG: wait on and finalize LayerWise gathers still in flight after a forward."""
+        drained = 0
+        for bucket_group in self.dsv4_muong_groups:
+            if bucket_group.param_gather_handle is not None:
+                bucket_group.finish_param_sync(skip_next_bucket_dispatch=True)
+                drained += 1
+        if drained and not getattr(self, '_dsv4_muong_drain_warned', False):
+            self._dsv4_muong_drain_warned = True
+            print(
+                f"[DSV4_MUONG] rank {torch.distributed.get_rank()}: {drained} LayerWise param "
+                "all-gather(s) were not waited on by a forward pre-hook; finished after forward.",
+                flush=True,
+            )
+
     def enable_forward_pre_hook(self):
         """
         Enable forward pre-hooks needed for param all-gather overlap with forward compute.
@@ -648,8 +706,16 @@ class DistributedDataParallel(_BaseDataParallel):
                         assert (
                             param.grad is not None
                         ), 'param.grad being None is not safe when overlap_grad_reduce is True'
-                if param.grad is not None and (
-                    not param.grad_added_to_main_grad or getattr(param, 'zero_out_wgrad', False)
+                # A ZeroTensor grad (the dummy of a backward that accumulated into main_grad
+                # itself, e.g. the fused embedding wgrad of a zero_out_wgrad weight) adds
+                # nothing, but add_ would still sweep main_grad.
+                if (
+                    param.grad is not None
+                    and not param.grad._is_zerotensor()
+                    and (
+                        not param.grad_added_to_main_grad
+                        or getattr(param, 'zero_out_wgrad', False)
+                    )
                 ):
                     param.main_grad.add_(param.grad.data)
                 param.grad = None

@@ -5,6 +5,7 @@ import fnmatch
 import functools
 import logging
 import math
+import os
 from contextlib import nullcontext
 from enum import Enum
 from functools import partial
@@ -54,6 +55,23 @@ from .reduce_scatter_with_fp32_accumulation import reduce_scatter_with_fp32_accu
 
 logger = logging.getLogger(__name__)
 
+
+def dsv4_muong_enabled() -> bool:
+    """DSV4_MUONG=1: split the LayerWise (Muon) bucket group into one group per bucket and
+    prefetch their param all-gathers ahead of the forward pre-hooks (bundle-2 item S1)."""
+    return os.environ.get("DSV4_MUONG", "0") == "1"
+
+
+def dsv4_muong_prefetch_depth() -> int:
+    """DSV4_MUONG_PREFETCH: number of LayerWise groups whose param all-gathers are kept dispatched
+    ahead of the one being waited on (default 3, about one DSV4 layer of dense Muon buckets).
+    Must be >= 1. On the 4-GPU DSV4 toy, depths 1-6 ran clean while depth >= 9 (and dispatching the
+    whole chain at once) failed every run with an unspecified launch failure a few iterations in,
+    cause not yet identified; keep the depth small."""
+    depth = int(os.environ.get("DSV4_MUONG_PREFETCH", "3"))
+    assert depth >= 1, f"DSV4_MUONG_PREFETCH must be >= 1, got {depth}"
+    return depth
+
 try:
     from torch_memory_saver import torch_memory_saver
 
@@ -93,6 +111,31 @@ def shard_buffer(buffer: torch.Tensor, data_parallel_world_size: int):
         buffer[(r * shard_size) : ((r + 1) * shard_size)] for r in range(data_parallel_world_size)
     ]
     return sharded_buffer
+
+
+def _foreach_mul_same_dtype_(
+    tensors: List[torch.Tensor], scaling_factor: torch.Tensor
+) -> List[torch.Tensor]:
+    """Scale the tensors that share a 0-D CUDA `scaling_factor`'s dtype and device in place.
+
+    Returns the tensors that were not scaled. For a matching tensor, `tensor *= scaling_factor`
+    runs PyTorch's broadcasting elementwise kernel, which reaches only a fraction of HBM
+    bandwidth; `torch._foreach_mul_` computes bitwise identical values in one fused kernel that
+    reads the factor on the device. `torch._foreach_mul_` only fuses a factor of the tensors'
+    own dtype: for other tensors it falls back to `mul_` with the factor rounded to the tensor's
+    dtype, so they are left to the caller.
+    """
+    if not (scaling_factor.is_cuda and scaling_factor.ndim == 0):
+        return tensors
+    matching, others = [], []
+    for tensor in tensors:
+        if tensor.dtype == scaling_factor.dtype and tensor.device == scaling_factor.device:
+            matching.append(tensor)
+        else:
+            others.append(tensor)
+    if matching:
+        torch._foreach_mul_(matching, scaling_factor)
+    return others
 
 
 def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
@@ -311,6 +354,11 @@ class _ParamAndGradBucketGroup:
                 self.params.add(param)
 
         self.next_param_gather_bucket_group = None
+        # DSV4_MUONG: set by DistributedDataParallel on LayerWise (non-DistOpt) groups; such a
+        # group dispatches the next ``dsv4_muong_prefetch_depth`` LayerWise groups of its prefetch
+        # chain before waiting on its own all-gather. False keeps the default path.
+        self.dsv4_muong = False
+        self.dsv4_muong_prefetch_depth = 1
         # Set in DistributedDataParallel.__init__ when reduce_scatter_with_fp32_accumulation is on:
         # points to the bucket group whose grad-reduce was dispatched immediately before mine in
         # the backward pass. start_grad_sync drains this predecessor before dispatching its own
@@ -720,11 +768,23 @@ class _ParamAndGradBucketGroup:
         if not self.param_gather_dispatched:
             self.start_param_sync()
 
+        if (
+            self.dsv4_muong
+            and self.param_gather_handle is not None
+            and not skip_next_bucket_dispatch
+        ):
+            self._dsv4_muong_prefetch()
+
         if self.param_gather_handle is not None:
             self.param_gather_handle.wait()
             self.param_gather_handle = None
             # Dispatch next bucket's asynchronous param AG only if it has not been dispatched yet.
-            if self.next_param_gather_bucket_group is not None and not skip_next_bucket_dispatch:
+            # (DSV4_MUONG: LayerWise successors were already dispatched by _dsv4_muong_prefetch.)
+            if (
+                self.next_param_gather_bucket_group is not None
+                and not skip_next_bucket_dispatch
+                and not (self.dsv4_muong and self.next_param_gather_bucket_group.dsv4_muong)
+            ):
                 next_group = self.next_param_gather_bucket_group
                 if next_group.param_gather_dispatched:
                     # A completed synchronous dispatch (force_sync, e.g. the LayerWise
@@ -744,6 +804,22 @@ class _ParamAndGradBucketGroup:
 
             self._finalize_layerwise_param_sync()
             self._post_param_sync()
+
+    def _dsv4_muong_prefetch(self):
+        """DSV4_MUONG: dispatch the param all-gathers of the following LayerWise groups of the
+        prefetch chain (forward order) so they run on the NCCL stream behind this group's
+        gather while the forward computes; TE CUDA-graph layers fire all their pre-hooks right
+        before replay, so a depth of about one layer's buckets keeps the next layer's gathers
+        in flight during this layer. Each group's pre-hook then waits only on its own gather. The gathers reuse each bucket's idle ``grad_data`` as the receive buffer,
+        exactly as the default single-group path does, so no memory is added."""
+        depth = self.dsv4_muong_prefetch_depth
+        nxt = self.next_param_gather_bucket_group
+        dispatched = 0
+        while nxt is not None and nxt.dsv4_muong and dispatched < depth:
+            if not nxt.param_gather_dispatched:
+                nxt.start_param_sync()
+            dispatched += 1
+            nxt = nxt.next_param_gather_bucket_group
 
     def start_grad_sync(self, force_all_reduce: Optional[bool] = False):
         """
@@ -1832,13 +1908,22 @@ class _ParamAndGradBuffer:
 
     def scale_gradients(self, scaling_factor: torch.Tensor) -> None:
         """Scale the gradient data by `scaling_factor`."""
-        buffer_scale = scaling_factor
-        if buffer_scale.is_cuda and buffer_scale.ndim == 0:
-            # A scalar tensor does not promote the buffer's dtype. Keep the factor's
-            # precision during multiplication; only the stored gradient is rounded.
-            buffer_scale = buffer_scale.reshape(1)
-        self.grad_data *= buffer_scale
-        for grad in self.extra_main_grads:
+        grads = [self.grad_data, *self.extra_main_grads]
+        if isinstance(scaling_factor, torch.Tensor):
+            # A 0-D device factor (per-token loss normalization) would otherwise run the slow
+            # broadcasting kernel over every gradient buffer of the factor's dtype.
+            grads = _foreach_mul_same_dtype_(grads, scaling_factor)
+        for grad in grads:
+            if (
+                grad is self.grad_data
+                and isinstance(scaling_factor, torch.Tensor)
+                and scaling_factor.is_cuda
+                and scaling_factor.ndim == 0
+            ):
+                # A scalar tensor does not promote the buffer's dtype. Keep the factor's
+                # precision during multiplication; only the stored gradient is rounded.
+                grad *= scaling_factor.reshape(1)
+                continue
             grad *= scaling_factor
 
     def _get(self, shape: torch.Size, start_index: int, buffer_type: BufferType) -> torch.Tensor:
@@ -2317,6 +2402,20 @@ def partition_buckets(
         if not reduce_scatter_with_fp32_accumulation:
             for distopt in ordered_differing_distopt_values:
                 differing_buckets, differing_ddp_config = differing_non_fp8_by_distopt[distopt]
+                if dsv4_muong_enabled():
+                    # DSV4_MUONG: one group per decouple-LayerWise bucket, so each bucket's param
+                    # all-gather is waited on by its own layers' forward pre-hooks and each
+                    # bucket's grad all-reduce starts as soon as that bucket's grads are ready.
+                    for differing_bucket in differing_buckets:
+                        bucket_groups.append(
+                            _ParamAndGradBucketGroup(
+                                [differing_bucket],
+                                differing_ddp_config,
+                                fp8_buffer.data_parallel_group,
+                                fp8_buffer.data_parallel_world_size,
+                            )
+                        )
+                    continue
                 bucket_groups.append(
                     _ParamAndGradBucketGroup(
                         differing_buckets,

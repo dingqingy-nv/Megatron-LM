@@ -2,6 +2,7 @@
 
 
 import inspect
+import os
 import warnings
 from dataclasses import dataclass
 from functools import partial
@@ -19,6 +20,12 @@ from megatron.core.dist_checkpointing.mapping import (
 )
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
+from megatron.core.fusions.fused_q_norm_rope import (
+    fused_q_norm_rope,
+    fused_q_norm_rope_disabled,
+    fused_q_norm_rope_supported,
+    mxfp8_grad_output_quantizer,
+)
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
     YarnRotaryEmbedding,
@@ -51,6 +58,16 @@ if HAVE_TE:
 else:
     TEColumnParallelLinear, TELinear, set_save_original_input = (None, None, None)
     attach_gtp_to_te_batched_linear = None
+
+
+def _cpd1_hoist_hca_gather_enabled() -> bool:
+    """Return whether DSV4_CPD1=1 hoists the HCA compressor and its CP all-gather."""
+    return os.environ.get("DSV4_CPD1", "0") == "1"
+
+
+def _x13_keep_q_up_enabled() -> bool:
+    """Return whether DSV4_X13=1 keeps the Q-up output under mla_up_proj recompute."""
+    return os.environ.get("DSV4_X13", "0") == "1"
 
 
 @torch.compile
@@ -167,6 +184,18 @@ class DSv4HybridAttention(Attention):
             and "mla_up_proj" in self.config.recompute_modules
         )
         self.qkv_up_checkpoint = None
+        # X13 (DSV4_X13=1, default off): under mla_up_proj recompute, run the Q-up GEMM outside
+        # the checkpoint. Its bf16 output is saved as the checkpoint input (about 512 MiB per
+        # layer x microbatch at 4,096 tokens x 128 x 512) and TE saves its MXFP8 input for wgrad,
+        # so backward no longer recomputes the Q-up fprop GEMM, its input quantize and its scale
+        # swizzle. The Q norm/RoPE and the whole KV path are still recomputed. Numerics are
+        # unchanged: the same GEMM on the same quantized operands, run once instead of twice.
+        self.keep_q_up_output = self.recompute_up_proj and _x13_keep_q_up_enabled()
+        # CP-D1 (DSV4_CPD1=1, default off): on HCA layers (compressor, no indexer) under THD
+        # CP, run the compressor right after the Q down-projection and launch its CP
+        # all-gather before the rest of the Q/KV path, which then covers it; its backward
+        # reduce-scatter is waited by a deferred edge. Same kernels and collectives.
+        self.cpd1_hoist_hca_gather = _cpd1_hoist_hca_gather_enabled()
 
         self.softmax_scale = None
 
@@ -565,11 +594,14 @@ class DSv4HybridAttention(Attention):
 
         boundary_hidden = None
         if use_thd_cp:
-            boundary_hidden = cp_utils.exchange_cp_boundary_hidden(
+            # Later consumers use the returned alias of hidden_states, so the boundary
+            # gradient goes into the tail rows of their summed gradient in place.
+            boundary_hidden, hidden_states = cp_utils.exchange_cp_boundary_hidden(
                 hidden_states,
                 self._dsv4_compress_ratio,
                 self.config.csa_window_size,
                 self.pg_collection.cp,
+                return_local=True,
             )
 
         # =====================
@@ -912,6 +944,17 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
         # =========================================
         # q_compressed: [s, b, q_lora_rank]
         q_compressed, _ = self.linear_q_down_proj(hidden_states)
+        if (
+            self.cpd1_hoist_hca_gather
+            and boundary_hidden is not None
+            and hasattr(self.core_attention, "cpd1_prelaunch_hca_kv_gather")
+        ):
+            # CP-D1: run the HCA compressor and launch its CP all-gather here, after Q-down
+            # and before the rest of the Q/KV path (see cpd1_prelaunch_hca_kv_gather for
+            # why this exact position keeps the hidden-gradient summation order).
+            self.core_attention.cpd1_prelaunch_hca_kv_gather(
+                hidden_states, boundary_hidden, packed_seq_params, self.pg_collection.cp
+            )
 
         # Despite their legacy names, these are hidden-state inputs to linear_kv_proj;
         # DSv4's actual compressed KV is produced later by the CSA compressor.
@@ -953,19 +996,60 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             When sequence packing enabled, the input tensors adopt a packed shape of [t, ...];
             otherwise, they maintain the unpacked shape [s, b, ...]. In subsequent code comments,
             we uniformly use [num_tokens, ...] to denote [s, b, ...] or [t, ...] for two cases.
-            """
-            # q_compressed: [num_tokens, q_lora_rank]
-            # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
-            q, _ = self.linear_q_up_proj(q_compressed)
 
-            # q: [num_tokens, n, q_head_dim]
-            q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
-            q = _q_rms_norm(q, self.config.layernorm_epsilon)
+            With ``q_up_done`` (X13), ``q_compressed`` is already the Q-up output. Every path
+            below normalizes it out of place before any in-place RoPE, so the saved checkpoint
+            input is never modified.
+            """
+            if q_up_done:
+                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
+                q = q_compressed
+            else:
+                # q_compressed: [num_tokens, q_lora_rank]
+                # q: [num_tokens, n * (qk_head_dim + qk_pos_emb_head_dim)]
+                q, _ = self.linear_q_up_proj(q_compressed)
+
+            cp_size = cp_group.size()
+            # The THD CP path normalizes and rotates q in one kernel (forward, recompute and
+            # backward), unless DSV4_DISABLE_FUSED_Q_NORM_ROPE=1. The kernel rotates the trailing
+            # qk_pos_emb_head_dim channels of each head, which the unfused path rotates from
+            # qk_head_dim.
+            fuse_q_norm_rope = (
+                self.config.apply_rope_fusion
+                and cp_size > 1
+                and packed_seq
+                and not fused_q_norm_rope_disabled()
+                and self.config.qk_head_dim + self.config.qk_pos_emb_head_dim == self.q_head_dim
+                and fused_q_norm_rope_supported(self.q_head_dim, self.config.qk_pos_emb_head_dim)
+            )
+            if fuse_q_norm_rope:
+                # query: [num_tokens, n, q_head_dim]
+                query = fused_q_norm_rope(
+                    q,
+                    self.num_attention_heads_per_partition,
+                    rotary_pos_cos,
+                    rotary_pos_sin,
+                    self.config.qk_pos_emb_head_dim,
+                    self.config.layernorm_epsilon,
+                    cu_seqlens_q,
+                    # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
+                    cp_group.rank() * q.shape[0],
+                    # G4b-1 (DSV4_G4b1=1): the backward emits q_up's MXFP8 grad output.
+                    grad_output_quantizer=mxfp8_grad_output_quantizer(
+                        self.linear_q_up_proj,
+                        self.num_attention_heads_per_partition,
+                        self.config.qk_pos_emb_head_dim,
+                    ),
+                )
+            else:
+                # q: [num_tokens, n, q_head_dim]
+                q = q.view(*q.size()[:-1], self.num_attention_heads_per_partition, self.q_head_dim)
+                q = _q_rms_norm(q, self.config.layernorm_epsilon)
 
             boundary_rows = 0
             if boundary_kv_compressed is not None:
                 boundary_rows = boundary_kv_compressed.shape[0]
-                kv_projection_input = torch.cat([boundary_kv_compressed, kv_compressed], dim=0)
+                kv_projection_input = cp_utils.cat_rows(boundary_kv_compressed, kv_compressed)
             else:
                 kv_projection_input = kv_compressed
 
@@ -977,21 +1061,21 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             if k_pos_emb is not None:
                 k_pos_emb = torch.unsqueeze(k_pos_emb, -2)
 
-            cp_size = cp_group.size()
             if self.config.apply_rope_fusion:
                 if cp_size > 1 and packed_seq:
                     cp_rank = cp_group.rank()
                     # Rank r owns global rows [r * local_rows, (r + 1) * local_rows).
                     global_start = cp_rank * q.shape[0]
-                    query = cp_utils.apply_thd_cp_local_rope_fused(
-                        q,
-                        rotary_pos_cos,
-                        rotary_pos_sin,
-                        self.config.qk_head_dim,
-                        self.config.qk_pos_emb_head_dim,
-                        cu_seqlens_q,
-                        global_start,
-                    )
+                    if not fuse_q_norm_rope:
+                        query = cp_utils.apply_thd_cp_local_rope_fused(
+                            q,
+                            rotary_pos_cos,
+                            rotary_pos_sin,
+                            self.config.qk_head_dim,
+                            self.config.qk_pos_emb_head_dim,
+                            cu_seqlens_q,
+                            global_start,
+                        )
                     kv = kv.unsqueeze(-2)
                     kv = cp_utils.apply_thd_cp_local_rope_fused(
                         kv,
@@ -1115,13 +1199,21 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                 return query, key, value
             return query, key, value, boundary_kv
 
+        q_up_done = False
         if self.recompute_up_proj:
             quantization = self.config.fp8 or self.config.fp4
+            # X13: the Q-up GEMM runs with autograd here, outside the checkpoint, and its
+            # output becomes the checkpoint input in place of q_compressed. q_compressed itself
+            # stays alive (core attention's qr and TE's saved MXFP8 input).
+            ckpt_q_input = q_compressed
+            if self.keep_q_up_output:
+                ckpt_q_input, _ = self.linear_q_up_proj(q_compressed)
+                q_up_done = True
             self.qkv_up_checkpoint = tensor_parallel.CheckpointWithoutOutput(fp8=quantization)
             if boundary_kv_compressed is None:
                 query, key, value = self.qkv_up_checkpoint.checkpoint(
                     qkv_up_proj_and_rope_apply,
-                    q_compressed,
+                    ckpt_q_input,
                     kv_compressed,
                     k_pos_emb,
                     rotary_pos_emb,
@@ -1131,7 +1223,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             else:
                 query, key, value, boundary_kv = self.qkv_up_checkpoint.checkpoint(
                     qkv_up_proj_and_rope_apply,
-                    q_compressed,
+                    ckpt_q_input,
                     kv_compressed,
                     k_pos_emb,
                     rotary_pos_emb,

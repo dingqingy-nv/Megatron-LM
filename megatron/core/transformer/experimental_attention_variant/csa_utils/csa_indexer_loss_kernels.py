@@ -12,11 +12,13 @@ _FLOAT32_MIN = torch.finfo(torch.float32).min
 try:
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     _TRITON_AVAILABLE = True
 except ImportError:
     triton = None
     tl = None
+    libdevice = None
     _TRITON_AVAILABLE = False
 
 
@@ -107,6 +109,44 @@ if _TRITON_AVAILABLE:
             numerator / denominator,
             mask=col_mask,
         )
+
+    @triton.jit
+    def _sparse_loss_rows_kernel(
+        lse,
+        attn_sink,
+        lse_with_sink,
+        padding_row_mask,
+        topk_indices,
+        predict,
+        num_heads,
+        topk_width,
+        HAS_PADDING: tl.constexpr,
+        HAS_PREDICT: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+        BLOCK_TOPK: tl.constexpr,
+    ):
+        """One query row: fold the sink into its LSE, and invalidate the row if it is padding."""
+        row = tl.program_id(0)
+        heads = tl.arange(0, BLOCK_H)
+        head_mask = heads < num_heads
+        a = tl.load(lse + row.to(tl.int64) * num_heads + heads, mask=head_mask, other=0.0)
+        b = tl.load(attn_sink + heads, mask=head_mask, other=0.0)
+        # torch.logaddexp's float formula with the same libdevice exp/log1p.
+        out = tl.maximum(a, b) + libdevice.log1p(libdevice.exp(-tl.abs(a - b)))
+        out = tl.where((a == b) & (tl.abs(a) == float("inf")), a, out)
+        tl.store(lse_with_sink + row.to(tl.int64) * num_heads + heads, out, mask=head_mask)
+
+        if HAS_PADDING:
+            if tl.load(padding_row_mask + row) != 0:
+                row_start = row.to(tl.int64) * topk_width
+                for start in range(0, topk_width, BLOCK_TOPK):
+                    cols = start + tl.arange(0, BLOCK_TOPK)
+                    col_mask = cols < topk_width
+                    minus_one = tl.full((BLOCK_TOPK,), -1, dtype=topk_indices.dtype.element_ty)
+                    tl.store(topk_indices + row_start + cols, minus_one, mask=col_mask)
+                    if HAS_PREDICT:
+                        zeros = tl.zeros((BLOCK_TOPK,), dtype=predict.dtype.element_ty)
+                        tl.store(predict + row_start + cols, zeros, mask=col_mask)
 
 
 def _prepare_sparse_loss_fallback(
@@ -256,6 +296,78 @@ def prepare_sparse_loss(
     return predict, sanitized_topk_indices, sanitized_physical_indices
 
 
+def prepare_sparse_loss_rows_(
+    lse: Tensor,
+    attn_sink: Tensor,
+    topk_indices: Tensor,
+    predict: Tensor | None = None,
+    padding_row_mask: Tensor | None = None,
+) -> Tensor:
+    """Return the teacher LSE with the sink folded in; invalidate padded loss rows in place.
+
+    Equivalent to ``torch.logaddexp(lse.float(), attn_sink.float().view(1, -1))``
+    plus ``topk_indices[pad] = -1`` and ``predict[pad] = 0``, in one launch. The
+    LSE matches ``torch.logaddexp`` bitwise, and only padded rows of the index and
+    predict tensors are written, so the masks cost a mask read when no row is
+    padded. The mask is read on the device, so the call is CUDA-graph safe. The
+    Triton writes do not bump the autograd version counters of ``topk_indices``
+    and ``predict``, so pass only tensors that nothing has saved for backward.
+
+    Args:
+        lse: ``(rows, heads)`` attention LSE without the sink.
+        attn_sink: ``(heads,)`` per-head sink logits.
+        topk_indices: ``(rows, topk)`` loss indices, modified in place.
+        predict: Optional ``(rows, topk)`` indexer softmax, modified in place.
+        padding_row_mask: Optional ``(rows,)`` bool padding mask.
+    """
+    rows, num_heads = lse.shape
+    use_triton = (
+        _TRITON_AVAILABLE
+        and lse.is_cuda
+        and lse.dtype == torch.float32
+        and attn_sink.dtype == torch.float32
+        and attn_sink.shape == (num_heads,)
+        and topk_indices.shape[0] == rows
+        and lse.is_contiguous()
+        and attn_sink.is_contiguous()
+        and topk_indices.is_contiguous()
+        and (predict is None or (predict.is_contiguous() and predict.shape == topk_indices.shape))
+        and (
+            padding_row_mask is None
+            or (padding_row_mask.dtype == torch.bool and padding_row_mask.shape == (rows,))
+        )
+        and triton.next_power_of_2(num_heads) <= 1024
+    )
+    if not use_triton:
+        if padding_row_mask is not None:
+            row_mask = padding_row_mask.unsqueeze(-1)
+            topk_indices.masked_fill_(row_mask, -1)
+            if predict is not None:
+                predict.masked_fill_(row_mask, 0)
+        return torch.logaddexp(lse.float(), attn_sink.float().view(1, num_heads))
+
+    lse_with_sink = torch.empty_like(lse)
+    if rows == 0:
+        return lse_with_sink
+    with torch.cuda.device(lse.device):
+        _sparse_loss_rows_kernel[(rows,)](
+            lse,
+            attn_sink,
+            lse_with_sink,
+            lse if padding_row_mask is None else padding_row_mask.view(torch.uint8),
+            topk_indices,
+            topk_indices if predict is None else predict,
+            num_heads,
+            topk_indices.shape[-1],
+            HAS_PADDING=padding_row_mask is not None,
+            HAS_PREDICT=predict is not None,
+            BLOCK_H=max(16, triton.next_power_of_2(num_heads)),
+            BLOCK_TOPK=1024,
+            num_warps=4,
+        )
+    return lse_with_sink
+
+
 def _sparse_kl_loss_impl(
     target: Tensor,
     predict: Tensor,
@@ -328,4 +440,4 @@ def sparse_kl_loss(
     )
 
 
-__all__ = ["prepare_sparse_loss", "sparse_kl_loss"]
+__all__ = ["prepare_sparse_loss", "prepare_sparse_loss_rows_", "sparse_kl_loss"]

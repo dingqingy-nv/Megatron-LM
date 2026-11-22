@@ -1257,3 +1257,82 @@ class TestHyperConnectionModuleCheckpoint:
 
         # Verify gradients match
         assert torch.allclose(grad_hidden_ckpt, grad_hidden_ref, atol=1e-5)
+
+
+class TestHyperConnectionInputGradAccumulation:
+    """With the fused backends the mHC input gradient is accumulated by the consumers' backward
+    kernels (MHCGradAccumulator) instead of a 3-way sum in BroadcastTensorFused's backward."""
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    @pytest.mark.parametrize("use_manager", [False, True])
+    def test_accumulated_grad_matches_three_way_sum(self, use_manager, monkeypatch):
+        from megatron.core.fusions.fused_mhc_kernels import (
+            fused_mhc_input_grad_accumulation_enabled,
+        )
+        from megatron.core.transformer import hyper_connection
+
+        monkeypatch.delenv("MHC_DISABLE_INPUT_GRAD_ACCUMULATION", raising=False)
+        if not fused_mhc_input_grad_accumulation_enabled():
+            pytest.skip("input-gradient accumulation needs Triton and cuTile on Rubin")
+        hidden_size, num_streams, seq_len, batch_size = 2048, 4, 64, 2
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=hidden_size,
+            num_attention_heads=16,
+            use_cpu_initialization=True,
+            enable_mhc_connections=True,
+            mhc_num_residual_streams=num_streams,
+            mhc_sinkhorn_iterations=5,
+            mhc_init_gating_factor=0.01,
+            use_fused_mhc=True,
+        )
+        accumulated = HyperConnectionModule(config=config, layer_number=1).cuda()
+        monkeypatch.setenv("MHC_DISABLE_INPUT_GRAD_ACCUMULATION", "1")
+        summed = HyperConnectionModule(config=config, layer_number=1).cuda()
+        summed.load_state_dict(accumulated.state_dict())
+        assert accumulated._accumulate_input_grad and not summed._accumulate_input_grad
+
+        shape = (seq_len, batch_size, num_streams * hidden_size)
+        hidden_states = torch.randn(*shape, device='cuda').to(torch.bfloat16)
+        layer_weight = torch.randn(hidden_size, device='cuda').to(torch.bfloat16)
+        grad_output = torch.randn(*shape, device='cuda').to(torch.bfloat16)
+
+        def run(module):
+            x = hidden_states.clone().requires_grad_(True)
+            manager = MHCCheckpointManager() if use_manager else None
+            aggregated, h_res, h_post, residual = module(
+                x, mhc_recompute_manager=manager, return_residual=True
+            )
+            output = module.fused_h_res_h_post_bda(
+                h_res,
+                residual,
+                h_post,
+                (aggregated * layer_weight, None),
+                dropout_prob=0.0,
+                training=True,
+                fused=True,
+                manager=manager,
+            )
+            if manager is not None:
+                manager.discard_all_outputs_and_register_unified_recompute(output)
+            output.backward(grad_output)
+            return x.grad, {name: p.grad for name, p in module.named_parameters()}
+
+        unfolded = []
+        monkeypatch.setattr(hyper_connection, "_warn_unfolded_input_grad", unfolded.append)
+        grad_acc, param_grads_acc = run(accumulated)
+        # bf16 activations with n*C = 8192: all three consumers fold their gradient.
+        assert not unfolded
+        grad_sum, param_grads_sum = run(summed)
+        # Only the rounding of the partial sums differs (bf16 accumulator vs one fp32 3-way add).
+        diff = (grad_acc.double() - grad_sum.double()).norm() / grad_sum.double().norm()
+        assert diff < 1e-2, diff
+        # Parameter gradients come from the same kernels either way.
+        for name, grad in param_grads_sum.items():
+            assert torch.equal(param_grads_acc[name], grad), name

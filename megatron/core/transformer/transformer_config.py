@@ -4065,23 +4065,26 @@ class TransformerConfig(ModelParallelConfig):
             self.moe_router_load_balancing_type = "quantile_balancing"
             self.moe_aux_loss_coeff = self.moe_aux_loss_coeff[0]
 
-        if self.moe_megakernel_backend not in (None, "mok"):
+        if self.moe_megakernel_backend not in (None, "mok", "cgg"):
             raise ValueError(
-                "moe_megakernel_backend must be None or 'mok', got "
+                "moe_megakernel_backend must be None, 'mok' or 'cgg', got "
                 f"{self.moe_megakernel_backend!r}"
             )
         if self.moe_megakernel_backend is None and self.moe_megakernel_backend_config:
             raise ValueError(
                 "moe_megakernel_backend_config requires moe_megakernel_backend to be set"
             )
-        if self.moe_megakernel_backend == "mok":
+        if self.moe_megakernel_backend in ("mok", "cgg"):
             from megatron.core.transformer.moe.megakernel import megakernel_fuses_shared_expert
 
             fuse_shared = megakernel_fuses_shared_expert(self)
-            if self.moe_router_dtype == "fp64":
-                raise ValueError("MOK does not support moe_router_dtype='fp64'; use 'fp32' instead")
-            if self.use_transformer_engine_op_fuser:
-                raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
+            if self.moe_megakernel_backend == "mok":
+                if self.moe_router_dtype == "fp64":
+                    raise ValueError(
+                        "MOK does not support moe_router_dtype='fp64'; use 'fp32' instead"
+                    )
+                if self.use_transformer_engine_op_fuser:
+                    raise ValueError("MOK requires use_transformer_engine_op_fuser=False")
             # TODO: Add a materialized-wgrad adapter for non-fused accumulation.
             if not self.gradient_accumulation_fusion:
                 raise ValueError("MOK currently requires gradient_accumulation_fusion=True")
@@ -4127,7 +4130,11 @@ class TransformerConfig(ModelParallelConfig):
                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
                     "the megakernel never runs the native dispatch path"
                 )
-            if self.gtp_weight_remat_size != 1 or self.expert_gtp_weight_remat_size != 1:
+            if self.expert_gtp_weight_remat_size != 1 or (
+                self.moe_megakernel_backend == "mok" and self.gtp_weight_remat_size != 1
+            ):
+                # CGG reads only the routed experts' weights; its shared expert runs natively in
+                # MoELayer, so dense GTP (which shards that shared expert) is allowed.
                 raise ValueError(
                     "MOK does not support GTP weight rematerialization; the megakernel "
                     "bypasses native expert weight-gather hooks"
@@ -4157,8 +4164,18 @@ class TransformerConfig(ModelParallelConfig):
                     "MOK does not support log_moe_overload_factor because it bypasses the "
                     "native token-dispatcher accounting path"
                 )
-            if not self.gated_linear_unit or self.activation_func not in (F.silu, situlu):
+            if self.moe_megakernel_backend == "mok" and (
+                not self.gated_linear_unit or self.activation_func not in (F.silu, situlu)
+            ):
                 raise ValueError("MOK requires SwiGLU or SiTU-GLU")
+            if self.moe_megakernel_backend == "cgg" and (
+                not self.gated_linear_unit or self.activation_func != F.silu
+            ):
+                raise ValueError("The CGG quick hook requires SwiGLU")
+        if self.moe_megakernel_backend == "cgg" and not (
+            self.fp8 is not None and self.fp8_recipe == Fp8Recipe.mxfp8 and self.fp8_param
+        ):
+            raise ValueError("The CGG quick hook requires MXFP8 routed experts with fp8_param=True")
 
         if isinstance(self.moe_router_load_balancing_type, list):
             assert isinstance(self.moe_aux_loss_coeff, list) and len(
@@ -5567,7 +5584,7 @@ class TransformerConfig(ModelParallelConfig):
                 "or dispatch. Use attention-only capture or unchunked MoE execution."
             )
 
-        if self.moe_megakernel_backend == "mok":
+        if self.moe_megakernel_backend in ("mok", "cgg"):
             if self.cuda_graph_impl in ("local", "transformer_engine"):
                 # Empty modules mean whole-layer capture here, not full_iteration.
                 # Per-layer replay needs per-microbatch ownership or recomputation

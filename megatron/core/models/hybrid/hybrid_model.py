@@ -650,6 +650,12 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
                 output_dtype=self.logit_dtype,
                 pg_collection=self.pg_collection,
             )
+            if self.output_layer.weight is not None:
+                # With MTP the main and MTP heads use this weight in one backward pass, so
+                # autograd adds the dummy weight gradients the linear returns once it has
+                # accumulated into main_grad: a [vocab, hidden] add whose result is discarded.
+                # ZeroTensor dummies make that add free.
+                self.output_layer.weight.zero_tensor_dummy_wgrad = True
 
         if self.pre_process or self.post_process or self.mtp_process:
             self.setup_embeddings_and_output_layer()

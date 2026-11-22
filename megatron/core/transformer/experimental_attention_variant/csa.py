@@ -18,12 +18,16 @@ from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel.mappings import (
+    _AsyncCollectiveHandle,
     async_gather_from_sequence_parallel_region,
+    async_reduce_scatter_along_first_dim,
+    dist_all_gather_func,
     gather_from_sequence_parallel_region,
 )
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
+    indexer_qpath_kernels,
     thd_layout_kernels,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.aligned_hca import (
@@ -2160,6 +2164,58 @@ class _OutputInverseRope:
         return torch.cat([content_part, rot_part], dim=-1)
 
 
+# ---------------------------------------------------------------------------
+# CP-D1 (DSV4_CPD1=1, default off): overlapped HCA compressed-KV all-gather.
+# ---------------------------------------------------------------------------
+
+
+_CPD1_LOGGED = False
+
+
+class _CPD1AttachDeferredReduceScatter(torch.autograd.Function):
+    """Autograd edge for the hoisted HCA all-gather; its backward reduce-scatter is deferred.
+
+    The all-gather itself was launched outside autograd by
+    :meth:`CompressedSparseAttention.cpd1_prelaunch_hca_kv_gather`. This node is created
+    where the default path gathers synchronously, so its backward runs at the same point
+    as the default gather's backward and launches the same reduce-scatter. It does not
+    wait: it attaches the collective to ``pending.rs_state`` and returns the (not yet
+    complete) output for ``local_edge``, whose backward
+    (:func:`defer_reduce_scatter_wait`) waits before the compressor backward reads it.
+    """
+
+    @staticmethod
+    def forward(ctx, local_edge, pending):
+        """Return the gathered rank-major tensor with ``local_edge`` as its autograd input."""
+        ctx.group = pending.cp_group
+        ctx.rs_state = pending.rs_state
+        return pending.gather.tensor
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Launch the reduce-scatter; the deferred edge waits for it."""
+        nvtx_range_push("dsv4_cpd1_hca_kv_reduce_scatter_launch")
+        handle = async_reduce_scatter_along_first_dim(grad_output, group=ctx.group)
+        nvtx_range_pop("dsv4_cpd1_hca_kv_reduce_scatter_launch")
+        ctx.rs_state.handle = handle
+        return handle.tensor, None
+
+
+@dataclass
+class _CPD1PendingHCAGather:
+    """Hoisted HCA compressor output and the in-flight compressed-KV all-gather."""
+
+    x: torch.Tensor
+    boundary_hidden: torch.Tensor
+    cp_group: object
+    cu_seqlens_compressed: torch.Tensor
+    seq_to_rank_row: torch.Tensor
+    compressed_kv_local: torch.Tensor
+    gather: _AsyncCollectiveHandle
+    local_edge: Optional[torch.Tensor] = None
+    rs_state: object = None
+
+
 @dataclass
 class CompressedSparseAttentionSubmodules:
     """Submodule specs for CompressedSparseAttention."""
@@ -3470,6 +3526,145 @@ class CompressedSparseAttention(MegatronModule):
         output = output.unsqueeze(1)
         return output, indexer_loss
 
+    def cpd1_prelaunch_hca_kv_gather(
+        self,
+        x: torch.Tensor,
+        boundary_hidden: torch.Tensor,
+        packed_seq_params: PackedSeqParams,
+        cp_group,
+    ) -> bool:
+        """CP-D1 (DSV4_CPD1=1): run the HCA compressor and launch its CP all-gather early.
+
+        Called by the attention module right after the Q down-projection, before the rest
+        of the Q/KV path, with the same ``x`` (the boundary exchange's returned hidden
+        alias) and ``boundary_hidden`` that :meth:`_forward_thd_cp` later receives.
+        Applies only to compressed layers without an indexer (HCA); CSA layers already
+        overlap their gathers. The compressor, its input preparation and both
+        collectives are the same kernels as the default path; only their position moves:
+
+        * forward: the all-gather is in flight across the Q/KV path and is waited where
+          the default path gathers synchronously;
+        * backward: the reduce-scatter is launched where the default gather's backward
+          runs (:class:`_CPD1AttachDeferredReduceScatter`) and waited by a deferred edge
+          on the local compressed KV. Autograd runs newer ready nodes first, so the Q/KV
+          nodes created after this call (the ``mla_up_proj`` checkpoint with the KV
+          projection, Q layernorm, Q-up) run their backward while the RS is in flight.
+
+        Placement after Q-down keeps the default path's accumulation order into the
+        hidden-state gradient. The default order is compressor, KV, then Q-down. Here
+        the compressor nodes are newer than Q-down and older than the KV squeeze, so
+        the order is KV, compressor, then Q-down: the first two sum exactly the same
+        either way (bf16 addition is commutative), and Q-down is added last in both.
+
+        Returns whether a gather was launched. The pending state is consumed (and
+        cleared) by the next :meth:`_forward_thd_cp` call with the same ``x``.
+        """
+        self._cpd1_pending = None
+        ratio = self.compress_ratio
+        if self.compressor is None or ratio <= 1 or self.indexer is not None:
+            return False
+        if cp_group is None or cp_group.size() <= 1 or boundary_hidden is None:
+            return False
+        cp_size = cp_group.size()
+        cp_rank = cp_group.rank()
+        l_local = x.shape[0]
+        cu_seqlens = (
+            packed_seq_params.cu_seqlens_q_padded
+            if packed_seq_params.cu_seqlens_q_padded is not None
+            else packed_seq_params.cu_seqlens_q
+        )
+        max_seqlen_q = int(packed_seq_params.max_seqlen_q)
+        global_start = cp_rank * l_local
+        nvtx_range_push("dsv4_cpd1_hca_kv_compressor")
+        # Same row maps, optional single-projection compaction and compressor call as the
+        # default HCA path in _forward_thd_cp (Steps 3 and 5).
+        compressor_layout = thd_layout_kernels.build_cp_compressor_layout(
+            cu_seqlens, global_start, l_local, cp_size, ratio
+        )
+        cu_seqlens_compressed = compressor_layout.cu_seqlens_compressed
+        seq_to_rank_row = compressor_layout.seq_to_rank_row
+        hidden_compact = None
+        if self.compressor._cp_requires_single_projection():
+            hidden_compact, *_ = cp_utils.prepare_cp_compressor_input(
+                x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio
+            )
+        compressed_kv_local, _ = self.compressor._forward_thd_cp(
+            x,
+            boundary_hidden,
+            cu_seqlens,
+            compressor_layout,
+            max_seqlen_q=max_seqlen_q,
+            pre_compacted_hidden=hidden_compact,
+        )
+        nvtx_range_pop("dsv4_cpd1_hca_kv_compressor")
+        compressed_kv_local = compressed_kv_local.squeeze(1)
+        # Same NCCL all-gather as gather_from_sequence_parallel_region, launched on the
+        # data only; the autograd edge is attached where the default path gathers.
+        nvtx_range_push("dsv4_cpd1_hca_kv_all_gather_launch")
+        gather = _AsyncCollectiveHandle()
+        dim_size = list(compressed_kv_local.size())
+        dim_size[0] *= cp_size
+        gather.tensor = torch.empty(
+            dim_size, dtype=compressed_kv_local.dtype, device=compressed_kv_local.device
+        )
+        gather._input_buffer = compressed_kv_local.detach().contiguous()
+        gather.work = dist_all_gather_func(
+            gather.tensor, gather._input_buffer, group=cp_group, async_op=True
+        )
+        nvtx_range_pop("dsv4_cpd1_hca_kv_all_gather_launch")
+        self._cpd1_pending = _CPD1PendingHCAGather(
+            x=x,
+            boundary_hidden=boundary_hidden,
+            cp_group=cp_group,
+            cu_seqlens_compressed=cu_seqlens_compressed,
+            seq_to_rank_row=seq_to_rank_row,
+            compressed_kv_local=compressed_kv_local,
+            gather=gather,
+        )
+        self.cpd1_arm_reduce_scatter_wait()
+        global _CPD1_LOGGED
+        if not _CPD1_LOGGED:
+            _CPD1_LOGGED = True
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            print(
+                f"[DSV4_CPD1] rank {rank}: hoisted HCA compressed-KV all-gather launched "
+                f"(cp_size={cp_size}, local_rows={compressed_kv_local.shape[0]})",
+                flush=True,
+            )
+        return True
+
+    def cpd1_arm_reduce_scatter_wait(self) -> None:
+        """Create the deferred reduce-scatter wait edge of a pending CP-D1 gather.
+
+        Its backward waits for the reduce-scatter that
+        :class:`_CPD1AttachDeferredReduceScatter` launches. Created right after the
+        compressor, it is older than the rest of the Q/KV path, whose backward therefore
+        runs first. A no-op when nothing is pending or the edge already exists.
+        """
+        pending = getattr(self, "_cpd1_pending", None)
+        if pending is None or pending.local_edge is not None:
+            return
+        pending.local_edge, pending.rs_state = defer_reduce_scatter_wait(
+            pending.compressed_kv_local, "dsv4_cpd1_hca_kv_reduce_scatter_consumer_wait"
+        )
+
+    def _cpd1_take_pending(self, x, boundary_hidden, cp_group):
+        """Pop the CP-D1 pending gather if it was launched for exactly these inputs."""
+        pending = getattr(self, "_cpd1_pending", None)
+        if pending is None:
+            return None
+        self._cpd1_pending = None
+        if (
+            pending.x is not x
+            or pending.boundary_hidden is not boundary_hidden
+            or pending.cp_group is not cp_group
+        ):
+            raise RuntimeError(
+                "DSV4_CPD1: the hoisted HCA all-gather was launched for different inputs "
+                "than this core-attention call"
+            )
+        return pending
+
     def _forward_thd_cp(
         self,
         query: torch.Tensor,
@@ -3545,7 +3740,19 @@ class CompressedSparseAttention(MegatronModule):
         indexer_k_rs_state = None
         local_compressed_kv_grad_edge = None
         compressed_kv_rs_state = None
-        if self.compressor is not None and ratio > 1:
+        cpd1_pending = self._cpd1_take_pending(x, boundary_hidden, cp_group)
+        if cpd1_pending is not None:
+            # ---- CP-D1: compressor already ran; wait for the hoisted HCA gather ----
+            cu_seqlens_compressed = cpd1_pending.cu_seqlens_compressed
+            seq_to_rank_row = cpd1_pending.seq_to_rank_row
+            nvtx_range_push("dsv4_cpd1_hca_kv_all_gather_wait")
+            cpd1_pending.gather.wait()
+            nvtx_range_pop("dsv4_cpd1_hca_kv_all_gather_wait")
+            compressed_kv_rank_major = _CPD1AttachDeferredReduceScatter.apply(
+                cpd1_pending.local_edge, cpd1_pending
+            )
+            del cpd1_pending
+        elif self.compressor is not None and ratio > 1:
             # ---- Step 3: build shared fixed-capacity compressor row maps ------
             # Keep high-dimensional hidden states in their original storage.
             # Both compressors project first, then compact their narrow KV/gate
@@ -3679,19 +3886,34 @@ class CompressedSparseAttention(MegatronModule):
                     q_indexer_cp = q_indexer_cp.reshape(
                         l_local, indexer.index_n_heads, indexer.index_head_dim
                     )
+                    q_nope_dim = indexer.index_head_dim - indexer.qk_pos_emb_head_dim
                     if self.config.apply_rope_fusion:
                         rotary_pos_cos, rotary_pos_sin = indexer.rotary_pos_emb.get_cached_cos_sin(
                             max_seqlen_q, dtype=q_indexer_cp.dtype, packed_seq=True, mscale=1.0
                         )
-                        q_indexer_cp = cp_utils.apply_thd_cp_local_rope_fused(
-                            q_indexer_cp,
-                            rotary_pos_cos,
-                            rotary_pos_sin,
-                            indexer.index_head_dim - indexer.qk_pos_emb_head_dim,
-                            indexer.qk_pos_emb_head_dim,
-                            cu_seqlens,
-                            global_start,
-                        )
+                        if indexer_qpath_kernels.thd_cp_local_rope_hadamard_supported(
+                            q_indexer_cp, q_nope_dim, indexer.qk_pos_emb_head_dim
+                        ):
+                            # RoPE and the Hadamard rotation in one pass each way,
+                            # bitwise equal to the two kernels below.
+                            q_indexer_cp = indexer_qpath_kernels.thd_cp_local_rope_hadamard(
+                                q_indexer_cp,
+                                rotary_pos_cos,
+                                rotary_pos_sin,
+                                cu_seqlens,
+                                global_start,
+                            )
+                        else:
+                            q_indexer_cp = cp_utils.apply_thd_cp_local_rope_fused(
+                                q_indexer_cp,
+                                rotary_pos_cos,
+                                rotary_pos_sin,
+                                q_nope_dim,
+                                indexer.qk_pos_emb_head_dim,
+                                cu_seqlens,
+                                global_start,
+                            )
+                            q_indexer_cp = rotate_activation(q_indexer_cp)
                     else:
                         rope_result = indexer.rotary_pos_emb(max_seqlen_q, packed_seq=True)
                         rotary_pos_emb = (
@@ -3700,13 +3922,13 @@ class CompressedSparseAttention(MegatronModule):
                         q_indexer_cp = cp_utils.apply_thd_cp_local_rope_unfused(
                             q_indexer_cp,
                             rotary_pos_emb,
-                            indexer.index_head_dim - indexer.qk_pos_emb_head_dim,
+                            q_nope_dim,
                             indexer.qk_pos_emb_head_dim,
                             cu_seqlens,
                             global_start,
                             self.config,
                         )
-                    q_indexer_cp = rotate_activation(q_indexer_cp)
+                        q_indexer_cp = rotate_activation(q_indexer_cp)
                 weights_indexer_cp, _ = indexer.linear_weights_proj(indexer_x)
                 weights_indexer_cp = weights_indexer_cp.squeeze(1) * (indexer.index_n_heads**-0.5)
                 nvtx_range_pop("dsv4_cp_indexer_q_weights")
@@ -3756,14 +3978,19 @@ class CompressedSparseAttention(MegatronModule):
                 nvtx_range_pop("dsv4_cp_indexer_k_all_gather_wait")
 
                 # Indexer top-k consumes sequence-major K rows. Capacity-tail
-                # map entries are unused by cu_seqlens_compressed.
+                # map entries are unused by cu_seqlens_compressed. The fused
+                # contiguous top-k gathers its compact K straight from the
+                # rank-major buffer, so the sequence-major copy is only made for
+                # the paths that read it.
                 nvtx_range_push("dsv4_cp_indexer_topk")
-                k_indexer_seq_major = torch.index_select(
-                    k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
-                )
+                k_indexer_seq_major = None
+                seq_major_k_rows = seq_to_rank_row.shape[0]
                 # Each top-k entry is still a logical compressed id within that
                 # query's sequence (on both the balanced and the reference path).
                 if use_balance:
+                    k_indexer_seq_major = torch.index_select(
+                        k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
+                    )
                     # Load-balanced CP indexer: process a head chunk + tail chunk per rank so each
                     # rank does ~constant work, then combine the top-k back to contiguous order (a
                     # drop-in for compute_cp_indexer_topk, same contiguous layout downstream).
@@ -3820,31 +4047,31 @@ class CompressedSparseAttention(MegatronModule):
                     ):
                         ref_use_fused = False
                     indexer_layout = cp_utils.build_cp_indexer_layout(
-                        cu_seqlens,
-                        cu_seqlens_compressed,
-                        global_start,
-                        l_local,
-                        k_indexer_seq_major.shape[0],
+                        cu_seqlens, cu_seqlens_compressed, global_start, l_local, seq_major_k_rows
                     )
                     topk_indexer_layout = indexer_layout
-                    k_indexer_for_topk = k_indexer_seq_major
                     if ref_use_fused:
                         topk_indexer_layout, source_row_map = (
                             cp_utils.build_cp_compact_indexer_layout(
-                                indexer_layout,
-                                cu_seqlens_compressed,
-                                k_indexer_seq_major.shape[0],
-                                ratio,
+                                indexer_layout, cu_seqlens_compressed, seq_major_k_rows, ratio
                             )
                         )
-                        k_indexer_for_topk = cp_utils.pack_cp_compact_indexer_k(
-                            k_indexer_seq_major, source_row_map
+                        k_indexer_for_topk = cp_utils.pack_cp_compact_indexer_k_from_rank_major(
+                            k_indexer_rank_major, seq_to_rank_row, source_row_map
                         )
+                    else:
+                        k_indexer_seq_major = torch.index_select(
+                            k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
+                        )
+                        k_indexer_for_topk = k_indexer_seq_major
                     return_indexer_softmax = (
                         ref_use_fused
                         and training_with_grad
                         and sparse_indexer_loss
                         and indexer_loss_coeff > 0
+                    )
+                    topk_max_seqlen_q, topk_max_seqlen_kv = cp_utils.cp_indexer_topk_max_seqlens(
+                        max_seqlen_q, l_local, ratio
                     )
                     compact_workspace = None
                     if ref_use_fused:
@@ -3855,8 +4082,8 @@ class CompressedSparseAttention(MegatronModule):
                             ratio=ratio,
                             cu_seqlens_q=topk_indexer_layout[0],
                             cu_seqlens_k=topk_indexer_layout[1],
-                            max_seqlen_q=max_seqlen_q,
-                            max_seqlen_k=max_seqlen_q // ratio + 2,
+                            max_seqlen_q=topk_max_seqlen_q,
+                            max_seqlen_k=topk_max_seqlen_kv + 2,
                             q_causal_offsets=topk_indexer_layout[2],
                             return_softmax=return_indexer_softmax,
                         )
@@ -3874,7 +4101,8 @@ class CompressedSparseAttention(MegatronModule):
                             ratio,
                             indexer.index_topk,
                             indexer.softmax_scale,
-                            max_seqlen_q=max_seqlen_q,
+                            max_seqlen_q=topk_max_seqlen_q,
+                            max_seqlen_kv=topk_max_seqlen_kv,
                             use_fused=ref_use_fused,
                             deterministic=self.config.deterministic_mode,
                             precision=self.config.dsa_indexer_precision,
@@ -3961,6 +4189,10 @@ class CompressedSparseAttention(MegatronModule):
             compressed_kv_for_loss = compressed_kv_rank_major
             if not sparse_indexer_loss:
                 k_indexer_for_loss = k_indexer_seq_major
+                if k_indexer_for_loss is None:
+                    k_indexer_for_loss = torch.index_select(
+                        k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
+                    )
                 compressed_kv_for_loss = torch.index_select(
                     compressed_kv_rank_major, 0, seq_to_rank_row.clamp_min(0)
                 )
@@ -3996,6 +4228,10 @@ class CompressedSparseAttention(MegatronModule):
                 indexer_layout,
                 q_padding_mask,
             )
+            # The fused Function masks the padded rows of indexer_topk_rank_major and
+            # compact_indexer_predict in place with a Triton kernel, which autograd's
+            # version counter does not see. Both are this call's own intermediates: do
+            # not save them for backward or read them after this call.
             if overlap_cp_backward:
                 output, indexer_loss = FusedCSAIndexerSparseAttnFromTopkFunc.apply(
                     *indexer_loss_args,

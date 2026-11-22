@@ -7,15 +7,24 @@ retained compaction kernel; ``csa.py`` calls final-index lowering directly.
 """
 
 import math
+import os
 from typing import Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
+try:
+    import triton
+    import triton.language as tl
+
+    HAVE_TRITON = True
+except ImportError:
+    HAVE_TRITON = False
+
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 
-from . import thd_layout_kernels
+from . import thd_indexer_kernels, thd_layout_kernels
 from .fused_sparse_attention import (
     FUSED_INDEXER_MAX_SAFE_ROWS,
     THDCompactIndexerWorkspace,
@@ -127,26 +136,148 @@ def apply_thd_cp_local_rope_unfused(
 
 
 # =============================================================================
+# Row Concatenation
+# =============================================================================
+
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _cat_rows_kernel(HEAD, TAIL, OUT, head_numel, total_numel, BLOCK: tl.constexpr):
+        """Flat ``OUT = [HEAD, TAIL]``: each program writes one BLOCK of the output."""
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        in_head = offsets < head_numel
+        head = tl.load(HEAD + offsets, mask=in_head)
+        tail = tl.load(TAIL + (offsets - head_numel), mask=(~in_head) & (offsets < total_numel))
+        tl.store(OUT + offsets, tl.where(in_head, head, tail), mask=offsets < total_numel)
+
+
+class _CatRows(torch.autograd.Function):
+    """``torch.cat([head, tail])`` along dim 0 as one flat copy kernel.
+
+    PyTorch's batched cat kernel copies a [4224, 7168] BF16 boundary + local hidden-state
+    pair well below copy bandwidth. The backward is cat's: views of the output gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, head: torch.Tensor, tail: torch.Tensor):
+        ctx.head_rows = head.shape[0]
+        out = torch.empty(
+            (head.shape[0] + tail.shape[0],) + tuple(tail.shape[1:]),
+            dtype=tail.dtype,
+            device=tail.device,
+        )
+        if HAVE_TRITON and out.is_cuda and out.numel() > 0:
+            block = 8192
+            _cat_rows_kernel[(triton.cdiv(out.numel(), block),)](
+                head.contiguous(),
+                tail.contiguous(),
+                out,
+                head.numel(),
+                out.numel(),
+                BLOCK=block,
+                num_warps=8,
+            )
+        else:
+            out[: head.shape[0]].copy_(head)
+            out[head.shape[0] :].copy_(tail)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        return grad[: ctx.head_rows], grad[ctx.head_rows :]
+
+
+def cat_rows(head: torch.Tensor, tail: torch.Tensor) -> torch.Tensor:
+    """``torch.cat([head, tail], dim=0)`` for same-dtype tensors with equal trailing shapes."""
+    assert head.dtype == tail.dtype and head.shape[1:] == tail.shape[1:]
+    return _CatRows.apply(head, tail)
+
+
+# =============================================================================
 # Boundary Hidden Exchange
 # =============================================================================
 
 
+_CPSYM_P2P_LOGGED = set()
+
+
+def _cpsym_p2p_log_once(tag: str, msg: str) -> None:
+    """Print ``msg`` once per process for ``tag`` (CP-SYM P2P proof-of-use / fallback line)."""
+    if tag in _CPSYM_P2P_LOGGED:
+        return
+    _CPSYM_P2P_LOGGED.add(tag)
+    rank = dist.get_rank() if dist.is_initialized() else os.environ.get("RANK", "?")
+    print(f"[DSV4_CPSYM_P2P] rank {rank}: {msg}", flush=True)
+
+
+def _cpsym_p2p_on(tensor: torch.Tensor, d_window: int, cp_group) -> bool:
+    """DSV4_CPSYM boundary exchange gate; the same answer on every CP rank (shape-only)."""
+    if os.environ.get("DSV4_CPSYM", "0") != "1" and os.environ.get("DSV4_CPSYM_P2P") is None:
+        return False
+    from megatron.core.fusions import dsv4_symm_comm
+
+    if not dsv4_symm_comm.p2p_enabled():
+        return False
+    row_bytes = tensor[0].numel() * tensor.element_size()
+    eligible = dsv4_symm_comm.p2p_eligible(d_window * row_bytes, cp_group)
+    if not eligible:
+        _cpsym_p2p_log_once(
+            "fallback",
+            f"symmetric-memory boundary push NOT eligible, NCCL send/recv fallback "
+            f"(cp_size={cp_group.size()}, bytes={d_window * row_bytes})",
+        )
+    return eligible
+
+
 class _LeftBoundaryExchange(torch.autograd.Function):
-    """Exchange fixed left-boundary windows and scatter gradients back to senders."""
+    """Exchange fixed left-boundary windows and scatter gradients back to senders.
+
+    With ``return_local=True`` the local rows are also returned (as an alias), and every other
+    consumer of them should use that output. The backward then adds the gradient of this
+    rank's tail rows, received from the next rank, into the gradient of the local rows in
+    place, instead of returning a full-size gradient that is zero outside the tail rows for
+    autograd to add to the others.
+    """
 
     @staticmethod
-    def forward(ctx, tensor: torch.Tensor, d_window: int, cp_group: torch.distributed.ProcessGroup):
+    def forward(
+        ctx,
+        tensor: torch.Tensor,
+        d_window: int,
+        cp_group: torch.distributed.ProcessGroup,
+        return_local: bool = False,
+    ):
         """Receive fixed left-boundary hidden rows needed by this CP rank."""
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
         ctx.cp_group = cp_group
         ctx.d_window = d_window
         ctx.input_shape = tensor.shape
+        ctx.input_dtype = tensor.dtype
+        ctx.return_local = return_local
+        ctx.set_materialize_grads(False)
         if tensor.shape[0] < d_window:
             raise RuntimeError(
                 "DSv4 CP boundary exchange requires local rows >= D_window: "
                 f"local_rows={tensor.shape[0]}, D_window={d_window}."
             )
+        # CP-SYM (opt-in, DSV4_CPSYM=1 / DSV4_CPSYM_P2P=1): one symmetric-memory push kernel
+        # instead of the NCCL send/recv pair; same rows, so the result is bitwise identical.
+        ctx.cpsym = _cpsym_p2p_on(tensor, d_window, cp_group)
+        if ctx.cpsym:
+            from megatron.core.fusions import dsv4_symm_comm
+
+            boundary = dsv4_symm_comm.boundary_forward(tensor, d_window, cp_group)
+            _cpsym_p2p_log_once(
+                "ran",
+                f"symmetric-memory CP boundary push ran instead of NCCL send/recv "
+                f"(cp_size={cp_size}, cp_rank={cp_rank}, d_window={d_window}, "
+                f"row_shape={tuple(tensor.shape[1:])}, dtype={tensor.dtype})",
+            )
+            if return_local:
+                return boundary, tensor
+            return boundary
         boundary = tensor.new_zeros((d_window,) + tuple(tensor.shape[1:]))
 
         ops = []
@@ -165,37 +296,63 @@ class _LeftBoundaryExchange(torch.autograd.Function):
             )
         for req in dist.batch_isend_irecv(ops):
             req.wait()
+        if return_local:
+            return boundary, tensor
         return boundary
 
     @staticmethod
-    def backward(ctx, grad_boundary: torch.Tensor):
+    def backward(ctx, grad_boundary: torch.Tensor, grad_local: Optional[torch.Tensor] = None):
         """Send boundary gradients back to ranks that own those hidden rows."""
         cp_group = ctx.cp_group
         cp_size = cp_group.size()
         cp_rank = cp_group.rank()
         d_window = ctx.d_window
-        grad_input = grad_boundary.new_zeros(ctx.input_shape)
+        if grad_boundary is None:
+            grad_boundary = torch.zeros(
+                (d_window,) + tuple(ctx.input_shape[1:]),
+                dtype=ctx.input_dtype,
+                device=torch.cuda.current_device(),
+            )
 
-        ops = []
-        if cp_rank > 0:
-            send_grad = grad_boundary.contiguous()
-            ops.append(
-                dist.P2POp(
-                    dist.isend, send_grad, dist.get_global_rank(cp_group, cp_rank - 1), cp_group
+        if getattr(ctx, "cpsym", False):
+            from megatron.core.fusions import dsv4_symm_comm
+
+            recv_grad = dsv4_symm_comm.boundary_backward(grad_boundary, cp_group)
+        else:
+            ops = []
+            if cp_rank > 0:
+                send_grad = grad_boundary.contiguous()
+                ops.append(
+                    dist.P2POp(
+                        dist.isend,
+                        send_grad,
+                        dist.get_global_rank(cp_group, cp_rank - 1),
+                        cp_group,
+                    )
                 )
-            )
-        if cp_rank + 1 < cp_size:
-            recv_grad = grad_boundary.new_empty(grad_boundary.shape)
-            ops.append(
-                dist.P2POp(
-                    dist.irecv, recv_grad, dist.get_global_rank(cp_group, cp_rank + 1), cp_group
+            if cp_rank + 1 < cp_size:
+                recv_grad = grad_boundary.new_empty(grad_boundary.shape)
+                ops.append(
+                    dist.P2POp(
+                        dist.irecv,
+                        recv_grad,
+                        dist.get_global_rank(cp_group, cp_rank + 1),
+                        cp_group,
+                    )
                 )
-            )
-        for req in dist.batch_isend_irecv(ops):
-            req.wait()
+            for req in dist.batch_isend_irecv(ops):
+                req.wait()
+        if ctx.return_local and grad_local is not None:
+            # grad_local is the summed gradient of the local rows' other consumers; only the
+            # tail rows, which the next rank read, get more.
+            grad_input = grad_local.contiguous()
+            if cp_rank + 1 < cp_size:
+                grad_input[-d_window:] += recv_grad
+            return grad_input, None, None, None
+        grad_input = grad_boundary.new_zeros(ctx.input_shape)
         if cp_rank + 1 < cp_size:
             grad_input[-d_window:] = recv_grad
-        return grad_input, None, None
+        return grad_input, None, None, None
 
 
 def exchange_cp_boundary_hidden(
@@ -203,13 +360,25 @@ def exchange_cp_boundary_hidden(
     compress_ratio: int,
     csa_window_size: int,
     cp_group: torch.distributed.ProcessGroup,
-) -> torch.Tensor:
-    """Exchange hidden-state rows immediately left of this rank's token block."""
+    return_local: bool = False,
+):
+    """Exchange hidden-state rows immediately left of this rank's token block.
+
+    With ``return_local=True``, returns ``(boundary_hidden, hidden_states)``: the second is
+    an alias of ``hidden_states`` that every later consumer should use, so that the boundary
+    gradient is added only into the tail rows of their summed gradient.
+    """
     d_comp = 8 if compress_ratio == 4 else compress_ratio if compress_ratio > 1 else 0
     d_window = max(int(csa_window_size), d_comp)
     hidden_flat = hidden_states.view(hidden_states.shape[0], -1)
+    boundary_shape = (d_window,) + tuple(hidden_states.shape[1:])
+    if return_local:
+        boundary_hidden, local_flat = _LeftBoundaryExchange.apply(
+            hidden_flat, d_window, cp_group, True
+        )
+        return boundary_hidden.reshape(boundary_shape), local_flat.view(hidden_states.shape)
     boundary_hidden = _LeftBoundaryExchange.apply(hidden_flat, d_window, cp_group)
-    return boundary_hidden.reshape((d_window,) + tuple(hidden_states.shape[1:]))
+    return boundary_hidden.reshape(boundary_shape)
 
 
 # =============================================================================
@@ -339,6 +508,36 @@ def pack_cp_compact_indexer_k(
 ) -> torch.Tensor:
     """Insert zero-valued, causally invisible K rows for compact THD."""
     return pack_thd_compact_k(k_indexer_seq_major, source_row_map)
+
+
+def pack_cp_compact_indexer_k_from_rank_major(
+    k_indexer_rank_major: torch.Tensor, seq_to_rank_row: torch.Tensor, source_row_map: torch.Tensor
+) -> torch.Tensor:
+    """Compact-THD indexer K gathered in one pass from the rank-major all-gather buffer.
+
+    Bitwise equal to packing the sequence-major rows
+    ``k_indexer_rank_major[seq_to_rank_row.clamp_min(0)]`` with
+    :func:`pack_cp_compact_indexer_k`, without materializing them.
+    """
+    packed = thd_indexer_kernels.pack_compact_k_from_rank_major(
+        k_indexer_rank_major, seq_to_rank_row, source_row_map
+    )
+    if packed is not None:
+        return packed
+    k_indexer_seq_major = torch.index_select(k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0))
+    return pack_cp_compact_indexer_k(k_indexer_seq_major, source_row_map)
+
+
+def cp_indexer_topk_max_seqlens(max_seqlen_q: int, local_rows: int, ratio: int) -> Tuple[int, int]:
+    """Return ``(max_seqlen_q, max_seqlen_kv)`` for the contiguous CP indexer top-k.
+
+    The packed indexer Q holds only this rank's ``local_rows``, so no Q segment
+    is longer. The compact score kernel sizes its persistent grid from the Q
+    bound, so the global maximum would schedule mostly empty m tiles. K keeps
+    each sequence's full compressed segment, so its bound stays global. The
+    balanced path splits the two bounds the same way.
+    """
+    return min(int(max_seqlen_q), int(local_rows)), int(max_seqlen_q) // int(ratio)
 
 
 # Verified fused-kernel row-limit defect: see FUSED_INDEXER_MAX_SAFE_ROWS in
@@ -534,6 +733,8 @@ def compute_cp_indexer_topk(
         precision=precision,
         deterministic=deterministic,
         return_softmax=return_softmax,
+        # Only the indices and softmax are used below; skip the valid-count glue.
+        return_topk_length=False,
     )
     compact_predict = None
     if return_softmax:

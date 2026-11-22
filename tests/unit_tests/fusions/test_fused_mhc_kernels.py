@@ -30,6 +30,17 @@ _require_cutile = pytest.mark.skipif(
 _require_triton = pytest.mark.skipif(not is_triton_available(), reason="Triton not installed")
 
 
+def _is_rubin() -> bool:
+    from megatron.core.fusions.fused_mhc_kernels import _rubin_mhc_kernels_enabled
+
+    return _rubin_mhc_kernels_enabled()
+
+
+_require_rubin = pytest.mark.skipif(
+    not _is_rubin(), reason="the split-M and Triton projection kernels are used on Rubin only"
+)
+
+
 @pytest.fixture(autouse=True)
 def _skip_without_cuda():
     if not torch.cuda.is_available():
@@ -1800,13 +1811,21 @@ class TestExplicitBackendDispatch:
             seen.append(("backward", backend))
             return False
 
+        def get_triton_backward(backend, device=None):
+            # The Rubin-only Triton backward also follows the policy; decline it here so the
+            # dispatch falls through to the cuTile/native selection below.
+            seen.append(("triton backward", backend))
+            return None
+
         monkeypatch.setattr(fused_mod, "is_triton_available", lambda: True)
         monkeypatch.setattr(fused_mod, "_get_triton_h_aggregate_fwd", get_triton_forward)
+        monkeypatch.setattr(fused_mod, "_get_triton_h_aggregate_bwd", get_triton_backward)
         monkeypatch.setattr(fused_mod, "_backend_uses_cutile", use_cutile)
 
         x = _rand(2, 2, 2, 8).requires_grad_(True)
         h_pre = _rand(2, 2, 2).requires_grad_(True)
         fused_mod.fused_h_aggregate(x, h_pre, backend="triton").sum().backward()
+        assert ("triton backward", "triton") in seen
 
         assert ("forward", "triton") in seen
         assert ("backward", "triton") in seen
@@ -1830,6 +1849,9 @@ class TestExplicitBackendDispatch:
         monkeypatch.setattr(fused_mod, "is_cutile_available", lambda: True)
         monkeypatch.setattr(fused_mod, "_get_triton_h_aggregate_fwd", get_triton_forward)
         monkeypatch.setattr(fused_mod, "_cutile_h_aggregate_bwd", cutile_backward, raising=False)
+        # Off Rubin there is no Triton h_aggregate backward; on Rubin, auto selects it
+        # (_rubin_mhc_kernels_enabled). Pin the off-Rubin selection here.
+        monkeypatch.setattr(fused_mod, "_rubin_mhc_kernels_enabled", lambda device=None: False)
 
         x = _rand(2, 2, 2, 8).requires_grad_(True)
         h_pre = _rand(2, 2, 2).requires_grad_(True)
@@ -1867,3 +1889,179 @@ class TestExplicitBackendDispatch:
 
         assert seen == [("forward", "triton"), ("backward", "triton")]
         assert all(tensor.grad is not None for tensor in (h_res, residual, h_post, x, bias))
+# ============================================================================
+# Triton h_aggregate backward, Triton proj_rms projection, split-M grad_x / grad_weight
+# ============================================================================
+
+
+def _rel(a: Tensor, r: Tensor) -> float:
+    a, r = a.double().flatten(), r.double().flatten()
+    return ((a - r).norm() / r.norm()).item()
+
+
+class TestTritonHAggregateBackward:
+    """Triton h_aggregate backward against the torch fallback, with and without an accumulator."""
+
+    @_require_triton
+    @pytest.mark.parametrize("tokens,n,C", [(512, 4, 7168), (37, 4, 1024), (64, 3, 1536)])
+    def test_matches_torch_and_accumulates(self, tokens, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import (
+            _torch_h_aggregate_bwd,
+            _triton_h_aggregate_bwd,
+        )
+
+        _info()
+        x = torch.randn(1, tokens, n, C, device=DEVICE).to(DTYPE)
+        h_pre = (torch.rand(1, tokens, n, device=DEVICE) + 0.5).to(DTYPE)
+        go = torch.randn(1, tokens, C, device=DEVICE).to(DTYPE)
+        acc = torch.randn(1, tokens, n, C, device=DEVICE).to(DTYPE)
+        ref_gh = (go.double().unsqueeze(2) * x.double()).sum(-1)
+
+        t_gx, t_gh = _torch_h_aggregate_bwd(go, x, h_pre)
+        g_gx, g_gh = _triton_h_aggregate_bwd(go, x, h_pre)
+        # grad_x is a pure elementwise product — bit-identical to the torch fallback.
+        assert torch.equal(g_gx, t_gx)
+        assert _rel(g_gh, ref_gh) <= _rel(t_gh, ref_gh) * 1.1
+
+        acc_in = acc.clone()
+        a_gx, a_gh = _triton_h_aggregate_bwd(go, x, h_pre, acc=acc_in)
+        assert a_gx.data_ptr() == acc_in.data_ptr()
+        # A bf16 x bf16 product is exact in fp32, so go * h + acc rounds once.
+        expected = (go.float().unsqueeze(2) * h_pre.float().unsqueeze(-1) + acc.float()).to(DTYPE)
+        assert torch.equal(a_gx, expected)
+        assert _rel(a_gh, ref_gh) <= _rel(t_gh, ref_gh) * 1.1
+
+
+class TestTritonProjRmsProjection:
+    """proj_rms_compute_h forward with the Triton split-K projection (bf16 hi/lo MMAs)."""
+
+    @_require_cutile
+    @_require_triton
+    @_require_rubin
+    @pytest.mark.parametrize("M,n,C", [(256, 4, 2048), (100, 4, 7168)])
+    def test_matches_fp64_reference(self, M, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+
+        _info()
+        K, N = n * C, n * n + 2 * n
+        x = torch.randn(M, K, device=DEVICE).to(DTYPE)
+        weight = (torch.rand(N, K, device=DEVICE) * 2 - 1) * math.sqrt(6.0 / (K + N))
+        alpha = [torch.ones(1, device=DEVICE) for _ in range(3)]
+        bias = torch.randn(N, device=DEVICE) * 0.1
+        outs = fused_proj_rms_compute_h(x, weight, *alpha, bias, n)
+        refs = _ref_proj_rms_compute_h(
+            x.double(), weight.double(), *[a.double() for a in alpha], bias.double(), n
+        )
+        for name, out, ref in zip(("h_pre", "h_post", "h_res", "r"), outs, refs):
+            # The tf32 projection of the cuTile kernel gives ~1e-4 on h_res; bf16 hi/lo ~1e-6.
+            assert _rel(out.view_as(ref), ref) < 2e-5, name
+
+
+class TestFusedGradXWeightSplit:
+    """compute_h + proj_rms backward through the split-M grad_x / grad_weight kernel."""
+
+    @_require_cutile
+    @_require_rubin
+    @pytest.mark.parametrize("M,n,C", [(256, 4, 2048), (300, 4, 7168)])
+    def test_grads_and_accumulator(self, M, n, C):
+        from megatron.core.fusions.fused_mhc_kernels import fused_proj_rms_compute_h
+        from megatron.core.transformer.hyper_connection import MHCGradAccumulator
+
+        _info()
+        K, N = n * C, n * n + 2 * n
+        x0 = torch.randn(M, K, device=DEVICE).to(DTYPE)
+        w0 = (torch.rand(N, K, device=DEVICE) * 2 - 1) * math.sqrt(6.0 / (K + N))
+        a0 = [torch.full((1,), v, device=DEVICE) for v in (0.5, 0.7, 0.9)]
+        b0 = torch.randn(N, device=DEVICE) * 0.1
+        gy = [torch.randn(M, k, device=DEVICE) for k in (n, n, n * n)]
+
+        def run(dtype, acc_init=None):
+            # bf16 activations with fp32 mapping parameters, as in compute_mappings; fp64 reference.
+            x = (x0.double() if dtype == torch.float64 else x0.clone()).requires_grad_(True)
+            w = w0.to(dtype).requires_grad_(True)
+            alphas = [a.to(dtype).requires_grad_(True) for a in a0]
+            bias = b0.to(dtype).requires_grad_(True)
+            accumulator = None
+            if acc_init is not None:
+                accumulator = MHCGradAccumulator()
+                accumulator.grad = acc_init.clone()
+            if dtype == torch.float64:
+                outs = _ref_proj_rms_compute_h(x, w, *alphas, bias, n)
+            else:
+                outs = fused_proj_rms_compute_h(
+                    x, w, *alphas, bias, n, grad_accumulator=accumulator
+                )
+            loss = sum((o.view_as(g) * g.to(dtype)).sum() for o, g in zip(outs[:3], gy))
+            loss.backward()
+            return x.grad, w.grad, accumulator
+
+        ref_gx, ref_gw, _ = run(torch.float64)
+        gx, gw, _ = run(torch.float32)
+        assert _rel(gx, ref_gx) < 1e-2
+        # bf16 hi/lo weight-gradient MMAs: ~3e-6 (tf32 gave ~2e-4).
+        assert _rel(gw, ref_gw) < 2e-5
+
+        acc = (torch.randn(M, K, device=DEVICE) * gx.float().abs().mean()).to(DTYPE)
+        gx_folded, gw_folded, accumulator = run(torch.float32, acc_init=acc)
+        assert gx_folded is None
+        folded = accumulator.take()
+        assert accumulator.grad is None and folded.shape == (M, K)
+        torch.testing.assert_close(
+            folded.float(),
+            gx.float() + acc.float(),
+            rtol=2**-7,
+            atol=2**-7 * acc.float().abs().max(),
+        )
+        assert torch.equal(gw_folded, gw)
+
+
+class TestRubinKernelGate:
+    """Off Rubin the cuTile kernels keep running and nothing folds into an accumulator."""
+
+    @_require_cutile
+    @_require_triton
+    def test_other_devices_keep_cutile_kernels(self, monkeypatch):
+        import megatron.core.fusions.fused_mhc_kernels as fused_mhc
+        from megatron.core.transformer.hyper_connection import MHCGradAccumulator
+
+        monkeypatch.delenv("MHC_DISABLE_INPUT_GRAD_ACCUMULATION", raising=False)
+        monkeypatch.setattr(fused_mhc, "_MHC_RUBIN_KERNEL_CAPABILITIES", frozenset())
+        assert fused_mhc._get_triton_h_aggregate_bwd() is None
+        assert not fused_mhc.fused_mhc_input_grad_accumulation_enabled()
+
+        _info()
+        M, n, C = 256, 4, 2048
+        K, N = n * C, n * n + 2 * n
+        x0 = torch.randn(M, K, device=DEVICE).to(DTYPE)
+        w0 = (torch.rand(N, K, device=DEVICE) * 2 - 1) * math.sqrt(6.0 / (K + N))
+        alphas = [torch.full((1,), v, device=DEVICE) for v in (0.5, 0.7, 0.9)]
+        bias = torch.randn(N, device=DEVICE) * 0.1
+        h0 = (torch.rand(1, M, n, device=DEVICE) + 0.5).to(DTYPE)
+        go = torch.randn(1, M, C, device=DEVICE).to(DTYPE)
+
+        accumulator = MHCGradAccumulator()
+        seed = torch.zeros(M, K, device=DEVICE, dtype=DTYPE)
+        accumulator.grad = seed
+        x = x0.clone().requires_grad_(True)
+        h_pre = h0.clone().requires_grad_(True)
+        outs = fused_mhc.fused_proj_rms_compute_h(
+            x, w0, *alphas, bias, n, grad_accumulator=accumulator
+        )
+        aggregated = fused_mhc.fused_h_aggregate(
+            x.view(1, M, n, C), h_pre, grad_accumulator=accumulator
+        )
+        loss = sum(o.float().sum() for o in outs[:3]) + (aggregated.float() * go.float()).sum()
+        loss.backward()
+        # Both backwards return x's gradient; the accumulator is left as it was.
+        assert accumulator.grad is seed and not seed.any()
+
+        x_ref = x0.double().requires_grad_(True)
+        h_ref = h0.double().requires_grad_(True)
+        outs_ref = _ref_proj_rms_compute_h(
+            x_ref, w0.double(), *[a.double() for a in alphas], bias.double(), n
+        )
+        agg_ref = (x_ref.view(1, M, n, C) * h_ref.unsqueeze(-1)).sum(2)
+        loss_ref = sum(o.sum() for o in outs_ref[:3]) + (agg_ref * go.double()).sum()
+        loss_ref.backward()
+        assert _rel(x.grad, x_ref.grad) < 1e-2
+        assert _rel(h_pre.grad, h_ref.grad) < 1e-2

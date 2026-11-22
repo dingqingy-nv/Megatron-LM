@@ -20,8 +20,10 @@ from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp4_utils import get_fp4_context
 from megatron.core.fp8_utils import get_fp8_context
+from megatron.core.fusions.fused_argmax import argmax_last_dim
 from megatron.core.fusions.fused_mtp_prefix import mtp_e2e_prefix_objective
 from megatron.core.fusions.fused_mtp_tv import vocab_parallel_tv_distance
+from megatron.core.fusions.fused_stream_broadcast import stream_broadcast_add
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.backends import BackendSpecProvider, get_backend
 from megatron.core.ops.mtp_kl_loss import vocab_parallel_kl_div, vocab_parallel_log_normalizer
@@ -254,8 +256,9 @@ class ContiguousPackedSeqRollPlan:
             fallback when no prefetched halo is supplied. None on the last CP rank.
         send_rank: Global rank of the previous contiguous CP shard, used by the P2P
             fallback. None on the first CP rank.
-        has_sequences: Whether de-duplicated cumulative sequence lengths describe at
-            least one physical packed sequence.
+        has_sequences: Whether cu_seqlens has more than one entry. An all-equal
+            cu_seqlens (an empty pack) yields an all-True invalid_next and a zero
+            right_halo_valid_count.
         right_halo_valid_count: Number of successor rows after the local final row
             that remain in the same physical packed sequence. This device scalar
             sanitizes an arbitrary small halo width without rebuilding packed
@@ -397,14 +400,10 @@ def _build_contiguous_packed_seq_roll_plan(
     global_ranks = torch.distributed.get_process_group_ranks(group=cp_group)
 
     cu = cu_seqlens.to(device=tensor.device, dtype=torch.long)
-    if cu.numel() > 1:
-        # Static packed metadata can repeat its final boundary to pad the number
-        # of cu_seqlens entries. Remove duplicates before assigning positions to
-        # packed intervals so every retained interval has a nonzero length.
-        nonduplicate_boundaries = torch.ones(cu.numel(), device=cu.device, dtype=torch.bool)
-        nonduplicate_boundaries[1:] = cu[1:] != cu[:-1]
-        cu = cu[nonduplicate_boundaries]
-
+    # Repeated boundaries (static cu_seqlens padding, zero-length documents) need no removal.
+    # bucketize(right=True) maps each position to the first boundary strictly greater than it,
+    # and the clamp only applies past cu[-1], which is the same with or without duplicates.
+    # This keeps the plan sync-free (no boolean-mask index / nonzero).
     has_sequences = cu.numel() > 1
     if local_seq_len == 0 or not has_sequences:
         invalid_next = torch.ones(local_seq_len, device=tensor.device, dtype=torch.bool)
@@ -1928,7 +1927,8 @@ def _compute_mtp_acceptance_counts(
             if tp_size > 1:
                 preds = _vocab_parallel_argmax(mtp_logits, tp_group, tp_size)
             else:
-                preds = torch.argmax(mtp_logits, dim=-1)  # [s, b]
+                # Same result as torch.argmax, without its slow pass over [s, b, vocab] logits.
+                preds = argmax_last_dim(mtp_logits)  # [s, b]
 
         labels_match = mtp_labels.transpose(0, 1).contiguous()  # [b, s] => [s, b]
         mask_match = loss_mask.transpose(0, 1).contiguous()  # [b, s] => [s, b]
@@ -3278,7 +3278,7 @@ class MultiTokenPredictionLayer(MegatronModule):
             # h_proj: applied per-stream on the h dimension
             h_out, _ = self.h_proj(hs_streams)
             s, b, n, _ = h_out.shape
-            hidden_states = e_out.unsqueeze(2) + h_out
+            hidden_states = stream_broadcast_add(e_out, h_out)
             if InferenceMode.is_active():
                 hidden_states = inference_all_gather_from_tensor_model_parallel_region(
                     hidden_states, self.tp_group, self.config, barrier_before=True

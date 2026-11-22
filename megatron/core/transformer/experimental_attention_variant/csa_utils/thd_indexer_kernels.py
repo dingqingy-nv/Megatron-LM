@@ -109,6 +109,135 @@ if _TRITON_AVAILABLE:
         )
         tl.store(topk_length + row, tl.sum(valid.to(tl.int32), axis=0))
 
+    @triton.jit
+    def _dsv4_compact_valid_indices_kernel(
+        indices, compact_indices, valid_length, cols, BLOCK_COLS: tl.constexpr
+    ):
+        """Pack one row's valid (>= 0) ids into a prefix, in order; fill the tail with -1."""
+        row = tl.program_id(0)
+        row_start = row.to(tl.int64) * cols
+        offsets = tl.arange(0, BLOCK_COLS)
+        in_row = offsets < cols
+        values = tl.load(indices + row_start + offsets, mask=in_row, other=-1)
+        valid = values >= 0
+        count = tl.sum(valid.to(tl.int32), axis=0)
+        if count == cols:
+            # A row of only valid ids, the common case, is a contiguous copy.
+            tl.store(compact_indices + row_start + offsets, values, mask=in_row)
+        else:
+            destinations = tl.cumsum(valid.to(tl.int32), axis=0) - 1
+            tl.store(compact_indices + row_start + destinations, values, mask=valid)
+            minus_one = tl.full((BLOCK_COLS,), -1, dtype=values.dtype)
+            tl.store(
+                compact_indices + row_start + offsets, minus_one, mask=in_row & (offsets >= count)
+            )
+        tl.store(valid_length + row, count)
+
+    @triton.jit
+    def _dsv4_pack_compact_k_from_rank_major_kernel(
+        k_rank_major,
+        seq_to_rank_row,
+        source_row_map,
+        compact_k,
+        rows,
+        seq_major_rows,
+        HEAD_DIM: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+    ):
+        """Gather compact-THD K rows straight from the rank-major all-gather buffer."""
+        out_rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+        row_mask = out_rows < rows
+        source = tl.load(source_row_map + out_rows, mask=row_mask, other=seq_major_rows)
+        # Rows mapped past the sequence-major range are the zero rows pack_thd_compact_k appends.
+        has_source = row_mask & (source < seq_major_rows)
+        rank_row = tl.load(seq_to_rank_row + source, mask=has_source, other=0)
+        rank_row = tl.maximum(rank_row, 0).to(tl.int64)
+        cols = tl.arange(0, HEAD_DIM)[None, :]
+        values = tl.load(
+            k_rank_major + rank_row[:, None] * HEAD_DIM + cols, mask=has_source[:, None], other=0.0
+        )
+        out_offsets = out_rows.to(tl.int64)[:, None] * HEAD_DIM + cols
+        tl.store(compact_k + out_offsets, values, mask=row_mask[:, None])
+
+
+def compact_valid_indices(indices: Tensor) -> tuple[Tensor, Tensor] | None:
+    """Row-wise stable compaction of int32 ids: ``(compact_indices, valid_length)``.
+
+    Valid (``>= 0``) ids keep their order in a per-row prefix and the tail is
+    ``-1``, which is exactly what cuDNN's Compactify returns. Returns None when
+    the input is outside this kernel's contract, so the caller keeps cuDNN.
+    """
+    if not (
+        _TRITON_AVAILABLE
+        and indices.is_cuda
+        and indices.ndim == 2
+        and indices.dtype == torch.int32
+        and indices.is_contiguous()
+        and 0 < indices.shape[1]
+        and triton.next_power_of_2(indices.shape[1]) <= 8192
+    ):
+        return None
+    rows, cols = indices.shape
+    compact_indices = torch.empty_like(indices)
+    valid_length = torch.empty((rows,), dtype=torch.int32, device=indices.device)
+    if rows == 0:
+        return compact_indices, valid_length
+    block_cols = max(16, triton.next_power_of_2(cols))
+    with torch.cuda.device(indices.device):
+        _dsv4_compact_valid_indices_kernel[(rows,)](
+            indices,
+            compact_indices,
+            valid_length,
+            cols,
+            BLOCK_COLS=block_cols,
+            num_warps=8 if block_cols >= 1024 else 4,
+        )
+    return compact_indices, valid_length
+
+
+def pack_compact_k_from_rank_major(
+    k_rank_major: Tensor, seq_to_rank_row: Tensor, source_row_map: Tensor
+) -> Tensor | None:
+    """Compact-THD K for the CP indexer, gathered straight from the rank-major K.
+
+    Equals ``pack_thd_compact_k(k_rank_major[seq_to_rank_row.clamp_min(0)],
+    source_row_map)`` bitwise without the sequence-major copy. Rows whose
+    ``source_row_map`` entry equals ``seq_to_rank_row.numel()`` are zero, as in
+    ``pack_thd_compact_k``. Returns None outside this kernel's contract.
+    """
+    head_dim = k_rank_major.shape[-1] if k_rank_major.ndim == 2 else 0
+    if not (
+        _TRITON_AVAILABLE
+        and k_rank_major.is_cuda
+        and k_rank_major.ndim == 2
+        and k_rank_major.is_contiguous()
+        and seq_to_rank_row.is_contiguous()
+        and source_row_map.is_contiguous()
+        and seq_to_rank_row.ndim == 1
+        and source_row_map.ndim == 1
+        and head_dim > 0
+        and head_dim & (head_dim - 1) == 0
+    ):
+        return None
+    rows = source_row_map.shape[0]
+    compact_k = k_rank_major.new_empty((rows, head_dim))
+    if rows == 0:
+        return compact_k
+    block_rows = 32
+    with torch.cuda.device(k_rank_major.device):
+        _dsv4_pack_compact_k_from_rank_major_kernel[(triton.cdiv(rows, block_rows),)](
+            k_rank_major,
+            seq_to_rank_row,
+            source_row_map,
+            compact_k,
+            rows,
+            seq_to_rank_row.shape[0],
+            HEAD_DIM=head_dim,
+            BLOCK_ROWS=block_rows,
+            num_warps=4,
+        )
+    return compact_k
+
 
 def _build_seq_lens_fallback(
     cu_seqlens_q: Tensor,

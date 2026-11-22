@@ -70,6 +70,20 @@ def _storage_view(
     return storage.view(shape)
 
 
+def _require_compact_mxfp8_scales(tensor: torch.Tensor, *, name: str) -> None:
+    """Reject TE MXFP8 storage whose scales are already GEMM-swizzled.
+
+    MOK converts TE's compact E8M0 scales to its own layout. TE can instead keep
+    MXFP8 primary weights with GEMM-swizzled scales (te.Linear with
+    NVTE_MXFP8_PRESWIZZLE_PRIMARY_WEIGHTS=1, BatchedLinear); reading those as
+    compact would silently scramble the scales.
+    """
+    if _parameter_storage_attr(tensor, "_with_gemm_swizzled_scales"):
+        raise RuntimeError(
+            f"MOK {name} has GEMM-swizzled MXFP8 scales; MOK requires compact scales"
+        )
+
+
 def _single_grouped_mxfp8_scale_view(
     param: nn.Parameter, member_attr: str, shape: tuple[int, ...], *, name: str
 ) -> torch.Tensor:
@@ -87,6 +101,7 @@ def _single_grouped_mxfp8_scale_view(
     per_expert = expected_numel // shape[0]
     storage_ptr = first.untyped_storage().data_ptr()
     for expert, member in enumerate(members):
+        _require_compact_mxfp8_scales(member, name=f"{name} member {expert}")
         scale = getattr(member, member_attr)
         if (
             tuple(scale.shape) != tuple(shape[1:])
@@ -282,6 +297,7 @@ def _native_split_weight_view(
         for expert, (param, row_out, column_out) in enumerate(
             zip(params, row_outputs, column_outputs, strict=True)
         ):
+            _require_compact_mxfp8_scales(param, name=f"split MXFP8 expert {expert}")
             row_scale = _parameter_storage_attr(param, "_rowwise_scale_inv")
             column_scale = _parameter_storage_attr(param, "_columnwise_scale_inv")
             if row_scale is None or column_scale is None:
@@ -330,12 +346,13 @@ def _native_split_weight_view(
     column_payloads = []
     row_scales = []
     column_scales = []
-    for param in params:
+    for expert, param in enumerate(params):
         if not is_mxfp8tensor(param):
             raise RuntimeError(
                 "MOK MXFP8 split weights require every per-expert parameter "
                 "to use native TE MXFP8 storage"
             )
+        _require_compact_mxfp8_scales(param, name=f"split MXFP8 expert {expert}")
         row_payload = _parameter_storage_attr(param, "rowwise_data")
         column_payload = _parameter_storage_attr(param, "columnwise_data")
         row_scale = _parameter_storage_attr(param, "_rowwise_scale_inv")

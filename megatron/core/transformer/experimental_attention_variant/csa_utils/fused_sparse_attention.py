@@ -25,6 +25,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import os
 import threading
 import warnings
 from dataclasses import dataclass
@@ -63,8 +64,14 @@ from ..dsa_cudnn_kernels import (
     _pad_attn_target_heads,
     _pad_sparse_backward_topk,
 )
-from . import csa_indexer_loss_kernels, thd_indexer_kernels, thd_layout_kernels
-from .aligned_hca import aligned_hca_backward
+from . import (
+    csa_indexer_loss_kernels,
+    indexer_qpath_kernels,
+    padding_row_kernels,
+    thd_indexer_kernels,
+    thd_layout_kernels,
+)
+from .aligned_hca import aligned_hca_backward, aligned_hca_backward_rotated_delta
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
 # ---------------------------------------------------------------------------
@@ -781,6 +788,33 @@ def _csa_fwd_flash_mla(
     return out, lse, None
 
 
+def _prepare_masked_backward_inputs(
+    out_rope: Optional[OutputRopeParams],
+    out_flat: Tensor,
+    dO_flat: Tensor,
+    lse: Tensor,
+    padding_row_mask: Optional[Tensor],
+) -> Tuple[Tensor, Tensor, Tensor]:
+    """Return the cuDNN backward's ``(O, dO, LSE)`` with padded query rows zeroed.
+
+    With output RoPE, the un-rotation already writes ``dO`` into a buffer owned
+    here, so padded rows are zeroed in place afterwards by a kernel that touches
+    only those rows. This replaces an out-of-place full-tensor ``masked_fill``
+    before the un-rotation; the result is the same because the rotation is
+    row-local and maps zero rows to zero rows.
+    """
+    if padding_row_mask is None:
+        out_flat, dO_flat = undo_output_rope_for_backward(out_rope, out_flat, dO_flat)
+        return out_flat, dO_flat, lse
+    lse = lse.masked_fill(padding_row_mask[:, None], 0)
+    if out_rope is None:
+        # dO belongs to autograd's caller here, so it must not be mutated.
+        return out_flat, dO_flat.masked_fill(padding_row_mask[:, None, None], 0), lse
+    out_flat, dO_flat = undo_output_rope_for_backward(out_rope, out_flat, dO_flat)
+    padding_row_kernels.zero_masked_rows_(dO_flat, padding_row_mask)
+    return out_flat, dO_flat, lse
+
+
 def _ensure_dsa_namespace():
     """Lazily import the cudnn-frontend DSA namespace."""
     global _DSA
@@ -1284,6 +1318,10 @@ def _compact_flat_topk_idxs(global_idxs: Tensor) -> Tuple[Tensor, Tensor]:
 
     wrapper = None
     if global_idxs.is_cuda:
+        # One Triton pass, row-parallel and coalesced, with Compactify's exact output.
+        compacted = thd_indexer_kernels.compact_valid_indices(global_idxs)
+        if compacted is not None:
+            return compacted
         try:
             _ensure_dsa_namespace()
         except ImportError:
@@ -1873,6 +1911,33 @@ class CSASparseAttnFunc(torch.autograd.Function):
         else:
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
 
+        if (
+            ctx.hca_cp_rank is not None
+            and ctx.out_rope is not None
+            and os.environ.get("DSV4_X10", "0") == "1"
+        ):
+            # X10: delta = rowsum(dO * O) is rotation invariant, so the aligned HCA plan's
+            # normalize reads the saved rotated O and the incoming rotated dO; only dO is
+            # un-rotated (for the score kernel and the dv GEMM). See aligned_hca.py.
+            dO_rot = dO.contiguous()
+            dO_unrot = torch.empty_like(dO_rot)
+            ctx.out_rope.undo(dO_rot, out=dO_unrot)
+            result = aligned_hca_backward_rotated_delta(
+                q,
+                kv,
+                out,
+                dO_rot,
+                dO_unrot,
+                lse,
+                attn_sink,
+                cp_rank=ctx.hca_cp_rank,
+                cp_size=ctx.hca_cp_size,
+                softmax_scale=ctx.softmax_scale,
+            )
+            dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
+            gradients = (dq, dkv, d_sink) + (None,) * 10
+            return gradients[: ctx.num_forward_inputs]
+
         out, dO = undo_output_rope_for_backward(ctx.out_rope, out, dO)
 
         if ctx.hca_cp_rank is not None:
@@ -2099,7 +2164,8 @@ def _indexer_topk_core(
     precision: str = "bf16",
     deterministic: bool = False,
     scores_output: str = "full",
-) -> Tuple[Tensor, Tensor, Optional[Tensor], Optional[Tensor]]:
+    return_topk_length: bool = True,
+) -> Tuple[Tensor, Optional[Tensor], Optional[Tensor], Optional[Tensor]]:
     """Layout-agnostic core for :func:`indexer_topk`.
 
     ``scores_output`` controls the third return on the dense fallback path
@@ -2141,6 +2207,9 @@ def _indexer_topk_core(
         ``topk_length (total_q,)``.  Indices are per-batch LOCAL ids in
         ``[0, seqlen_kv[batch])``; use :func:`local_to_global_flat` (with
         ``cu_seqlens_q/kv``) to promote them to flat-global ids.
+
+    ``return_topk_length=False`` skips the compact path's per-row valid count
+    and returns ``None`` in its place; the fallback path still returns it.
 
     Two internal entry points besides :func:`indexer_topk`:
 
@@ -2363,11 +2432,13 @@ def _indexer_topk_core(
         del compact_logits, compact_result
 
         topk_indices = topk_indices.int()
-        topk_length = (topk_indices >= 0).sum(dim=-1).int()
+        topk_length = (topk_indices >= 0).sum(dim=-1).int() if return_topk_length else None
         if is_thd:
             return topk_indices, topk_length, None, compact_softmax
         b, sq = q.shape[:2]
-        return (topk_indices.view(b, sq, topk), topk_length.view(b, sq), None, compact_softmax)
+        if topk_length is not None:
+            topk_length = topk_length.view(b, sq)
+        return (topk_indices.view(b, sq, topk), topk_length, None, compact_softmax)
 
     if scores_output != "full":
         topk_indices, topk_length, topk_scores = _indexer_topk_row_chunked(
@@ -2650,7 +2721,8 @@ def indexer_topk(
     use_compact: bool = True,
     deterministic: bool = False,
     return_softmax: bool = False,
-) -> Tuple[Tensor, Tensor] | Tuple[Tensor, Tensor, Optional[Tensor]]:
+    return_topk_length: bool = True,
+) -> Tuple[Tensor, Optional[Tensor]] | Tuple[Tensor, Optional[Tensor], Optional[Tensor]]:
     """Score + top-K selection for inference (no KL loss, no backward).
 
     Uses cuDNN Frontend's combined forward + Top-K kernel on SM10x when
@@ -2688,6 +2760,8 @@ def indexer_topk(
             select it.
         return_softmax: also return the compact kernel's Top-K softmax. The
             third return is ``None`` when compact dispatch is unavailable.
+        return_topk_length: compute ``topk_length``. With False, the compact
+            path returns ``None`` in its place and skips the per-row count.
 
     Returns:
         SBHD: ``(topk_indices (b, sq, topk),  topk_length (b, sq))`` int32
@@ -2737,6 +2811,7 @@ def indexer_topk(
         precision=precision,
         deterministic=deterministic,
         scores_output="none",
+        return_topk_length=return_topk_length,
     )
     if return_softmax:
         return topk_indices, topk_length, compact_softmax
@@ -2889,9 +2964,17 @@ def _kl_loss_from_target_predict(
 
 
 def _scale_indexer_grads(grad_loss: Tensor, *grads: Tensor) -> Tuple[Tensor, ...]:
-    """Scale independent indexer gradients with one foreach launch per dtype group."""
+    """Scale independent indexer gradients by the 0-dim ``grad_loss``.
+
+    Up to three contiguous CUDA gradients take one vectorized Triton launch;
+    otherwise there is one foreach launch per dtype group. Both are bitwise
+    equal to ``grad * grad_loss``.
+    """
     if not grads:
         return ()
+    scaled = indexer_qpath_kernels.scale_by_device_scalar(grad_loss, grads)
+    if scaled is not None:
+        return scaled
 
     grouped_grads: dict[
         tuple[torch.device, torch.dtype, torch.layout], list[tuple[int, Tensor]]
@@ -3728,11 +3811,9 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
             sq, b, skv = ctx.sq, ctx.b, ctx.skv
             dO_flat = grad_output.reshape(sq * b, np_, d_v)
 
-        if ctx.padding_row_mask is not None:
-            dO_flat = dO_flat.masked_fill(ctx.padding_row_mask[:, None, None], 0)
-            lse = lse.masked_fill(ctx.padding_row_mask[:, None], 0)
-
-        out_flat, dO_flat = undo_output_rope_for_backward(ctx.out_rope, out_flat, dO_flat)
+        out_flat, dO_flat, lse = _prepare_masked_backward_inputs(
+            ctx.out_rope, out_flat, dO_flat, lse, ctx.padding_row_mask
+        )
 
         dq, dkv, d_sink = _csa_sparse_attention_backward(
             q_flat,
@@ -3896,15 +3977,20 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         unit_grad_loss = torch.ones((), device=query.device, dtype=torch.float32)
 
         if sparse_loss:
+            # One launch folds the sink into the teacher LSE and gives padded rows
+            # top-k -1 and predict 0. The caller's top-k and compact predict are
+            # this call's own intermediates, so only their padded rows are
+            # rewritten in place instead of copying both whole tensors.
             indexer_topk_idxs_for_loss = indexer_topk_idxs
-            if q_padding_mask is not None:
-                indexer_topk_idxs_for_loss = indexer_topk_idxs.masked_fill(
-                    q_padding_mask.unsqueeze(-1), -1
-                )
+            lse_with_sink = csa_indexer_loss_kernels.prepare_sparse_loss_rows_(
+                lse.detach(),
+                attn_sink.detach().float(),
+                indexer_topk_idxs_for_loss,
+                compact_predict,
+                q_padding_mask,
+            )
             if compact_predict is not None:
                 predict = compact_predict
-                if q_padding_mask is not None:
-                    predict = predict.masked_fill(q_padding_mask.unsqueeze(-1), 0)
             else:
                 weights_scaled = weights
                 if indexer_softmax_scale != 1.0:
@@ -3923,7 +4009,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             target = _compute_attn_target(
                 query.detach(),
                 compressed_kv.detach(),
-                torch.logaddexp(lse.detach().float(), attn_sink.detach().float().view(1, np_)),
+                lse_with_sink,
                 indexer_topk_idxs_for_loss,
                 softmax_scale,
                 qhead_per_kv_head=np_,
@@ -4066,7 +4152,11 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             saved_grad_q_indexer = ig["d_index_q"].view(total_q, idx_nh, idx_hd)
             saved_grad_k_indexer = ig["d_index_k"].view(total_comp, idx_hd)
             saved_grad_weights = ig["d_weights"].view(total_q, idx_nh)
-            if q_padding_mask is not None:
+            # With the compact predict, padded rows reach IndexerBackward with
+            # every top-k slot at -1 and a zero predict, so their grad signal is
+            # zero and the kernel writes zero dQ/dW rows; zeroing them again is a
+            # full pass over dQ. The recomputed-predict and dense paths keep it.
+            if q_padding_mask is not None and not (sparse_loss and compact_predict is not None):
                 saved_grad_q_indexer[q_padding_mask] = 0
                 saved_grad_weights[q_padding_mask] = 0
         else:
@@ -4169,7 +4259,14 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             ) = ctx.saved_tensors
 
         cp_group = ctx.cp_group
-        grad_k_indexer = saved_grad_k_indexer * grad_loss
+        # One launch scales all three indexer gradients ahead of the attention
+        # backward: dK feeds the Indexer-K reduce-scatter, and none of them is
+        # left to compete with the reduce-scatters once both have launched.
+        nvtx_range_push("dsv4_cp_local_indexer_grads")
+        grad_q_indexer, grad_k_indexer, grad_weights = _scale_indexer_grads(
+            grad_loss, saved_grad_q_indexer, saved_grad_k_indexer, saved_grad_weights
+        )
+        nvtx_range_pop("dsv4_cp_local_indexer_grads")
         grad_k_indexer_rank_major = None
         if cp_group is not None:
             if ctx.indexer_grad_is_sequence_major:
@@ -4187,11 +4284,9 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
                 grad_k_indexer_rank_major = grad_k_indexer
 
         dO_flat = grad_output.reshape(query.shape[0], query.shape[1], out_flat.shape[-1])
-        if ctx.q_padding_mask is not None:
-            dO_flat = dO_flat.masked_fill(ctx.q_padding_mask[:, None, None], 0)
-            lse = lse.masked_fill(ctx.q_padding_mask[:, None], 0)
-
-        out_flat, dO_flat = undo_output_rope_for_backward(ctx.out_rope, out_flat, dO_flat)
+        out_flat, dO_flat, lse = _prepare_masked_backward_inputs(
+            ctx.out_rope, out_flat, dO_flat, lse, ctx.q_padding_mask
+        )
 
         nvtx_range_push("dsv4_cp_sparse_attention_backward")
         dq, dkv, d_sink = _csa_sparse_attention_backward(
@@ -4258,15 +4353,6 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             if ctx.compressed_kv_reduce_scatter_state is not None:
                 ctx.compressed_kv_reduce_scatter_state.handle = compressed_kv_reduce_scatter
                 grad_local_compressed_kv = compressed_kv_reduce_scatter.tensor
-
-        # These local branches do not consume either reduce-scatter result.
-        # Queue them before either branch-local consumer wait. K stays in the
-        # earlier scaling launch so its reduce-scatter is not delayed.
-        nvtx_range_push("dsv4_cp_local_indexer_grads")
-        grad_q_indexer, grad_weights = _scale_indexer_grads(
-            grad_loss, saved_grad_q_indexer, saved_grad_weights
-        )
-        nvtx_range_pop("dsv4_cp_local_indexer_grads")
 
         if cp_group is not None:
             if ctx.indexer_k_reduce_scatter_state is None:

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import math
+import os
 from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
@@ -300,6 +301,21 @@ def get_capacity(
     return capacity
 
 
+def _cpsym_ar_on() -> bool:
+    """DSV4_CPSYM tokens_per_expert all-reduce gate (env only, off by default)."""
+    if os.environ.get("DSV4_CPSYM", "0") != "1" and os.environ.get("DSV4_CPSYM_AR") is None:
+        return False
+    from megatron.core.fusions import dsv4_symm_comm
+
+    return dsv4_symm_comm.ar_enabled()
+
+
+def _cpsym_ar_eligible(t: torch.Tensor, group) -> bool:
+    from megatron.core.fusions import dsv4_symm_comm
+
+    return dsv4_symm_comm.ar_eligible(t, group)
+
+
 def get_tokens_per_expert_and_token_count(
     routing_map: torch.Tensor,
     reduce_group: Union[torch.distributed.ProcessGroup, Tuple[torch.distributed.ProcessGroup, ...]],
@@ -314,10 +330,48 @@ def get_tokens_per_expert_and_token_count(
     ``reduce_group`` accepts one group or an ordered tuple of orthogonal groups
     (for example runtime CP followed by TP). The single-group positional API is preserved.
     """
-    local_tokens_per_expert = routing_map.sum(dim=0)
+    from megatron.core.fusions.fused_routing_map_count import (
+        count_routing_map,
+        routing_map_count_available,
+    )
+
     if reduce_groups is None:
         reduce_groups = reduce_group if isinstance(reduce_group, tuple) else (reduce_group,)
 
+    if routing_map_count_available(routing_map):
+        # One kernel writes the per-expert counts and the selections (twice) without
+        # converting the map to int64 first. One all-reduce of [counts, selections] gives the
+        # global counts and selections; the last entry is left out of it, so it keeps this
+        # rank's selections. local_num_tokens must stay this rank's count: the per-token-loss
+        # aux-loss scaling reduces it over the group itself.
+        num_experts = routing_map.shape[-1]
+        counts = count_routing_map(routing_map)
+        reduced = counts[: num_experts + 1]
+        reduce_world_size = 1
+        cpsym_ar = _cpsym_ar_on()
+        for group in reduce_groups:
+            if cpsym_ar and _cpsym_ar_eligible(reduced, group):
+                # CP-SYM (opt-in, DSV4_CPSYM=1 / DSV4_CPSYM_AR=1): one-shot symmetric-memory
+                # int64 all-reduce, in place like mappings._reduce; exact.
+                from megatron.core.fusions import dsv4_symm_comm
+
+                reduced = dsv4_symm_comm.all_reduce_int_(reduced, group)
+            else:
+                reduced = reduce_from_tensor_model_parallel_region(reduced, group)
+            reduce_world_size *= group.size()
+        global_tokens_per_expert = reduced[:num_experts]
+        if not with_padding_mask:
+            local_num_tokens = routing_map.shape[0]
+            return global_tokens_per_expert, local_num_tokens, local_num_tokens * reduce_world_size
+        if reduced.data_ptr() == counts.data_ptr():
+            # Reduced in place: [global selections, local selections] // topk in one launch.
+            total_num_tokens, local_num_tokens = (counts[num_experts:] // topk).unbind()
+        else:
+            total_num_tokens = reduced[num_experts] // topk
+            local_num_tokens = counts[num_experts + 1] // topk
+        return global_tokens_per_expert, local_num_tokens, total_num_tokens
+
+    local_tokens_per_expert = routing_map.sum(dim=0)
     # The reduction all-reduces contiguous tensors in place; reduce a copy so
     # local_tokens_per_expert keeps this rank's counts for local_num_tokens below.
     global_tokens_per_expert = local_tokens_per_expert.clone()
@@ -1772,6 +1826,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor],
         router_dtype: torch.dtype,
+        fuse_wgrad_accumulation: bool = False,
     ) -> torch.Tensor:
         """
         Forward pass of the RouterGatingLinearFunction function.
@@ -1781,12 +1836,15 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             weight (torch.Tensor): The weight tensor.
             bias (torch.Tensor): The bias tensor. Could be None.
             router_dtype (torch.dtype): The router dtype.
+            fuse_wgrad_accumulation (bool): Let the backward add the weight gradient into
+                ``weight.main_grad`` (gradient_accumulation_fusion) where it can.
 
         Returns:
             torch.Tensor: The output tensor.
         """
         ctx.save_for_backward(inp, weight, bias)
         ctx.router_dtype = router_dtype
+        ctx.fuse_wgrad_accumulation = fuse_wgrad_accumulation
         ctx.input_dtype = inp.dtype
         ctx.weight_dtype = weight.dtype
         inp_shape = inp.shape
@@ -1814,7 +1872,7 @@ class RouterGatingLinearFunction(torch.autograd.Function):
     @staticmethod
     def backward(
         ctx, grad_output: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None, None]:
         """
         Backward pass of the RouterGatingLinearFunction function.
 
@@ -1822,16 +1880,63 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             grad_output (torch.Tensor): The gradient output.
 
         Returns:
-            Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None]:
+            Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], None, None]:
                 The gradient input, gradient weight, gradient bias, and None.
         """
+        from megatron.core.fusions.fused_bf16_pair import (
+            add_halves_,
+            bf16_pair_available,
+            split_bf16_pair,
+        )
+
         inp, weight, bias = ctx.saved_tensors
         inp_shape = inp.shape
         grad_shape = grad_output.shape
         inp = inp.view(-1, inp_shape[-1])
         grad_output = grad_output.view(-1, grad_shape[-1])
 
-        if te_general_gemm is not None and ctx.router_dtype != torch.float64:
+        wgrad_added_to_main_grad = False
+        if (
+            te_general_gemm is not None
+            and ctx.router_dtype == torch.float32
+            and grad_output.dtype == torch.float32
+            and inp.dtype == torch.bfloat16
+            and weight.dtype == torch.bfloat16
+            and bf16_pair_available(grad_output)
+        ):
+            # Both GEMMs on BF16 operands, with FP32 accumulation: the FP32 output gradient
+            # goes in as a BF16 pair g = hi + lo (about 16 significand bits, more than the TF32
+            # GEMMs' 11), against the weight stacked twice along K for the input gradient. The
+            # BF16 input and weight need no FP32 copies, and the input gradient comes out in
+            # BF16, rounded once.
+            num_experts = weight.shape[0]
+            grad_pair = split_bf16_pair(grad_output)  # [tokens, 2 * num_experts]: hi | lo
+            grad_input = te_general_gemm(
+                torch.cat([weight, weight]), grad_pair, ctx.input_dtype, layout="NN", grad=True
+            )[0]
+            # [2 * num_experts, hidden]: the hi and lo parts of the weight gradient.
+            grad_weight_pair = te_general_gemm(
+                inp, grad_pair, torch.float32, layout="NT", grad=True
+            )[0]
+            if (
+                ctx.fuse_wgrad_accumulation
+                and hasattr(weight, "main_grad")
+                and hasattr(weight, "grad_added_to_main_grad")
+                and not hasattr(weight, "__fsdp_param__")
+            ):
+                # Accumulate into main_grad in FP32 and hand autograd a ZeroTensor, which the
+                # DDP hook skips, instead of a BF16 gradient it adds into main_grad.
+                add_halves_(weight.main_grad, grad_weight_pair)
+                weight.grad_added_to_main_grad = True
+                wgrad_added_to_main_grad = True
+                grad_weight = torch._efficientzerotensor(
+                    weight.shape, dtype=weight.dtype, device=weight.device
+                )
+            else:
+                grad_weight = (
+                    grad_weight_pair[:num_experts] + grad_weight_pair[num_experts:]
+                ).to(ctx.weight_dtype)
+        elif te_general_gemm is not None and ctx.router_dtype != torch.float64:
             grad_input = te_general_gemm(
                 weight.to(ctx.router_dtype), grad_output, ctx.router_dtype, layout="NN", grad=True
             )
@@ -1844,13 +1949,22 @@ class RouterGatingLinearFunction(torch.autograd.Function):
             grad_input = torch.mm(grad_output, weight.to(ctx.router_dtype)).to(ctx.input_dtype)
             grad_weight = torch.mm(grad_output.t(), inp.to(ctx.router_dtype)).to(ctx.weight_dtype)
 
+        if not wgrad_added_to_main_grad and getattr(weight, "grad_added_to_main_grad", False):
+            # DDP does not reset the flag under TE CUDA graphs (zero_grad_buffer), so one set by
+            # an earlier call above would make its hook drop this real weight gradient.
+            weight.grad_added_to_main_grad = False
+
         grad_bias = grad_output.sum(dim=0).to(ctx.weight_dtype) if bias is not None else None
         grad_input = grad_input.view(*inp_shape)
-        return grad_input, grad_weight, grad_bias, None
+        return grad_input, grad_weight, grad_bias, None, None
 
 
 def router_gating_linear(
-    inp: torch.Tensor, weight: torch.Tensor, bias: Optional[torch.Tensor], router_dtype: torch.dtype
+    inp: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    router_dtype: torch.dtype,
+    fuse_wgrad_accumulation: bool = False,
 ) -> torch.Tensor:
     """
     Customized linear layer for router gating.
@@ -1862,11 +1976,15 @@ def router_gating_linear(
         weight (torch.Tensor): The weight tensor.
         bias (torch.Tensor): The bias tensor. Could be None.
         router_dtype (torch.dtype): The router dtype.
+        fuse_wgrad_accumulation (bool): Let the backward add the weight gradient into
+            ``weight.main_grad`` (gradient_accumulation_fusion) where it can.
 
     Returns:
         torch.Tensor: The output tensor.
     """
-    return RouterGatingLinearFunction.apply(inp, weight, bias, router_dtype)
+    return RouterGatingLinearFunction.apply(
+        inp, weight, bias, router_dtype, fuse_wgrad_accumulation
+    )
 
 
 def get_align_size_for_quantization(config: TransformerConfig) -> int:
