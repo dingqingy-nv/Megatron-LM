@@ -3157,6 +3157,12 @@ class TECudaGraphHelper:
         Capture CUDA Graphs per TransformerLayer per microbatch.
         """
         validate_moe_cuda_graph_support(self.config)
+        # DSV4_MUONR: the dense LayerWise param all-gathers dispatched by the last optimizer step
+        # land in grad_data, which the capture warmup's backward accumulates into. Finish them
+        # (wait, copy back, zero the receive buffers) before any warmup runs.
+        for model_chunk in self.model:
+            if getattr(model_chunk, 'dsv4_muonr_groups', None):
+                model_chunk._dsv4_muonr_finish_early_param_sync()
         start_time = self._start_capturing()
 
         if not self.flattened_callables:
