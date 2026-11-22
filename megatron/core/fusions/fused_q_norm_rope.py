@@ -277,11 +277,27 @@ class _FusedQNormRoPE(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start, grad_output_quantizer
+        ctx,
+        q,
+        num_heads,
+        cos,
+        sin,
+        emb_dim,
+        eps,
+        cu_seqlens,
+        global_start,
+        grad_output_quantizer,
+        positions=None,
     ):
         tokens = q.shape[0]
         x = q.view(tokens, num_heads, q.shape[-1] // num_heads)
-        pos = _thd_positions(cu_seqlens, tokens, global_start)
+        if positions is None:
+            pos = _thd_positions(cu_seqlens, tokens, global_start)
+        else:
+            # DSV4_ZZ head/tail CP: explicit per-row positions (same values the contiguous
+            # kernel computes for each segment's virtual global start).
+            assert positions.shape == (tokens,)
+            pos = positions.to(torch.int32).contiguous()
         # No rstd under no_grad (the mla_up_proj checkpoint's first forward); its recompute keeps
         # it for the backward.
         rstd = None
@@ -314,7 +330,7 @@ class _FusedQNormRoPE(torch.autograd.Function):
                 f"MXFP8-grad Q-norm+RoPE backward kernel ran (tokens={x.shape[0]}, "
                 f"heads={x.shape[1]}, head_dim={x.shape[2]}, emb_dim={ctx.emb_dim})",
             )
-            return grad_q, None, None, None, None, None, None, None, None
+            return grad_q, None, None, None, None, None, None, None, None, None
         grad_q = torch.empty_like(q)
         _launch_bwd(
             x,
@@ -327,7 +343,7 @@ class _FusedQNormRoPE(torch.autograd.Function):
             ctx.emb_dim,
             *_BWD_CONFIG,
         )
-        return grad_q, None, None, None, None, None, None, None, None
+        return grad_q, None, None, None, None, None, None, None, None, None
 
 
 def fused_q_norm_rope(
@@ -340,6 +356,7 @@ def fused_q_norm_rope(
     cu_seqlens: Tensor,
     global_start: int,
     grad_output_quantizer=None,
+    positions: Optional[Tensor] = None,
 ) -> Tensor:
     """Per-head RMSNorm (no weight) then MLA RoPE of the trailing ``emb_dim`` channels.
 
@@ -354,6 +371,8 @@ def fused_q_norm_rope(
         global_start: global packed row of q's first row (this CP rank's offset).
         grad_output_quantizer: from :func:`mxfp8_grad_output_quantizer` (G4b-1, opt-in); the
             gradient of q is then returned as an MXFP8Tensor made with it.
+        positions: optional ``[tokens]`` int positions within their packed sequences (DSV4_ZZ
+            head/tail CP). When given, ``global_start`` is ignored.
 
     Returns:
         [tokens, num_heads, head_dim] query.
@@ -378,7 +397,16 @@ def fused_q_norm_rope(
             )
             grad_output_quantizer = None
     return _FusedQNormRoPE.apply(
-        q, num_heads, cos, sin, emb_dim, eps, cu_seqlens, global_start, grad_output_quantizer
+        q,
+        num_heads,
+        cos,
+        sin,
+        emb_dim,
+        eps,
+        cu_seqlens,
+        global_start,
+        grad_output_quantizer,
+        positions,
     )
 
 

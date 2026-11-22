@@ -72,8 +72,13 @@ def apply_thd_cp_local_rope_fused(
     cu_seqlens_padded: torch.Tensor,
     global_start: int,
     inverse: bool = False,
+    position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Apply fused non-interleaved RoPE to local THD CP rows."""
+    """Apply fused non-interleaved RoPE to local THD CP rows.
+
+    ``position_ids`` (DSV4_ZZ head/tail layout) gives explicit per-row positions and
+    replaces the contiguous ``global_start`` row mapping; ``global_start`` is then ignored.
+    """
     squeezed_batch = x.ndim == 4 and x.shape[1] == 1
     squeezed_head = x.ndim == 2
     rope_input = x.squeeze(1) if squeezed_batch else x
@@ -90,7 +95,11 @@ def apply_thd_cp_local_rope_fused(
         cu_seqlens_q=cu_seqlens_padded,
         inverse=inverse,
         remove_interleaving=True,
-        thd_global_start=global_start,
+        **(
+            dict(thd_global_start=global_start)
+            if position_ids is None
+            else dict(position_ids=position_ids)
+        ),
     )
     if squeezed_batch:
         return output.unsqueeze(1)
@@ -108,9 +117,14 @@ def apply_thd_cp_local_rope_unfused(
     global_start: int,
     config,
     inverse: bool = False,
+    position_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Apply unfused RoPE to a consecutive interval of packed CP rows."""
-    position_ids = thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0])
+    """Apply unfused RoPE to a consecutive interval of packed CP rows.
+
+    ``position_ids`` (DSV4_ZZ head/tail layout) replaces the ``global_start`` row mapping.
+    """
+    if position_ids is None:
+        position_ids = thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0])
     freqs = torch.index_select(rotary_pos_emb, 0, position_ids.long())
 
     squeezed_batch = x.ndim == 4 and x.shape[1] == 1
