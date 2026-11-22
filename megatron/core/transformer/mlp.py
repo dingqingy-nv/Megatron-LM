@@ -302,15 +302,35 @@ class MLP(MegatronModule):
                         assert self.config.add_bias_linear is True
                         intermediate_parallel = bias_gelu_impl(intermediate_parallel, bias_parallel)
                 elif self.activation_func == F.silu and self.config.gated_linear_unit:
-                    intermediate_parallel = bias_swiglu_impl(
-                        intermediate_parallel,
-                        bias_parallel,
-                        self.config.activation_func_fp8_input_store,
-                        self.config.cpu_offloading
-                        and self.config.cpu_offloading_activations
-                        and HAVE_TE,
-                        self.config.activation_func_clamp_value,
-                    )
+                    mx_out = None
+                    if (
+                        bias_parallel is None
+                        and getattr(self, "_dsv4_mxprod_swiglu", False)
+                        and not self.config.activation_func_fp8_input_store
+                        and not self.config.cpu_offloading
+                    ):
+                        # DSV4_MXPROD (default off): the SwiGLU writes fc2's MXFP8 input and,
+                        # in the backward, fc1's MXFP8 grad output; None -> default path.
+                        from megatron.core.fusions.fused_swiglu_mxfp8 import swiglu_mxfp8
+
+                        mx_out = swiglu_mxfp8(
+                            intermediate_parallel,
+                            self.config.activation_func_clamp_value,
+                            self.linear_fc1,
+                            self.linear_fc2,
+                        )
+                    if mx_out is not None:
+                        intermediate_parallel = mx_out
+                    else:
+                        intermediate_parallel = bias_swiglu_impl(
+                            intermediate_parallel,
+                            bias_parallel,
+                            self.config.activation_func_fp8_input_store,
+                            self.config.cpu_offloading
+                            and self.config.cpu_offloading_activations
+                            and HAVE_TE,
+                            self.config.activation_func_clamp_value,
+                        )
                 else:
                     raise ValueError("Only support fusion of gelu and swiglu")
         else:
