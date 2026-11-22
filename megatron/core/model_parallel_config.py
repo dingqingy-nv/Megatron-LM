@@ -869,7 +869,26 @@ class ModelParallelConfig:
                 )
 
         if self.gtp_remat_num_sequence_shards > 1 and self.sequence_packing_scheduler is not None:
-            raise ValueError("GTP sequence sharding does not support sequence_packing_scheduler")
+            # dp_balanced gives DPxCP rank j the pack j // CP, which needs runtime CP
+            # (configured CP x sequence shards) to be the innermost axis of the
+            # gtp_remat-inclusive DPxCP group. GTP sequence sharding orders that group as
+            # (sequence shards, batch shards, configured CP, DP), so this holds only when
+            # configured CP is 1 or there are no batch shards. Dynamic CP builds its runtime
+            # groups from the weight-replica DPxCP ranks, which exclude the batch shards.
+            sequence_shards = self.gtp_remat_num_sequence_shards
+            configured_cp = self.context_parallel_size // sequence_shards
+            batch_shards = self.gtp_weight_remat_size // sequence_shards
+            if self.sequence_packing_scheduler != 'dp_balanced':
+                raise ValueError(
+                    "GTP sequence sharding supports only sequence_packing_scheduler="
+                    f"'dp_balanced', got {self.sequence_packing_scheduler!r}"
+                )
+            if configured_cp > 1 and batch_shards > 1:
+                raise ValueError(
+                    "sequence_packing_scheduler='dp_balanced' with GTP sequence sharding "
+                    f"requires configured context parallelism 1 (got {configured_cp}) or no "
+                    f"GTP batch shards (got {batch_shards})"
+                )
 
         if self.sequence_packing_scheduler is not None:
             supported_schedulers = ['dp_balanced', 'default_dynamic_cp']
