@@ -815,6 +815,67 @@ def _prepare_masked_backward_inputs(
     return out_flat, dO_flat, lse
 
 
+def _cfe_overlay_check():
+    """DSV4_CFE133F=1: require the pinned cuDNN-FE overlay and print a one-time per-rank proof-of-use line.
+
+    The overlay (bundle3 CFE-BASE: 1.33.0 + SM107 two-CTA gate + padded-tile fast path) is installed over the
+    image's ``cudnn`` package by the launcher (``CFE_OVERLAY`` bind mount) or by ``PYTHONPATH``; its package
+    directory carries ``DSV4_OVERLAY_MANIFEST.txt``. With the flag on and no manifest next to the imported
+    ``cudnn``, this raises instead of silently running the image's cuDNN-FE.
+    """
+    import cudnn
+
+    pkg_dir = os.path.dirname(os.path.abspath(cudnn.__file__))
+    manifest = os.path.join(pkg_dir, "DSV4_OVERLAY_MANIFEST.txt")
+    if not os.path.isfile(manifest):
+        raise RuntimeError(
+            f"DSV4_CFE133F=1 but the imported cudnn-frontend ({pkg_dir}) has no DSV4_OVERLAY_MANIFEST.txt; "
+            "mount the CFE-BASE overlay (CFE_OVERLAY=<overlay>/cudnn:<site-packages>/cudnn) or unset DSV4_CFE133F."
+        )
+    with open(manifest) as fh:
+        head = fh.readline().strip()
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else os.environ.get("RANK", "?")
+    print(f"[DSV4_CFE133F] rank {rank}: cuDNN-FE overlay active from {pkg_dir}: {head}", flush=True)
+
+
+class _DsaIndexDump:
+    """Test-only (DSV4_CFE_IDXDUMP=<dir>): save the first sparse-attention-backward index tensors per rank.
+
+    Records ``topk_idxs``, ``topk_length`` and the kv row count of the first DSV4_CFE_IDXDUMP_CALLS (default 8)
+    eager ``sparse_attention_backward_wrapper`` calls per process, then forwards the call unchanged. Used to
+    measure the share of index rows that take the two-CTA padded-row loop. Never set in performance runs.
+    """
+
+    def __init__(self, ns, out_dir):
+        self._ns = ns
+        self._out_dir = out_dir
+        self._calls = 0
+        self._limit = int(os.environ.get("DSV4_CFE_IDXDUMP_CALLS", "8"))
+        os.makedirs(out_dir, exist_ok=True)
+
+    def __getattr__(self, name):
+        return getattr(self._ns, name)
+
+    def sparse_attention_backward_wrapper(self, q, kv, out, dout, lse, attn_sink, topk_idxs, **kwargs):
+        if self._calls < self._limit and not torch.cuda.is_current_stream_capturing():
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            topk_length = kwargs.get("topk_length")
+            torch.save(
+                {
+                    "topk_idxs": topk_idxs.detach().cpu(),
+                    "topk_length": None if topk_length is None else topk_length.detach().cpu(),
+                    "kv_rows": int(kv.shape[0]),
+                    "q_shape": tuple(q.shape),
+                    "kv_shape": tuple(kv.shape),
+                },
+                os.path.join(self._out_dir, f"rank{rank:02d}_call{self._calls:03d}.pt"),
+            )
+            self._calls += 1
+        return self._ns.sparse_attention_backward_wrapper(
+            q, kv, out, dout, lse, attn_sink, topk_idxs, **kwargs
+        )
+
+
 def _ensure_dsa_namespace():
     """Lazily import the cudnn-frontend DSA namespace."""
     global _DSA
@@ -827,6 +888,10 @@ def _ensure_dsa_namespace():
             "cudnn-frontend DSA namespace not available. Install with "
             "`pip install nvidia-cudnn-frontend[cutedsl]`."
         ) from e
+    if os.environ.get("DSV4_CFE133F", "0") == "1":
+        _cfe_overlay_check()
+        if os.environ.get("DSV4_CFE_IDXDUMP"):
+            _ns = _DsaIndexDump(_ns, os.environ["DSV4_CFE_IDXDUMP"])
     _DSA = _ns
 
 
