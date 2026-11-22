@@ -10,7 +10,7 @@ from weakref import WeakKeyDictionary, proxy
 import torch
 
 from megatron.core.transformer.enums import CudaGraphModule
-from megatron.core.utils import get_attr_wrapped_model
+from megatron.core.utils import ensure_params_ready, get_attr_wrapped_model
 
 
 class _TECudaGraphBackwardDWWrapperMixin:
@@ -151,6 +151,141 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
         return (grad_output,)
 
 
+def _te_cuda_graph_uses_gtp(config) -> bool:
+    """Whether GTP weight sharding is active for any parameter this module can graph."""
+    return (
+        getattr(config, "gtp_weight_remat_size", 1) > 1
+        or getattr(config, "expert_gtp_weight_remat_size", 1) > 1
+    )
+
+
+def _join_graphed_gtp_comms(state, *, finalize: bool) -> None:
+    """Drain GRAPHED-chain GTP work owned by one TE capture or warmup pass.
+
+    A TE graph replays on the caller's stream, and graph capture rejects side-stream work
+    that is not joined before capture ends. Forward passes only issue AG prefetches. Backward
+    passes also issue wgrad reduce-scatters; ``finalize`` accumulates their results into
+    ``main_grad`` inside the same graph and records the DDP grad-ready occurrences that
+    ``_fire_gtp_grad_ready_hooks`` must replay. UNGRAPHED work keeps its eager lifecycle.
+    """
+    from megatron.core.tensor_parallel.gtp_api import is_graphed_chain, wait_async_comms
+
+    params, ag_streams, rs_streams = state.get_comms_for_chains(is_graphed_chain)
+    current_stream = torch.cuda.current_stream()
+    wait_async_comms(graphed_only=True, skip_rs=True, params=params)
+    for stream in ag_streams:
+        current_stream.wait_stream(stream)
+    if finalize:
+        wait_async_comms(graphed_only=True, finalize_after_drain=True, params=params)
+        for stream in rs_streams:
+            current_stream.wait_stream(stream)
+
+
+def _gtp_finalize_hook_plan(finalized_params):
+    """Group captured GRAPHED wgrad finalizations by the RS stream that produced them."""
+    from megatron.core.tensor_parallel.gtp_api import get_rs_stream
+
+    plan = {}
+    for param in finalized_params:
+        stream = get_rs_stream(param.chain_id, param.group)
+        plan.setdefault(stream, (stream, []))[1].append(param)
+    return tuple(plan.values())
+
+
+def _fire_gtp_grad_ready_hooks(plan) -> None:
+    """Replay the DDP grad-ready notifications a captured GTP backward cannot issue itself.
+
+    GTP drives DDP grad-ready manually from ``_handle_megatron_grad_accum``. That hook is a
+    no-op while graphs are captured, so after each backward replay it is fired here, once per
+    captured occurrence (DDP compares the count with what eager iterations observed). The
+    hooks are issued on each RS stream after it is ordered behind the replayed graph, so a
+    bucket reduction they dispatch observes the graph's ``main_grad`` accumulation.
+    """
+    current_stream = torch.cuda.current_stream()
+    for stream, params in plan:
+        stream.wait_stream(current_stream)
+        with torch.cuda.stream(stream):
+            for param in params:
+                # Autograd may still install TE's placeholder wgrad; main_grad holds the result.
+                param.grad = None
+                if hasattr(param, "grad_added_to_main_grad"):
+                    param.grad_added_to_main_grad = True
+                hook = getattr(param, "_grad_accum_hook", None)
+                if hook is not None:
+                    hook()
+
+
+class _TECudaGraphGTPBackwardBoundary(torch.autograd.Function):
+    """Own the GTP communication issued by one TE callable's backward.
+
+    Forward is an identity over the callable's differentiable outputs, so its backward is the
+    first node of that callable's backward. It starts communication tracking and queues a
+    GraphTask-tail callback that drains the tracked GRAPHED work. TE warms up and captures each
+    callable with a separate ``autograd.backward()``, so the drain is part of that callable's
+    backward graph; replay never runs this Python code (see TECudaGraphBackwardReloadSyncFunction).
+    """
+
+    @staticmethod
+    def forward(ctx, layer, *tensors):
+        """Identity."""
+        ctx.layer = layer
+        return tensors if len(tensors) > 1 else tensors[0]
+
+    @staticmethod
+    def backward(ctx, *grads):
+        """Track this callable's backward GTP work and drain it at the GraphTask tail."""
+        from megatron.core.tensor_parallel.gtp_cuda_graphs import (
+            begin_gtp_capture_comms,
+            end_gtp_capture_comms,
+        )
+
+        layer = ctx.layer
+        ctx.layer = None
+        state = begin_gtp_capture_comms()
+
+        def finish_backward_capture():
+            try:
+                _join_graphed_gtp_comms(state, finalize=True)
+            finally:
+                end_gtp_capture_comms(state)
+            # Warmup passes record the same plan; the last capture defines what replay fires.
+            layer._te_cuda_graph_gtp_finalize_plan = _gtp_finalize_hook_plan(state.finalized_params)
+
+        torch.autograd.Variable._execution_engine.queue_callback(finish_backward_capture)
+        return (None, *grads)
+
+
+def _attach_gtp_backward_boundary(layer, outputs):
+    """Route the differentiable capture outputs through the GTP backward boundary."""
+    single = isinstance(outputs, torch.Tensor)
+    flat = [outputs] if single else list(outputs)
+    grad_idx = [
+        i for i, out in enumerate(flat) if isinstance(out, torch.Tensor) and out.requires_grad
+    ]
+    if not grad_idx:
+        return outputs
+    bounded = _TECudaGraphGTPBackwardBoundary.apply(layer, *(flat[i] for i in grad_idx))
+    if isinstance(bounded, torch.Tensor):
+        bounded = (bounded,)
+    for i, out in zip(grad_idx, bounded):
+        flat[i] = out
+    return flat[0] if single else type(outputs)(flat)
+
+
+def _register_gtp_grad_ready_after_replay(outputs, plan) -> None:
+    """Fire the captured grad-ready plan once the replayed backward graph has run."""
+    flat = [outputs] if isinstance(outputs, torch.Tensor) else list(outputs)
+    for out in flat:
+        if isinstance(out, torch.Tensor) and out.grad_fn is not None:
+            # All outputs of one TE graphed callable share its Graphed autograd node; a node
+            # post-hook runs after that node's backward, i.e. after bwd_graph.replay().
+            out.grad_fn.register_hook(
+                lambda grad_inputs, grad_outputs: _fire_gtp_grad_ready_hooks(plan)
+            )
+            return
+    raise RuntimeError("TE CUDA graph replay with GTP produced no differentiable output")
+
+
 class TECudaGraphMixin:
     """Run a Megatron module through Transformer Engine CUDA graphs.
 
@@ -236,6 +371,8 @@ class TECudaGraphMixin:
             if not self.te_cuda_graphs:
                 # Do CUDA Graphs capture.
                 cuda_graph_func = self._te_cuda_graph_capture
+                if _te_cuda_graph_uses_gtp(self.config):
+                    cuda_graph_func = self._te_cuda_graph_capture_with_gtp
             else:
                 # Do CUDA Graphs replay.
                 cuda_graph_func = self._te_cuda_graph_replay
@@ -462,6 +599,31 @@ class TECudaGraphMixin:
         """Capture the entire module by forwarding its inputs to forward()."""
         return self.forward(*args, **kwargs)
 
+    def _te_cuda_graph_capture_with_gtp(self, *args, **kwargs):
+        """Capture this callable while owning the GTP communication it issues.
+
+        The forward drains the GRAPHED all-gather prefetches it issued (including the
+        cross-graph prefetch of the next graphed layer's first weight, which the consumer graph
+        waits on through the weight's external event) and records the GTP weights it read, so
+        replay can publish them first under ``--overlap-param-gather``. Backward ownership is
+        handed to ``_TECudaGraphGTPBackwardBoundary``.
+        """
+        from megatron.core.tensor_parallel.gtp_cuda_graphs import (
+            is_tracking_gtp_capture_comms,
+            track_gtp_capture_comms,
+        )
+
+        if is_tracking_gtp_capture_comms():
+            # An outer graphed callable already owns this work (nested graphable modules).
+            return self._te_cuda_graph_capture(*args, **kwargs)
+        with track_gtp_capture_comms() as comms:
+            outputs = self._te_cuda_graph_capture(*args, **kwargs)
+            _join_graphed_gtp_comms(comms, finalize=False)
+        self._te_cuda_graph_gtp_params_to_ensure_ready = tuple(comms.params_to_ensure_ready)
+        if not torch.is_grad_enabled():
+            return outputs
+        return _attach_gtp_backward_boundary(self, outputs)
+
     def _te_cuda_graph_replay(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Replay the graph and run its continuation with shared offload ordering."""
         try:
@@ -519,7 +681,16 @@ class TECudaGraphMixin:
 
         for hook, hook_args in self.te_cuda_graph_manual_hooks:
             hook(*hook_args)
-        return self.te_cuda_graphs[cg_index](*cudagraph_args, **cudagraph_kwargs)
+        # GTP prefetches can read weights owned by other modules (the next graphed layer's first
+        # weight); the manual hooks above only publish this callable's own modules.
+        gtp_params = getattr(self, "_te_cuda_graph_gtp_params_to_ensure_ready", ())
+        if gtp_params:
+            ensure_params_ready(gtp_params)
+        outputs = self.te_cuda_graphs[cg_index](*cudagraph_args, **cudagraph_kwargs)
+        gtp_plan = getattr(self, "_te_cuda_graph_gtp_finalize_plan", ())
+        if gtp_plan and torch.is_grad_enabled():
+            _register_gtp_grad_ready_after_replay(outputs, gtp_plan)
+        return outputs
 
     def _get_te_cuda_graph_replay_args(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Validate the module's tensor inputs and add TE execution metadata."""
