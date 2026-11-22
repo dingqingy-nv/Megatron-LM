@@ -358,6 +358,12 @@ class CGGMegakernel(MegakernelBackend):
         # posted before the compute, a data-parallel collective); see CggMoE's reserved_sms.  The communicators whose
         # kernels can be resident must be capped (NCCL max_ctas, cga_cluster_size 1) to at most this many CTAs.
         self.reserved_sms = int(option("cgg_reserved_sms", "CGG_RESERVED_SMS", 0))
+        # Per-direction pairs (cgg_smsplit); each falls back to the one pair above (unset = unchanged).
+        d, c = self.dispatch_sms, self.combine_sms
+        self.fwd_dispatch_sms = int(option("cgg_fwd_dispatch_sms", "CGG_FWD_DISPATCH_SMS", d))
+        self.fwd_combine_sms = int(option("cgg_fwd_combine_sms", "CGG_FWD_COMBINE_SMS", c))
+        self.bwd_dispatch_sms = int(option("cgg_bwd_dispatch_sms", "CGG_BWD_DISPATCH_SMS", d))
+        self.bwd_combine_sms = int(option("cgg_bwd_combine_sms", "CGG_BWD_COMBINE_SMS", c))
         self.capacity_factor = float(option("cgg_capacity_factor", "CGG_CAPACITY_FACTOR", 2.0))
         if str(option("cgg_shared_expert_bf16", "CGG_SHARED_EXPERT_BF16", "0")).lower() in ("1", "true"):
             raise ValueError(
@@ -495,6 +501,15 @@ class CGGMegakernel(MegakernelBackend):
                     f"cgg_reserved_sms={self.reserved_sms} needs a CGG hook with CggMoE(reserved_sms=) "
                     "(hook branch cgg-pp-reserve)"
                 )
+            fwd = (self.fwd_dispatch_sms, self.fwd_combine_sms)
+            bwd = (self.bwd_dispatch_sms, self.bwd_combine_sms)
+            # A backward pair only when it differs: a one-pair hook (no bwd_* arguments) keeps working.
+            split = dict(bwd_dispatch_sms=bwd[0], bwd_combine_sms=bwd[1]) if bwd != fwd else {}
+            if split and "bwd_dispatch_sms" not in cgg_layer.CggMoE.__init__.__code__.co_varnames:
+                raise RuntimeError(
+                    f"CGG backward SM pair {bwd[0]}:{bwd[1]} (forward {fwd[0]}:{fwd[1]}) needs a CGG "
+                    "hook with CggMoE(bwd_dispatch_sms=, bwd_combine_sms=) (hook branch cgg-pp-split)"
+                )
             _DRIVER = cgg_layer.CggMoE(
                 ep_group=self.ep_group,
                 num_layers=len(_BACKENDS),
@@ -506,8 +521,9 @@ class CGGMegakernel(MegakernelBackend):
                 capacity=cgg_layer.capacity_rows(
                     tokens, self.topk, self.num_local_experts, self.capacity_factor
                 ),
-                dispatch_sms=self.dispatch_sms,
-                combine_sms=self.combine_sms,
+                dispatch_sms=fwd[0],
+                combine_sms=fwd[1],
+                **split,
                 **({"reserved_sms": self.reserved_sms} if self.reserved_sms else {}),
                 **({"saved_state": "caller"} if self.saved_state == "caller" else {}),
                 # Expert GTP refreshes every call from transient gathered weights: one LayerWeights for all layers.
@@ -522,8 +538,12 @@ class CGGMegakernel(MegakernelBackend):
                 print(
                     f"[CGG] rank {rank}: driver for {len(_BACKENDS)} MoE layers, {inflight} routing slot(s) per "
                     f"layer (cgg_inflight={self.inflight_option}), saved_state={self.saved_state}, "
-                    f"SMs {_DRIVER.num_sms}: dispatch {self.dispatch_sms}, reserved "
-                    f"{getattr(_DRIVER, 'reserved_sms', 0)}, base {_DRIVER.base_d} x {_DRIVER.cluster_size}",
+                    f"SMs {_DRIVER.num_sms}: dispatch:combine forward {_DRIVER.d}:{_DRIVER.c}, "
+                    f"backward {getattr(_DRIVER, 'bwd_d', _DRIVER.d)}:"
+                    f"{getattr(_DRIVER, 'bwd_c', _DRIVER.c)} "
+                    f"(nccl-ep {getattr(_DRIVER, 'nccl_ep_pairs', None)}), "
+                    f"reserved {getattr(_DRIVER, 'reserved_sms', 0)}, "
+                    f"base {_DRIVER.base_d} x {_DRIVER.cluster_size}",
                     flush=True,
                 )
         if getattr(_DRIVER, "saved_state", "layer") != self.saved_state:
