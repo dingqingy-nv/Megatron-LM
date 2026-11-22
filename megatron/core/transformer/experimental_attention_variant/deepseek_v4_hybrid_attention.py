@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 
+import inspect
 import os
 import warnings
 from dataclasses import dataclass
@@ -75,6 +76,20 @@ def _initialize_grouped_output_projection(
 
 def _skip_initialization(weight: torch.Tensor) -> None:
     """Leave the weight uninitialized when ``perform_initialization`` is disabled."""
+
+
+def _batched_linear_batch_dim_kwargs(op_cls) -> dict:
+    """Input batch-dimension kwarg for TE ``BatchedLinear``.
+
+    TE main names it ``input_batch_dim``; some TE 2.22 dev builds name it ``batch_dim``.
+    """
+    try:
+        params = inspect.signature(op_cls).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "input_batch_dim" not in params and "batch_dim" in params:
+        return {"batch_dim": -2}
+    return {"input_batch_dim": -2}
 
 
 @dataclass
@@ -277,7 +292,7 @@ class DSv4HybridAttention(Attention):
                 self.o_local_groups,
                 group_proj_in_size,
                 self.config.o_lora_rank,
-                input_batch_dim=-2,
+                **_batched_linear_batch_dim_kwargs(submodules.linear_o_group_proj),
                 device=device,
                 dtype=self.config.params_dtype,
                 bias=False,
