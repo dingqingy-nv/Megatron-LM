@@ -2159,6 +2159,8 @@ class TransformerConfig(ModelParallelConfig):
                GatedDeltaProduct mixer.
     "shortcut_post_norm": offload the input of the shortcut output normalization.
             Requires moe_shortcut_connection=True.
+    "cgg_moe": offload the CGG MoE backend's saved rows (received tokens and scales, FC1
+    pre-activation); needs moe_megakernel_backend='cgg'.
     """
     min_offloaded_tensor_size: int = 1024 * 1024
     """The minimum size of the tensor to be offloaded."""
@@ -4687,6 +4689,7 @@ class TransformerConfig(ModelParallelConfig):
                 "qkv_linear",
                 "gdp_qkv",
                 "shortcut_post_norm",
+                "cgg_moe",
             }
             invalid_modules = set(self.offload_modules) - allowed_modules
             assert not invalid_modules, (
@@ -4711,7 +4714,7 @@ class TransformerConfig(ModelParallelConfig):
                     "nothing for the gdp_qkv offload group to keep on the host."
                 )
             if self.recompute_granularity == "selective" and "moe" in self.recompute_modules:
-                offload_inside_moe = {"moe_act", "expert_fc1", "fused_group_mlp"} & set(
+                offload_inside_moe = {"moe_act", "expert_fc1", "fused_group_mlp", "cgg_moe"} & set(
                     self.offload_modules
                 )
                 assert not offload_inside_moe, (
@@ -4734,6 +4737,20 @@ class TransformerConfig(ModelParallelConfig):
                 assert (
                     self.fine_grained_offloading_max_inflight_offloads >= 0
                 ), "fine_grained_offloading_max_inflight_offloads must be non-negative when set."
+            if "cgg_moe" in self.offload_modules and self.moe_megakernel_backend != "cgg":
+                raise ValueError(
+                    "offload_modules 'cgg_moe' offloads the CGG MoE backend's saved rows: it needs "
+                    "moe_megakernel_backend='cgg'."
+                )
+            if self.moe_megakernel_backend == "cgg":
+                native_moe_offload = {"expert_fc1", "moe_act", "fused_group_mlp"} & set(
+                    self.offload_modules
+                )
+                if native_moe_offload:
+                    raise ValueError(
+                        f"offload_modules {sorted(native_moe_offload)} name the native expert path, "
+                        "which the CGG backend bypasses (nothing would be offloaded): use 'cgg_moe'."
+                    )
             if "fused_group_mlp" in self.offload_modules:
                 if not self.use_transformer_engine_op_fuser:
                     raise ValueError("fused_group_mlp requires use_transformer_engine_op_fuser.")

@@ -25,6 +25,9 @@ import torch
 from torch import nn
 from torch.distributed import ProcessGroup
 
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.megakernel.parameter_bridge import (
@@ -144,6 +147,20 @@ class CGGMegakernel(MegakernelBackend):
         # kernels and the add are unchanged, so results are bitwise; the backward is unchanged.
         self.se_place = str(option("cgg_se_place", "DSV4_SEPLACE", "0")).lower() in ("1", "true")
         self._defer_join = False
+        # Fine-grained activation offload of CGG's saved rows (offload_modules 'cgg_moe'). The driver then keeps no
+        # saved rows of its own: each forward allocates a set (saved_state='caller') that _CGGAutograd saves through
+        # autograd, so the offload manager's saved-tensor hooks move it to the host after the forward and back
+        # before the backward. CGG_SAVED_STATE=caller selects the same driver mode without offload (A/B control).
+        self.offload_cgg = bool(
+            config.fine_grained_activation_offloading and "cgg_moe" in (config.offload_modules or [])
+        )
+        self.saved_state = (
+            "caller"
+            if self.offload_cgg
+            else str(option("cgg_saved_state", "CGG_SAVED_STATE", "layer")).lower()
+        )
+        if self.saved_state not in ("layer", "caller"):
+            raise ValueError(f"cgg_saved_state must be 'layer' or 'caller', got {self.saved_state!r}")
 
         self.ep_group = ep_group
         self.num_local_experts = num_local_experts
@@ -204,6 +221,13 @@ class CGGMegakernel(MegakernelBackend):
                 ),
                 dispatch_sms=self.dispatch_sms,
                 combine_sms=self.combine_sms,
+                **({"saved_state": "caller"} if self.saved_state == "caller" else {}),
+            )
+        if getattr(_DRIVER, "saved_state", "layer") != self.saved_state:
+            raise RuntimeError(
+                f"CGG driver keeps saved_state={getattr(_DRIVER, 'saved_state', 'layer')!r}, layer "
+                f"{self.layer_index} needs {self.saved_state!r} (offload_modules 'cgg_moe' needs a CGG "
+                "hook with CggMoE(saved_state='caller'))"
             )
         if _DRIVER.tokens != tokens:
             raise RuntimeError(f"CGG driver built for {_DRIVER.tokens} tokens per rank, got {tokens}")
@@ -365,12 +389,18 @@ class CGGMegakernel(MegakernelBackend):
                 "(EPCompOverlap branch b2-se-place)"
             )
         self._defer_join = se_place
+        # One offload group per layer-microbatch: the saved rows _CGGAutograd saves are its only tensors. The commit
+        # after the routed call (before the shared expert) starts the D2H once FC2 is done on the caller stream; the
+        # deferred combine does not read the saved rows.
+        offload_manager = off_interface(self.offload_cgg, x, "cgg_moe")
         try:
-            routed = _CGGAutograd.apply(
-                self, x, router_weights, top_experts, *self.autograd_routed_parameters
-            )
+            with offload_manager as x:
+                routed = _CGGAutograd.apply(
+                    self, x, router_weights, top_experts, *self.autograd_routed_parameters
+                )
         finally:
             self._defer_join = False
+        routed = offload_manager.group_offload(routed, forced_released_tensors=[])
         routed = routed.view(original_shape)
         if shared_expert_fn is None:
             return routed
@@ -402,11 +432,18 @@ class _CGGAutograd(torch.autograd.Function):
     @staticmethod
     def forward(ctx, module: CGGMegakernel, x, router_weights, top_experts, *parameters):
         y = torch.empty_like(x)
+        # saved_state='caller': this call's saved rows, saved through autograd (offloadable); else the driver's own.
+        saved = _DRIVER.new_saved_state() if module.saved_state == "caller" else None
+        extra = {} if saved is None else {"saved": saved}
         if module._defer_join:
             # DSV4_SEPLACE: returns once FC2 is done on the caller stream; CGGMegakernel.forward joins the combine.
-            _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y, defer_join=True)
+            _DRIVER.forward(
+                module.layer_index, x, top_experts, router_weights, out=y, defer_join=True, **extra
+            )
         else:
-            _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y)
+            _DRIVER.forward(module.layer_index, x, top_experts, router_weights, out=y, **extra)
+        if saved is not None:
+            ctx.save_for_backward(*saved)
         ctx.module = module
         return y
 
@@ -425,5 +462,8 @@ class _CGGAutograd(torch.autograd.Function):
         d_router_weights = torch.empty(
             (grad_output.shape[0], module.topk), dtype=torch.float32, device=grad_output.device
         )
-        _DRIVER.backward(module.layer_index, grad_output, dx_out=d_x, dweights_out=d_router_weights)
+        extra = {"saved": tuple(ctx.saved_tensors)} if module.saved_state == "caller" else {}
+        _DRIVER.backward(
+            module.layer_index, grad_output, dx_out=d_x, dweights_out=d_router_weights, **extra
+        )
         return (None, d_x, d_router_weights, None, *module.finish_routed_weight_gradients())
