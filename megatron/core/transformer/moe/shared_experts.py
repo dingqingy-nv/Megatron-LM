@@ -1,6 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import inspect
+import os
 import warnings
 from copy import deepcopy
 from enum import Enum
@@ -138,6 +139,12 @@ class SharedExpertMLP(MLP):
             name=name,
             pg_collection=pg_collection,
         )
+
+        # DSV4_MXPROD (default off): the clamped SwiGLU emits MXFP8 for linear_fc2 / linear_fc1.
+        self._dsv4_mxprod_swiglu = os.getenv("DSV4_MXPROD", "0").lower() in ("1", "true", "yes", "on")
+        if self._dsv4_mxprod_swiglu:
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else "?"
+            print(f"[DSV4_MXPROD] rank {rank}: shared-expert SwiGLU MXFP8 producer enabled", flush=True)
 
         self.use_shared_expert_gate = gate
         if self.use_shared_expert_gate:
