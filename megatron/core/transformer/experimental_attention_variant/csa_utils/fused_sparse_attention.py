@@ -986,6 +986,34 @@ def _ensure_dsa_namespace():
         if os.environ.get("DSV4_CFE_IDXDUMP"):
             _ns = _DsaIndexDump(_ns, os.environ["DSV4_CFE_IDXDUMP"])
     _DSA = _ns
+    if os.environ.get("DSV4_IDXS", "0") == "1":
+        _enable_idxs_topk_stage2()
+
+
+def _enable_idxs_topk_stage2():
+    """DSV4_IDXS=1 (bundle 3 IDX-SMALL / B3): select the memory-level-parallel stage-2 top-k variant
+    (batched pass-2 loads, per-batch slot reservation, shared-memory staged emits) as the process-wide
+    default of the cuDNN-FE compressed top-k. The selected index set is the same radix select; only the slot
+    order within a row and the non-deterministic tie choice can differ (both already unspecified).
+    Off by default: flag off leaves the cuDNN-FE default ("stock") untouched."""
+    try:
+        from cudnn.deepseek_sparse_attention.indexer_top_k import compress_top_k_sm100 as _ctk
+    except ImportError as e:
+        raise RuntimeError("DSV4_IDXS=1 needs cudnn.deepseek_sparse_attention.indexer_top_k") from e
+    if not hasattr(_ctk, "set_stage2_default_variant"):
+        raise RuntimeError(
+            "DSV4_IDXS=1 but this cuDNN-FE has no stage-2 variants "
+            f"({_ctk.__file__}); load the bundle3/idx-small cfe overlay"
+        )
+    variant = os.environ.get("DSV4_IDXS_VARIANT", "mlp")
+    unroll = int(os.environ.get("DSV4_IDXS_UNROLL", "8"))
+    _ctk.set_stage2_default_variant(variant, unroll)
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    print(
+        f"[DSV4_IDXS] rank {rank}: cuDNN-FE stage-2 top-k default variant "
+        f"{_ctk.get_stage2_default_variant()} ({_ctk.__file__})",
+        flush=True,
+    )
 
 
 # ---------------------------------------------------------------------------
