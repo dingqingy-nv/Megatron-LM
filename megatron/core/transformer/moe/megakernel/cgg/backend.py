@@ -4,7 +4,10 @@
 A measurement hook, not the proper integration. MCore owns routing, parameters, DDP, the optimizer and the
 checkpoint format. CGG's driver (``cgg_layer.CggMoE`` from the EPCompOverlap ``cgg-quick-hook`` branch on
 PYTHONPATH) runs dispatch, the routed experts and combine, and reduce-adds the routed weight gradients into
-FP32 ``main_grad`` (H1). The shared expert is MCore's native module.
+FP32 ``main_grad`` (H1). The shared expert is MCore's native module, which MoELayer builds and runs
+(``shared_experts_compute``, so its recompute, TP/GTP sharding and hooks are the native ones). MoELayer hands
+the backend that call as ``shared_expert_fn`` so the backend chooses where it runs: after the routed forward,
+or with DSV4_SEPLACE=1 inside the forward combine window.
 
 FC1 rows are read gate|up interleaved in 32-row blocks (CGG's GLU layout). It is the same parameter with a
 differently ordered gate/up split; under i.i.d. init the model is distributed identically, but checkpoints do
@@ -16,7 +19,7 @@ from __future__ import annotations
 import os
 import warnings
 from types import MethodType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 from torch import nn
@@ -90,10 +93,15 @@ class CGGMegakernel(MegakernelBackend):
         config: TransformerConfig,
         ep_group: ProcessGroup,
         routed_experts: nn.Module,
-        shared_experts: nn.Module,
+        shared_experts: nn.Module | None,
         num_local_experts: int,
     ) -> None:
         super().__init__()
+        if shared_experts is not None:
+            raise ValueError(
+                "CGG does not fuse the shared expert: MoELayer owns and runs it "
+                "(megakernel_fuses_shared_expert is False for 'cgg')"
+            )
         if not config.gradient_accumulation_fusion:
             raise ValueError("CGG writes routed dW into main_grad: gradient_accumulation_fusion=True")
         if not (config.fp8 is not None and config.fp8_recipe == "mxfp8" and config.fp8_param):
@@ -125,10 +133,11 @@ class CGGMegakernel(MegakernelBackend):
         self.dispatch_sms = int(option("cgg_dispatch_sms", "CGG_DISPATCH_SMS", 56))
         self.combine_sms = int(option("cgg_combine_sms", "CGG_COMBINE_SMS", 48))
         self.capacity_factor = float(option("cgg_capacity_factor", "CGG_CAPACITY_FACTOR", 2.0))
-        # The native shared expert in BF16 (cgg_shared_expert_bf16): built BF16 by the factory, and run with TE's
-        # FP8 autocast off, since the model-wide MXFP8 autocast would otherwise quantize it.
-        self.shared_expert_bf16 = str(option("cgg_shared_expert_bf16", "CGG_SHARED_EXPERT_BF16", "0")).lower() in (
-            "1", "true")
+        if str(option("cgg_shared_expert_bf16", "CGG_SHARED_EXPERT_BF16", "0")).lower() in ("1", "true"):
+            raise ValueError(
+                "cgg_shared_expert_bf16 is not supported on this tree: MoELayer builds the native "
+                "shared expert with the model's own precision"
+            )
         # DSV4_SEPLACE=1 (bundle-2 S2 test hook, off by default): launch the shared expert in the forward combine
         # window. The caller stream waits for FC2's completion only (not the combine), runs the shared expert beside
         # the combine (which holds the 48 combine SMs), then joins the combine before routed + shared. Inputs,
@@ -150,8 +159,6 @@ class CGGMegakernel(MegakernelBackend):
                 name = f"routed_{prefix}_weight{expert}"
                 self.register_parameter(name, module.get_parameter(f"weight{expert}"))
                 names.append(name)
-        # The native shared expert, called but not registered here: MoELayer owns it and its checkpoint entries.
-        object.__setattr__(self, "_shared_experts", shared_experts)
         # MegatronModule.set_is_first_microbatch resets this once per optimizer iteration.
         self.is_first_microbatch = True
         # PP1: each layer's forward is differentiated before that layer runs forward again (the driver keeps one
@@ -211,7 +218,9 @@ class CGGMegakernel(MegakernelBackend):
         atoms."""
         if not self.is_first_microbatch:
             return
-        from megatron.core.transformer.moe.megakernel.mok.weights import _require_compact_mxfp8_scales
+        from megatron.core.transformer.moe.megakernel.mok.weights import (
+            _require_compact_mxfp8_scales,
+        )
 
         weights = driver.layers[self.layer_index].weights
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
@@ -318,9 +327,23 @@ class CGGMegakernel(MegakernelBackend):
                 setattr(new_param, key, value)
         return out
 
+    # MoELayer passes its native shared-expert call as ``shared_expert_fn`` (see MoELayer.forward).
+    schedules_shared_expert = True
+
     def forward(
-        self, hidden_states: torch.Tensor, probs: torch.Tensor, routing_map: torch.Tensor
-    ) -> torch.Tensor:
+        self,
+        hidden_states: torch.Tensor,
+        probs: torch.Tensor,
+        routing_map: torch.Tensor,
+        shared_expert_fn: Optional[Callable[[], torch.Tensor]] = None,
+    ):
+        """Routed experts through CGG; returns ``routed`` or, with ``shared_expert_fn``,
+        ``(routed, shared)``.
+
+        ``shared_expert_fn`` runs MoELayer's native shared expert on the layer input. It is
+        called after the routed forward, as the fused hook did, or with DSV4_SEPLACE=1 while the
+        routed combine is still in flight. MoELayer adds the two outputs.
+        """
         original_shape = hidden_states.shape
         x = hidden_states.reshape(-1, original_shape[-1]).contiguous()
         probs = probs.reshape(x.shape[0], -1)
@@ -335,7 +358,7 @@ class CGGMegakernel(MegakernelBackend):
                     "(the hook keeps one set of saved rows per layer: PP1, no interleaving)"
                 )
             self._backward_pending = True
-        se_place = self.se_place
+        se_place = self.se_place and shared_expert_fn is not None
         if se_place and not hasattr(driver, "join_forward"):
             raise RuntimeError(
                 "DSV4_SEPLACE=1 needs a CGG driver with forward(defer_join=) and join_forward() "
@@ -348,14 +371,11 @@ class CGGMegakernel(MegakernelBackend):
             )
         finally:
             self._defer_join = False
+        routed = routed.view(original_shape)
+        if shared_expert_fn is None:
+            return routed
         try:
-            if self.shared_expert_bf16:
-                import transformer_engine.pytorch as te
-
-                with te.fp8_autocast(enabled=False):
-                    shared = self._shared_experts(hidden_states)
-            else:
-                shared = self._shared_experts(hidden_states)
+            shared = shared_expert_fn()
         finally:
             if se_place:
                 # The routed y is written by the combine on CGG's comm stream: join before it is read.
@@ -368,12 +388,12 @@ class CGGMegakernel(MegakernelBackend):
                 print(
                     f"[DSV4_SEPLACE] rank {rank}: shared expert launched in the CGG forward combine window "
                     f"(defer_join + join_forward, layer {self.layer_index}, "
-                    f"shared_expert_bf16={self.shared_expert_bf16})",
+                    "shared expert run by MoELayer.shared_experts_compute)",
                     flush=True,
                 )
         if isinstance(shared, tuple):
             shared = shared[0]
-        return routed.view(original_shape) + shared
+        return routed, shared
 
 
 class _CGGAutograd(torch.autograd.Function):

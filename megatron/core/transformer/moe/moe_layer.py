@@ -952,9 +952,18 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                     "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
                 )
 
+            # A backend that schedules the native shared expert itself (CGG) gets the
+            # shared_experts_compute call and returns (routed, shared); MoELayer still owns
+            # the shared expert and adds the two outputs in postprocess.
+            backend_schedules_shared = (
+                not self.megakernel_fuses_shared_expert
+                and self.use_shared_expert
+                and getattr(self.megakernel_experts, "schedules_shared_expert", False)
+            )
+
             def megakernel_forward(hidden_states, padding_mask):
                 shared_output = None
-                if not self.megakernel_fuses_shared_expert:
+                if not self.megakernel_fuses_shared_expert and not backend_schedules_shared:
                     shared_output = self.shared_experts_compute(hidden_states)
                 probs, routing_map = self.route(
                     hidden_states,
@@ -965,8 +974,19 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
                 if self.megakernel_fuses_shared_expert:
                     return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
+                layer_input = hidden_states
                 hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
-                output = apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
+                if backend_schedules_shared:
+                    output, shared_output = apply_module(self.megakernel_experts)(
+                        hidden_states,
+                        probs,
+                        routing_map,
+                        shared_expert_fn=lambda: self.shared_experts_compute(layer_input),
+                    )
+                else:
+                    output = apply_module(self.megakernel_experts)(
+                        hidden_states, probs, routing_map
+                    )
                 return self.postprocess(output, shared_output)
 
             if self.moe_layer_recompute and self.training:

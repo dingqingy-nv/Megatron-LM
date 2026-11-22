@@ -87,15 +87,6 @@ def build_megakernel_backend(
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
 
 
-def _cgg_shared_expert_bf16(config: TransformerConfig) -> bool:
-    import os
-
-    value = (config.moe_megakernel_backend_config or {}).get(
-        "cgg_shared_expert_bf16", os.environ.get("CGG_SHARED_EXPERT_BF16", "0")
-    )
-    return str(value).lower() in ("1", "true")
-
-
 def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> TransformerConfig:
     """Return the config used to construct backend-compatible shared experts."""
     backend = config.moe_megakernel_backend
@@ -107,15 +98,6 @@ def prepare_megakernel_shared_expert_config(config: TransformerConfig) -> Transf
         )
 
         return prepare_shared_expert_config(config)
-    if backend == "cgg":
-        # CGG runs MCore's native shared expert: the model's own (MXFP8) config, or BF16 when asked.
-        if _cgg_shared_expert_bf16(config):
-            from megatron.core.transformer.moe.megakernel.mok.weights import (
-                prepare_shared_expert_config,
-            )
-
-            return prepare_shared_expert_config(config)
-        return config
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
 
 
@@ -130,10 +112,4 @@ def megakernel_shared_expert_init_context(config: TransformerConfig):
         # MOK consumes native BF16 shared weights. Disable any model-wide TE
         # fp8_model_init context while the authoritative MCore module is built.
         return get_fp8_disabled_context(config, is_init=True)
-    if backend == "cgg":
-        if _cgg_shared_expert_bf16(config):
-            from megatron.core.fp8_utils import get_fp8_disabled_context
-
-            return get_fp8_disabled_context(config, is_init=True)
-        return nullcontext()
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
