@@ -518,6 +518,49 @@ def test_prebuild_thd_cp_partition_routes_preserves_mixed_device_fallback(monkey
     assert packed_seq_params.thd_cp_host_cu_seqlens_kv == [0, 8, 40]
 
 
+def test_prebuild_thd_cp_partition_routes_uses_host_boundaries_without_device_reads(monkeypatch):
+    """Caller-supplied CPU boundaries replace every device-to-host read of cu_seqlens."""
+    cu_q = torch.tensor([0, 16, 40, 40], dtype=torch.int32)
+    cu_kv = torch.tensor([0, 8, 40, 40], dtype=torch.int32)
+    expected_route = build_thd_cp_partition_route(cu_q, cp_size=2, cp_rank=1)
+
+    def fail_materialize(cu_seqlens):
+        raise AssertionError("device cu_seqlens must not be read when host copies are given")
+
+    monkeypatch.setattr(
+        context_parallel_layout_routes, "_materialize_thd_cu_seqlens_to_list", fail_materialize
+    )
+    packed_seq_params = SimpleNamespace(
+        qkv_format="thd",
+        cu_seqlens_q=torch.empty(4, device="meta", dtype=torch.int32),
+        cu_seqlens_q_padded=None,
+        cu_seqlens_kv=torch.empty(4, device="meta", dtype=torch.int32),
+        cu_seqlens_kv_padded=None,
+        cp_partition_route=None,
+    )
+
+    prebuild_thd_cp_partition_routes(
+        packed_seq_params,
+        _FakeGroup(size=2, rank=1),
+        device=torch.device("cpu"),
+        cu_seqlens_host=cu_q,
+        cu_seqlens_kv_host=cu_kv,
+    )
+
+    assert packed_seq_params.thd_cp_host_cu_seqlens_q == [0, 16, 40]
+    assert packed_seq_params.thd_cp_host_cu_seqlens_kv == [0, 8, 40]
+    _assert_thd_routes_equal(packed_seq_params.cp_partition_route, expected_route)
+
+    with pytest.raises(ValueError, match="cu_seqlens_host has 3 entries"):
+        prebuild_thd_cp_partition_routes(
+            packed_seq_params,
+            _FakeGroup(size=2, rank=1),
+            device=torch.device("cpu"),
+            cu_seqlens_host=cu_q[:3],
+            cu_seqlens_kv_host=cu_kv,
+        )
+
+
 def test_prebuild_thd_cp_partition_routes_raises_route_errors():
     packed_seq_params = SimpleNamespace(
         qkv_format="thd",

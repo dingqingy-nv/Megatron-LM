@@ -325,13 +325,44 @@ def get_thd_cp_partition_route(
     return getattr(packed_seq_params, "cp_partition_route", None)
 
 
+def _host_thd_cu_seqlens_list(
+    cu_seqlens_host: torch.Tensor, cu_seqlens: torch.Tensor, name: str
+) -> List[int]:
+    """Compact a caller-supplied CPU copy of ``cu_seqlens`` without touching the device tensor."""
+    if cu_seqlens_host.device.type != "cpu":
+        raise ValueError(f"{name} must be a CPU tensor, got device {cu_seqlens_host.device}.")
+    host = cu_seqlens_host.reshape(-1)
+    if host.numel() != cu_seqlens.numel():
+        raise ValueError(
+            f"{name} has {host.numel()} entries but the packed metadata boundaries have "
+            f"{cu_seqlens.numel()}."
+        )
+    return _compact_thd_cu_seqlens_list(host.to(dtype=torch.long).tolist(), host)
+
+
 def prebuild_thd_cp_partition_routes(
     packed_seq_params: Optional["PackedSeqParams"],
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     *,
     device: Optional[torch.device] = None,
+    cu_seqlens_host: Optional[torch.Tensor] = None,
+    cu_seqlens_kv_host: Optional[torch.Tensor] = None,
 ) -> None:
-    """Prebuild the THD CP layout route for a packed microbatch."""
+    """Prebuild the THD CP layout route for a packed microbatch.
+
+    Args:
+        packed_seq_params: THD metadata that receives ``cp_partition_route``.
+        cp_group: CP group; defaults to ``packed_seq_params.cp_group``.
+        device: Route device; defaults to the device of the metadata's boundaries.
+        cu_seqlens_host: Optional CPU copy of the Q boundaries this function selects
+            (``cu_seqlens_q_padded`` when present, else ``cu_seqlens_q``).
+        cu_seqlens_kv_host: Optional CPU copy of the KV boundaries
+            (``cu_seqlens_kv_padded`` when present, else ``cu_seqlens_kv``).
+
+    With the host copies the route and the host boundary lists are built without a
+    device-to-host synchronization, which otherwise blocks the CPU behind the queued
+    work of the previous microbatch.
+    """
     if packed_seq_params is None or getattr(packed_seq_params, "qkv_format", None) != "thd":
         return
     if cp_group is None:
@@ -364,7 +395,16 @@ def prebuild_thd_cp_partition_routes(
         else getattr(packed_seq_params, "cu_seqlens_kv", None)
     )
     with nvtx_range("cp_layout/thd/route"):
-        host_q, host_kv = _materialize_compact_thd_qkv_cu_seqlens(cu_q, cu_kv)
+        if cu_seqlens_host is None:
+            host_q, host_kv = _materialize_compact_thd_qkv_cu_seqlens(cu_q, cu_kv)
+        else:
+            host_q = _host_thd_cu_seqlens_list(cu_seqlens_host, cu_q, "cu_seqlens_host")
+            if cu_kv is None or cu_kv is cu_q:
+                host_kv = host_q
+            elif cu_seqlens_kv_host is not None:
+                host_kv = _host_thd_cu_seqlens_list(cu_seqlens_kv_host, cu_kv, "cu_seqlens_kv_host")
+            else:
+                host_kv = _compact_thd_cu_seqlens_to_list(cu_kv)
         route = _build_thd_cp_partition_route_from_host(host_q, cp_size, cp_rank, device=device)
 
     packed_seq_params.cp_partition_route = route
