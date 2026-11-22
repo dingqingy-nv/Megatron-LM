@@ -32,6 +32,7 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.aligned_hca import (
     aligned_hca_cp_rank,
+    aligned_hca_headtail_desc,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.fused_compressor import (
     maybe_compress_thd_fused,
@@ -3926,7 +3927,21 @@ class CompressedSparseAttention(MegatronModule):
         # ---- Step 7b: sparse attention path ----------------------------------
         if self.use_fused_kernels:
             hca_cp_rank = None
-            if self.config.hca_aligned_backward and indexer is None:
+            hca_cp_size = cp_size
+            if self.config.hca_aligned_backward and indexer is None and zz_layout is not None:
+                # DSV4_ZZ: two aligned calls (virtual ranks r and 2N-1-r of CP 2N).
+                hca_cp_rank = aligned_hca_headtail_desc(
+                    query,
+                    kv_full_thd,
+                    packed_seq_params,
+                    cp_group,
+                    window_size=self.window_size,
+                    compress_ratio=ratio,
+                    boundary_rows=d_window,
+                )
+                if hca_cp_rank is not None:
+                    hca_cp_size = 2 * cp_size
+            elif self.config.hca_aligned_backward and indexer is None:
                 hca_cp_rank = aligned_hca_cp_rank(
                     query,
                     kv_full_thd,
@@ -3947,7 +3962,7 @@ class CompressedSparseAttention(MegatronModule):
                 kv_reconstruction_parts=kv_reconstruction_parts,
                 out_rope=fused_out_rope,
                 hca_cp_rank=hca_cp_rank,
-                hca_cp_size=cp_size,
+                hca_cp_size=hca_cp_size,
             )
         else:
             output = unfused_compressed_sparse_attn(
