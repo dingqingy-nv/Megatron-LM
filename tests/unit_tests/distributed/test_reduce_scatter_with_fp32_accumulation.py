@@ -77,6 +77,30 @@ class TestReduceScatterWithFP32Accumulation:
                 torch.allclose(tensor1_shard, tensor2_shard) == baseline_reduce_scatter_in_fp32
             ), f"{get_non_matching_values(tensor1_shard, tensor2_shard)}"
 
+    @pytest.mark.parametrize("async_op", [True, False])
+    def test_output_view_of_tensor_requiring_grad(self, async_op: bool):
+        """The output shard may view a buffer that requires grad (seen on the DSV4 rung with
+        Adam + MXFP8 reuse_grad_buf_for_mxfp8_param_ag); the c10d reduce-scatter accepts it, and so
+        must this implementation."""
+        rank = Utils.rank
+        world_size = Utils.world_size
+        base = torch.rand(world_size * 1024, device='cuda', dtype=torch.bfloat16)
+        expected = base.detach().float().clone()
+        torch.distributed.all_reduce(expected)
+        expected = shard_buffer(expected, world_size)[rank].bfloat16()
+        base.requires_grad_(True)
+        output = shard_buffer(base, world_size)[rank]
+        handle = reduce_scatter_with_fp32_accumulation(
+            output,
+            base.detach(),
+            op=torch.distributed.ReduceOp.SUM,
+            group=None,
+            async_op=async_op,
+        )
+        if async_op:
+            handle.wait()
+        torch.testing.assert_close(output.detach(), expected, rtol=1e-2, atol=1e-2)
+
     @pytest.mark.parametrize("axis_size", [2, 4, 8, 16])
     def test_power_of_two_prescale_equals_scaling_the_fp32_sum(self, axis_size: int):
         """Pre-scaling BF16 by 1/2^k is exact, which is why GTP pre-scales its 1/gtp_remat mean
