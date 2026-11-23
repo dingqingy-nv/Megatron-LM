@@ -25,6 +25,9 @@ roundings. Checks:
 B runs the default wgrad mode 'overwrite' (the driver stores each backward's dW over unzeroed scratch). B0 repeats it
 with CGG_EGTP_WGRAD_OVERWRITE=0 (zeroed scratch, reduce-add): outputs must equal B0's bitwise, the last layer's shard
 main_grads (summed over both microbatches) within the same FP32 noise as A' vs A (2e-5), layer 0's within 2e-3.
+BB repeats B with CGG_EGTP_WGRAD_RS_BF16=1 (opt-in: BF16 dW from the wgrad epilogue, plain BF16 reduce-scatter):
+outputs bitwise equal to B's, every shard main_grad finite and within 2^-7 of B's (BF16's spacing at 1.0; the
+measured relative error is printed: the numerics of the opt-in path end to end).
 
 Needs a Rubin node and the CGG hook (CGG_HOOK_ROOT: EPCompOverlap branch cgg-egtp with its nccl-ep build) and
 CUDA_DEVICE_MAX_CONNECTIONS unset.
@@ -111,9 +114,12 @@ def _run(egtp, wgrad_mode="accumulate"):
     from megatron.core.models.gpt.moe_module_specs import get_moe_module_spec
     from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+        _GTP_PARAMS,
         classify_gtp_remat_chains,
         configure_gtp_remat_from_recipe,
+        get_global_GTP_cache,
         is_gtp_param,
+        reset_gtp_state,
         wait_for_gtp_grad_reduction_on_current_stream,
     )
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -122,6 +128,11 @@ def _run(egtp, wgrad_mode="accumulate"):
     device = torch.device("cuda", torch.cuda.current_device())
     rank = dist.get_rank()
     ps.destroy_model_parallel()
+    # Several expert-GTP runs per process: forget the previous model's prefetch chains (stale last-weight links),
+    # params and gathered buffers.
+    reset_gtp_state()
+    _GTP_PARAMS.clear()
+    get_global_GTP_cache().clear()
     ps.initialize_model_parallel(
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=1,
@@ -230,6 +241,9 @@ def test_cgg_egtp_matches_cgg(monkeypatch):
         monkeypatch.setenv("CGG_EGTP_WGRAD_OVERWRITE", "0")
         out_b0, _, _, g_b0, ep_b0, egtp_rank_b0, _ = _run(egtp=True, wgrad_mode="accumulate")
         monkeypatch.delenv("CGG_EGTP_WGRAD_OVERWRITE")
+        monkeypatch.setenv("CGG_EGTP_WGRAD_RS_BF16", "1")
+        out_bb, _, _, g_bb, ep_bb, egtp_rank_bb, _ = _run(egtp=True, wgrad_mode="overwrite_bf16")
+        monkeypatch.delenv("CGG_EGTP_WGRAD_RS_BF16")
     finally:
         for key, value in saved_gtp.items():
             setattr(GTP_CONFIG, key, value)
@@ -301,6 +315,21 @@ def test_cgg_egtp_matches_cgg(monkeypatch):
             failures.append(name)
             continue
         check(name, _rel(grad_b, g_b0[key]), 2e-5 if n == NUM_LAYERS - 1 else 2e-3)
+    # Opt-in BF16 expert wgrads (BB) against the FP32 path (B).
+    assert (ep_bb, egtp_rank_bb) == (ep_b, egtp_rank)
+    for mb in range(MICROBATCHES):
+        check(f"mb {mb} output, BF16 wgrad RS vs FP32", _rel(out_bb[mb], out_b[mb]), 0.0)
+    worst_bb = 0.0
+    for key, grad_b in sorted(g_b.items()):
+        n, fc, j = key
+        name = f"layer {n} {fc} local expert {j} shard main_grad, BF16 wgrad RS vs FP32"
+        if not bool(torch.isfinite(g_bb[key]).all()):
+            print(f"[rank {rank}] FAIL {name}: non-finite elements", flush=True)
+            failures.append(name)
+            continue
+        worst_bb = max(worst_bb, _rel(g_bb[key], grad_b))
+        check(name, _rel(g_bb[key], grad_b), 2.0**-7)
+    print(f"[rank {rank}] BF16 wgrad RS (EGTP{EGTP}) vs FP32 path: worst shard main_grad rel {worst_bb:.3e}", flush=True)
     verdict = torch.tensor([len(failures)], device="cuda")
     dist.all_reduce(verdict)
     assert int(verdict) == 0, failures

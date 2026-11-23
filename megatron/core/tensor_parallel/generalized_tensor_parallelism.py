@@ -512,6 +512,29 @@ def finalize_gtp_forward_counts(model) -> None:
                 _GTP_PENDING_WGRAD_ACCUM.add(param)
 
 
+def _add_reduced_wgrads(main_grads, wgrads) -> None:
+    """``main_grad += wgrad`` pairwise, for reduce-scattered wgrad shards.
+
+    A wgrad narrower than its main_grad (the BF16 shard sum of a weight that opted out of the
+    FP32-accumulating reduce-scatter, into an FP32 main_grad) is widened first: the cast is exact,
+    so the result is bitwise the mixed-dtype add's, but cast plus same-dtype add runs ~2x faster
+    than the mixed add, which takes PyTorch's unvectorized dynamic-cast kernel (0.18 vs 0.39 ms
+    per DSV4 Pro expert layer on Rubin). One pair at a time bounds the widened copy to one shard.
+    Anything else keeps the plain (fused for several) add.
+    """
+    widen = [
+        w.dtype != m.dtype and w.element_size() < m.element_size()
+        for m, w in zip(main_grads, wgrads)
+    ]
+    if any(widen):
+        for main_grad, wgrad, cast in zip(main_grads, wgrads, widen):
+            main_grad.add_(wgrad.to(main_grad.dtype) if cast else wgrad)
+    elif len(main_grads) == 1:
+        main_grads[0].add_(wgrads[0])
+    else:
+        torch._foreach_add_(list(main_grads), list(wgrads))
+
+
 def _wgrad_pool_put(buf: torch.Tensor, ready_event=None):
     """Return a pool-owned buffer for reuse (no-op for untagged buffers; see
     _wgrad_pool_get). Pass a recorded event if prior use may still be in flight."""
@@ -1288,6 +1311,9 @@ def _init_gtp_runtime_attrs(obj):
     obj._wgrad_accum_enabled = False  # static per-weight opt-in
     obj._wgrad_accum_buf = None  # the buffer being summed into; non-None == a flush is owed
     obj._wgrad_accum_window = WgradAccumulationWindow()
+    # Per-weight opt-out of GTP_CONFIG.reduce_scatter_with_fp32_accumulation, read on the group leader: False sends
+    # its wgrads through the plain reduce-scatter in their own dtype (the CGG backend's opt-in BF16 expert wgrads).
+    obj._gtp_rs_fp32_accumulation = True
     # Chain identity (GRAPHED/UNGRAPHED). Defaults to UNGRAPHED; classify_gtp_chains(model)
     # walks the model at init (after set_cuda_graph_modules) and reclassifies on param name +
     # active cuda_graph_modules.
@@ -2338,9 +2364,11 @@ class GTPShardedParam(torch.nn.Parameter):
                 self.rs_event.record()
                 if finalize_grad:
                     cache = get_global_GTP_cache()
+                    _add_reduced_wgrads(
+                        [w.main_grad for w in self._weights],
+                        [cache.get(w._rs_ticket) for w in self._weights],
+                    )
                     for w in self._weights:
-                        wgrad_rs = cache.get(w._rs_ticket)
-                        w.main_grad.add_(wgrad_rs)
                         cache.release(w._rs_ticket)
                     # Fire grad-ready AFTER all adds (separate loop so a bucket-completing
                     # grad-ready can't dispatch the RS before a sibling's add). With autograd
@@ -2466,11 +2494,13 @@ class GTPShardedParam(torch.nn.Parameter):
 
         wgrads, release_bufs = self._prepare_wgrad_reduce_scatter_inputs(wgrads)
 
-        # fp32-accum all-to-all: skipped at size <= 2 and on symm-registered groups. Its shard
-        # sum stays FP32 all the way into main_grad.add_, so a BF16 main_grad rounds once per
-        # microbatch instead of once into a BF16 output and again on the add.
+        # fp32-accum all-to-all: skipped at size <= 2, on symm-registered groups and for weights
+        # that opted out (_gtp_rs_fp32_accumulation). Its shard sum stays FP32 all the way into
+        # main_grad.add_, so a BF16 main_grad rounds once per microbatch instead of once into a
+        # BF16 output and again on the add.
         fp32_accumulation = (
             GTP_CONFIG.reduce_scatter_with_fp32_accumulation
+            and getattr(self, "_gtp_rs_fp32_accumulation", True)
             and self.group.size() > 2
             and not uses_gtp_symm_pool(self.group, collective="rs")
         )
@@ -2677,10 +2707,7 @@ class GTPShardedParam(torch.nn.Parameter):
             )
             self._record_wgrad_ring_slots_ready()
             nvtx_range_push(f"{nvtx_label}.gtp_wgrad_accum")
-            if len(weights) == 1:
-                weights[0].main_grad.add_(wgrads[0])
-            else:
-                torch._foreach_add_([p.main_grad for p in weights], wgrads)
+            _add_reduced_wgrads([p.main_grad for p in weights], wgrads)
             nvtx_range_pop(f"{nvtx_label}.gtp_wgrad_accum")
             result = [self._handle_megatron_grad_accum(p) for p in weights]
             # The sync RS is complete: hand the inputs to the shared release path.
@@ -2718,11 +2745,8 @@ class GTPShardedParam(torch.nn.Parameter):
                 next_weights = self.next_w._weights
                 wgrads = [cache.get(w._rs_ticket) for w in next_weights]
                 nvtx_range_push(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
-                # Only batch with _foreach_add_ when finalizing multiple (routed) weights.
-                if len(next_weights) == 1:
-                    next_weights[0].main_grad.add_(wgrads[0])
-                else:
-                    torch._foreach_add_([w.main_grad for w in next_weights], wgrads)
+                # Batched with _foreach_add_ only when finalizing multiple (routed) weights.
+                _add_reduced_wgrads([w.main_grad for w in next_weights], wgrads)
                 nvtx_range_pop(f"{self.next_w._debug_name}.gtp_wgrad_accum_deferred")
                 for w in next_weights:
                     self._handle_megatron_grad_accum(w)
@@ -3101,10 +3125,12 @@ def wait_async_comms(
             if need_fallback_accumulation:
                 cache = get_global_GTP_cache()
                 param.rs_event.wait()
+                _add_reduced_wgrads(
+                    [w.main_grad for w in param._weights],
+                    [cache.get(w._rs_ticket) for w in param._weights],
+                )
                 for w in param._weights:
                     w._set_rs_state(GTPWeightState.NONE)
-                    wgrad_rs = cache.get(w._rs_ticket)
-                    w.main_grad.add_(wgrad_rs)
                     cache.release(w._rs_ticket)
                     if hasattr(w, "grad_added_to_main_grad"):
                         w.grad_added_to_main_grad = True

@@ -23,7 +23,9 @@ LayerWeights for every layer (CggMoE(shared_weights=True)), refreshed from the g
 backward's scratch holds that backward's dW only (gradient accumulation happens in ``main_grad``, at the
 reduce-scatter's add), so by default the driver stores the dW over it (wgrad mode 'overwrite', which writes every
 element, zeros for an expert without rows) instead of reduce-adding into zeroed scratch (cgg_egtp_wgrad_overwrite /
-CGG_EGTP_WGRAD_OVERWRITE=0: the zeroed scratch, bitwise the same gradients).
+CGG_EGTP_WGRAD_OVERWRITE=0: the zeroed scratch, bitwise the same gradients). Opt-in cgg_egtp_wgrad_rs_bf16 /
+CGG_EGTP_WGRAD_RS_BF16=1 (numerics change): the dW rounds once to BF16 in the wgrad epilogue (BF16 scratch) and GTP
+reduce-scatters it in BF16 with the plain reduce-scatter instead of the FP32-accumulating one.
 """
 
 from __future__ import annotations
@@ -350,6 +352,19 @@ class CGGMegakernel(MegakernelBackend):
             )
             if str(option("cgg_egtp_wgrad_overwrite", "CGG_EGTP_WGRAD_OVERWRITE", "1")).lower() in ("1", "true"):
                 self.wgrad_mode = "overwrite"
+            # Opt-in BF16 expert wgrads: the driver rounds each dW once to BF16 in its epilogue (wgrad mode
+            # 'overwrite_bf16') and GTP reduce-scatters them in BF16 with the plain reduce-scatter (half the scratch
+            # and wire bytes, no FP32 all-to-all + local sum); main_grad still adds the BF16 shard sum in its dtype.
+            if str(option("cgg_egtp_wgrad_rs_bf16", "CGG_EGTP_WGRAD_RS_BF16", "0")).lower() in ("1", "true"):
+                if self.wgrad_mode != "overwrite":
+                    raise ValueError(
+                        "cgg_egtp_wgrad_rs_bf16 needs the overwrite wgrad mode (cgg_egtp_wgrad_overwrite=1)"
+                    )
+                self.wgrad_mode = "overwrite_bf16"
+                for leader in self._gtp_leaders:
+                    leader._gtp_rs_fp32_accumulation = False
+        elif str(option("cgg_egtp_wgrad_rs_bf16", "CGG_EGTP_WGRAD_RS_BF16", "0")).lower() in ("1", "true"):
+            warnings.warn("cgg_egtp_wgrad_rs_bf16 applies to expert GTP only: ignored", stacklevel=2)
         self._fc1_names, self._fc2_names = [], []
         # Aliases of the MCore-owned Parameters, so DDP's forward pre-hook waits for their param-gather buckets.
         for expert in range(num_local_experts):
@@ -391,8 +406,9 @@ class CGGMegakernel(MegakernelBackend):
                 ) from exc
             if self.wgrad_mode != "accumulate" and self.wgrad_mode not in getattr(cgg_layer, "WGRAD_MODES", ()):
                 raise RuntimeError(
-                    f"CGG wgrad mode {self.wgrad_mode!r} needs a CGG hook with CggMoE(wgrad_modes=) (hook branch "
-                    "cgg-egtp-lean); set cgg_egtp_wgrad_overwrite / CGG_EGTP_WGRAD_OVERWRITE=0 for an older hook"
+                    f"CGG wgrad mode {self.wgrad_mode!r} needs a CGG hook with that CggMoE(wgrad_modes=) mode (hook "
+                    "branch cgg-egtp-lean); for an older hook set CGG_EGTP_WGRAD_OVERWRITE=0 and "
+                    "CGG_EGTP_WGRAD_RS_BF16=0"
                 )
             _DRIVER = cgg_layer.CggMoE(
                 ep_group=self.ep_group,
@@ -546,13 +562,15 @@ class CGGMegakernel(MegakernelBackend):
             self._weights_checked = getattr(self, "_weights_checked", 0) + 1
 
     def egtp_wgrad_buffers(self) -> tuple[list, list]:
-        """Full-size FP32 wgrad scratch per local expert (fc1, fc2), from GTP's wgrad pool, for one backward: the
-        driver writes that backward's dW into it and finalize_group_grads reduce-scatters it into the shard main_grad
-        (recycling it once the collective has read it). FP32 whatever main_grad's dtype: a BF16 main_grad then rounds
-        once, at the reduce-scatter's add. Wgrad mode 'overwrite' stores every element (zeros for an expert without
-        rows), so the scratch is handed over as is; 'accumulate' reduce-adds, so it is zeroed first."""
+        """Full-size wgrad scratch per local expert (fc1, fc2), from GTP's wgrad pool, for one backward: the driver
+        writes that backward's dW into it and finalize_group_grads reduce-scatters it into the shard main_grad
+        (recycling it once the collective has read it). FP32 whatever main_grad's dtype (a BF16 main_grad then rounds
+        once, at the reduce-scatter's add), except BF16 in wgrad mode 'overwrite_bf16'. The overwrite modes store
+        every element (zeros for an expert without rows), so the scratch is handed over as is; 'accumulate'
+        reduce-adds, so it is zeroed first."""
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import _wgrad_pool_get
 
+        dtype = torch.bfloat16 if self.wgrad_mode == "overwrite_bf16" else torch.float32
         buffers = []
         for leader in self._gtp_leaders:
             group = []
@@ -561,14 +579,14 @@ class CGGMegakernel(MegakernelBackend):
                     # GTP's cross-backward accumulation window (output layer only) would hand back a buffer that
                     # already holds a sum: neither mode may write over it or zero it.
                     raise RuntimeError(f"CGG expert GTP: {w._debug_name} is inside a GTP wgrad accumulation window")
-                if w.main_grad.dtype == torch.float32:
+                if w.main_grad.dtype == dtype:
                     buf = w.get_wgrad_tensor()
                 else:
-                    buf = _wgrad_pool_get(tuple(w._unsharded_shape), torch.float32, w.device)
-                if buf.dtype != torch.float32 or tuple(buf.shape) != tuple(w._unsharded_shape):
+                    buf = _wgrad_pool_get(tuple(w._unsharded_shape), dtype, w.device)
+                if buf.dtype != dtype or tuple(buf.shape) != tuple(w._unsharded_shape):
                     raise RuntimeError(
                         f"CGG expert GTP: wgrad scratch {tuple(buf.shape)} {buf.dtype} for "
-                        f"{w._debug_name}, expected FP32 {tuple(w._unsharded_shape)}"
+                        f"{w._debug_name}, expected {dtype} {tuple(w._unsharded_shape)}"
                     )
                 group.append(buf)
             buffers.append(group)
