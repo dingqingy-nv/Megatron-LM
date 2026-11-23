@@ -125,10 +125,120 @@ def _unswizzle(atoms: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
 
 
 def _swizzle(compact: torch.Tensor, out: torch.Tensor) -> None:
-    """Compact E8M0 [rows, K/32] -> the GEMMs' SF atoms (rows % 128 == 0, K % 128 == 0), into ``out``."""
+    """Compact E8M0 [rows, K/32] -> the GEMMs' SF atoms (rows % 128 == 0, K % 128 == 0), into ``out``.
+
+    An atom's 4 scales along K are 4 consecutive bytes of a compact row, so a contiguous, 4-byte aligned ``compact``
+    moves as int32 words: 0.024 vs 0.043 ms of GPU time for a DSV4 Pro layer's rowwise scales (6 experts) on Rubin.
+    Anything else takes the byte permute."""
     rows, blocks = compact.shape
+    try:
+        words, out_words = compact.view(torch.int32), out.view(torch.int32)
+    except RuntimeError:  # not contiguous along K, or not 4-byte aligned
+        words = None
+    if words is not None:
+        out_words.view(rows // 128, blocks // 4, 32, 4).copy_(
+            words.view(rows // 128, 4, 32, blocks // 4).permute(0, 3, 2, 1)
+        )
+        return
     out.view(rows // 128, blocks // 4, 32, 4, 4).copy_(
         compact.reshape(rows // 128, 4, 32, blocks // 4, 4).permute(0, 3, 2, 1, 4)
+    )
+
+
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # the FC2 columnwise^T transpose then falls back to a strided copy_
+    triton = None
+
+if triton is not None:
+
+    @triton.jit
+    def _byte_transpose_kernel(src, dst, rows, cols, BLOCK: tl.constexpr):
+        """dst [cols, rows] = src [rows, cols]^T, 1-byte elements, one BLOCK x BLOCK tile per program."""
+        r = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        inside = (r < rows)[:, None] & (c < cols)[None, :]
+        tile = tl.load(src + r[:, None].to(tl.int64) * cols + c[None, :], mask=inside)
+        tl.store(dst + c[:, None].to(tl.int64) * rows + r[None, :], tl.trans(tile), mask=tl.trans(inside))
+
+
+_BYTE_TRANSPOSE_BLOCK = 64
+
+
+def _byte_transpose_impl() -> str:
+    """CGG_FC2T_TRANSPOSE: 'triton' (default; 'torch' without Triton), 'te' or 'torch' (see _byte_transpose)."""
+    impl = os.environ.get("CGG_FC2T_TRANSPOSE", "triton").lower()
+    if impl not in ("triton", "te", "torch"):
+        raise ValueError(f"CGG_FC2T_TRANSPOSE={impl!r}: one of triton, te, torch")
+    return "torch" if impl == "triton" and triton is None else impl
+
+
+def _use_toolkit_ptxas() -> None:
+    """SM107: Triton's bundled ptxas-blackwell rejects sm_107a, the toolkit's (CUDA_HOME, else PATH) takes it (as the
+    CGG hook's Triton kernels do); other devices keep Triton's own."""
+    import shutil
+
+    if tuple(torch.cuda.get_device_capability()) != (10, 7) or "TRITON_PTXAS_BLACKWELL_PATH" in os.environ:
+        return
+    home = os.environ.get("CUDA_HOME")
+    ptxas = os.path.join(home, "bin", "ptxas") if home else shutil.which("ptxas")
+    if not ptxas or not os.path.exists(ptxas):
+        raise RuntimeError("CGG FC2 transpose (Triton) on SM107: set CUDA_HOME or put a CUDA 13.x ptxas on PATH")
+    os.environ["TRITON_PTXAS_BLACKWELL_PATH"] = ptxas
+
+
+def _byte_transpose(src: torch.Tensor, out: torch.Tensor) -> None:
+    """``out`` [N, M] = ``src`` [M, N] transposed, both contiguous 1-byte tensors (E4M3 codes). GPU time for the six
+    [7168, 3072] FC2 experts of a DSV4 Pro layer on Rubin: strided ``copy_`` of the transposed view 0.405 ms (byte
+    gathers at ~0.65 TB/s), TE's FP8 transpose 0.034 ms. CGG_FC2T_TRANSPOSE picks the kernel:
+      triton (default)  a tiled Triton transpose;
+      te                tex.fp8_transpose. Its first use compiles TE's NVRTC transpose mid-run, and the expert-GTP proxy
+                        then segfaulted at process exit, after training, in TE's thread-local cuDNN norm-plan registry
+                        (jobs 123778, 124258, 124396; clean with NVTE_DISABLE_NVRTC=1 or without this call);
+      torch             the strided copy_.
+    All three write the same bytes."""
+    rows, cols = src.shape
+    if tuple(out.shape) != (cols, rows) or not (src.is_contiguous() and out.is_contiguous()):
+        raise RuntimeError(f"_byte_transpose: {tuple(src.shape)} -> {tuple(out.shape)} (both contiguous)")
+    src, out = src.view(torch.uint8), out.view(torch.uint8)
+    impl = _byte_transpose_impl()
+    if impl == "triton":
+        _use_toolkit_ptxas()
+        block = _BYTE_TRANSPOSE_BLOCK
+        grid = (triton.cdiv(rows, block), triton.cdiv(cols, block))
+        _byte_transpose_kernel[grid](src, out, rows, cols, BLOCK=block, num_warps=4)
+    elif impl == "te":
+        import transformer_engine.pytorch  # noqa: F401  (loads transformer_engine_torch)
+        import transformer_engine_torch as tex
+
+        tex.fp8_transpose(src, tex.DType.kFloat8E4M3, out=out)
+    else:
+        out.copy_(src.t())
+
+
+_BYTE_TRANSPOSE_WARMED = set()
+
+
+def _warm_up_byte_transpose(rows: int, cols: int, device) -> None:
+    """Run _byte_transpose once for [rows, cols] on the calling (main) thread at construction, so its kernel compiles
+    here (Triton JIT, or TE's NVRTC) rather than inside the first backward, on every rank at once."""
+    key = (rows, cols, str(device), _byte_transpose_impl())
+    if key[-1] == "torch" or key in _BYTE_TRANSPOSE_WARMED:
+        return
+    _BYTE_TRANSPOSE_WARMED.add(key)
+    src = torch.zeros((rows, cols), dtype=torch.uint8, device=device)
+    _byte_transpose(src, torch.empty((cols, rows), dtype=torch.uint8, device=device))
+    torch.cuda.synchronize(device)
+
+
+def _swizzle_transposed(scales: torch.Tensor, out: torch.Tensor) -> None:
+    """``_swizzle(scales.t(), out)`` for columnwise scales [K/32, rows], as one strided copy instead of a transposing
+    reshape copy plus the permute copy (the same GPU time on Rubin, half the launches; a TE transpose into compact
+    rows plus the int32 swizzle measured slower, 0.045 vs 0.036 ms per layer)."""
+    blocks, rows = scales.shape
+    out.view(rows // 128, blocks // 4, 32, 4, 4).copy_(
+        scales.view(blocks // 4, 4, rows // 128, 4, 32).permute(2, 0, 4, 3, 1)
     )
 
 
@@ -233,6 +343,10 @@ class CGGMegakernel(MegakernelBackend):
             self._gtp_leaders = (
                 _gtp_group_leader(fc1, num_local_experts, "fc1"),
                 _gtp_group_leader(fc2, num_local_experts, "fc2"),
+            )
+            # The FC2 columnwise^T transpose runs every backward: compile its kernel here, on the main thread.
+            _warm_up_byte_transpose(
+                self.hidden_size, self.intermediate_size, torch.device("cuda", torch.cuda.current_device())
             )
             if str(option("cgg_egtp_wgrad_overwrite", "CGG_EGTP_WGRAD_OVERWRITE", "1")).lower() in ("1", "true"):
                 self.wgrad_mode = "overwrite"
@@ -367,17 +481,22 @@ class CGGMegakernel(MegakernelBackend):
 
     def _refresh_columnwise(self, weights, fc1_weights, fc2_weights) -> list:
         """What the backward reads: FC2 columnwise^T codes copied [I, H] (along H) with their atoms, FC1 columnwise
-        atoms; returns the FC1 columnwise codes FC1 dgrad reads in place (blocked along 2I)."""
+        atoms; returns the FC1 columnwise codes FC1 dgrad reads in place (blocked along 2I).
+
+        The FC2 codes cannot be read in place: dGLU consumes the BWD dispatch's signals, and that scheduler takes one
+        dense B (a uniform per-expert stride; no per-expert address table), while GTP gathers each expert into its own
+        buffer. So they are transposed per backward, by a tiled transpose kernel (_byte_transpose, byte-exact, ~10x a
+        strided copy_); the columnwise scales swizzle from their transposed view in one strided copy."""
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
         u8 = lambda t: t.view(torch.uint8)
         fc1_columnwise = []
         for e, (w1, w2) in enumerate(zip(fc1_weights, fc2_weights)):
             fc1_columnwise.append(_te_attr(w1, "columnwise_data"))
-            _swizzle(_te_attr(w1, "_columnwise_scale_inv").view(i2 // 32, h).t(),
-                     weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
-            u8(weights.fc2_t)[e * i:(e + 1) * i].copy_(u8(_te_attr(w2, "columnwise_data")).view(h, i).t())
-            _swizzle(_te_attr(w2, "_columnwise_scale_inv").view(h // 32, i).t(),
-                     weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
+            _swizzle_transposed(_te_attr(w1, "_columnwise_scale_inv").view(i2 // 32, h),
+                                weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
+            _byte_transpose(u8(_te_attr(w2, "columnwise_data")).view(h, i), u8(weights.fc2_t)[e * i:(e + 1) * i])
+            _swizzle_transposed(_te_attr(w2, "_columnwise_scale_inv").view(h // 32, i),
+                                weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
         return fc1_columnwise
 
     # ---- expert GTP ----
