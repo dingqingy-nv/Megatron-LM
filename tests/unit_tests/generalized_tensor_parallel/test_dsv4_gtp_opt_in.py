@@ -359,8 +359,13 @@ def _run_parity(layer_number, *, distopt, thd, cp=1, num_sequence_shards=1, step
         failures = []
         # Sharding only moves where a weight lives: the gathered weight, hence the forward, is
         # bitwise the dev GTP4 one. Backward differs by bf16 accumulation/reduction order only.
-        if not torch.equal(runs["opt_in"][0][3], runs["dev"][0][3]):
+        # Under THD CP a GTP-sharded compressor projects one compacted input instead of local
+        # rows plus halo (one gather per weight), so its GEMM shapes, and hence bits, can differ.
+        out_opt, out_dev = runs["opt_in"][0][3], runs["dev"][0][3]
+        if not thd and not torch.equal(out_opt, out_dev):
             failures.append("step0 forward output differs from dev GTP4")
+        if thd and (err := _rel_error(out_opt, out_dev, pg)) > 1e-2:
+            failures.append(f"step0 forward output vs dev GTP4: {err:.3e} > 1e-2")
         for (step, kind, name), err in vs_dev.items():
             if kind == "grad" and err > 5e-2:
                 failures.append(f"step0 grad {name} vs dev GTP4: {err:.3e} > 5e-2")
@@ -444,10 +449,48 @@ def test_sbhd_gtp4_matches_gtp1(layer_number, distopt):
 def test_thd_cp_folded_gtp4_matches_gtp1(layer_number):
     """CP2 folded into GTP4 (two sequence shards, two batch shards), as in the 64-GPU recipe.
 
-    The CP compressor projects local rows and the halo through two calls of the same sharded
-    linear (two GTP consumes per forward); the reference is ordinary CP2 x DP2.
+    A GTP-sharded CP compressor projects one compacted input (one GTP consume per weight per
+    forward); the reference is ordinary CP2 x DP2, which projects local rows and halo separately.
     """
     _run_parity(layer_number, distopt=False, thd=True, cp=1, num_sequence_shards=2)
+
+
+@pytest.mark.parametrize("layer_number", [2, 3], ids=["csa", "hca"])
+def test_thd_cp_gtp_compressor_projects_once(layer_number):
+    """Under GTP + CP each compressor linear runs once per forward, so its weight is gathered once.
+
+    Without GTP (the dev layout) the CP compressor projects local rows and the halo through two
+    calls of the same linear; under GTP the second call would be an on-demand gather.
+    """
+    if dist.get_world_size() != 4:
+        pytest.skip("Requires 4 ranks")
+    try:
+        for opt_in, expected in (([], 2), (OPT_IN, 1)):
+            model, opt, pg, _ = _build(
+                layer_number, 4, num_sequence_shards=2, opt_in=opt_in, thd=True
+            )
+            linears = {
+                name: module
+                for name, module in model.module.named_modules()
+                if name.endswith(("compressor.linear_wkv", "compressor.linear_wgate"))
+            }
+            assert linears, "no compressor linears found"
+            calls = dict.fromkeys(linears, 0)
+            handles = [
+                module.register_forward_pre_hook(
+                    lambda _m, _a, name=name: calls.__setitem__(name, calls[name] + 1)
+                )
+                for name, module in linears.items()
+            ]
+            try:
+                _step(model, opt, pg, 0, thd=True)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            assert calls == dict.fromkeys(linears, expected), f"opt_in={opt_in}: {calls}"
+    finally:
+        ps.destroy_model_parallel()
+        reset_gtp_state()
 
 
 def test_checkpoint_round_trip(tmp_path_dist_ckpt):

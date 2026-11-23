@@ -17,6 +17,7 @@ from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary
 from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams, resolve_cp_group
 from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.tensor_parallel.generalized_tensor_parallelism import is_gtp_param
 from megatron.core.tensor_parallel.mappings import (
     _AsyncCollectiveHandle,
     async_gather_from_sequence_parallel_region,
@@ -1321,18 +1322,24 @@ class Compressor(MegatronModule):
         return kv
 
     def _cp_requires_single_projection(self) -> bool:
-        """Whether wgrad's per-call contract requires the original CP projection.
+        """Whether to project one compacted CP input instead of local rows plus halo.
 
-        FSDP sets ``overwrite_main_grad`` in the linear pre-forward unshard hook.
+        Required by wgrad's per-call contract (deferred wgrad, FSDP). FSDP sets
+        ``overwrite_main_grad`` in the linear pre-forward unshard hook.
         ``_forward_thd_cp`` inspects the flag before that hook runs, so also use
-        wrapping state that exists as soon as FSDP is constructed.
+        wrapping state that exists as soon as FSDP is constructed. Also used for
+        GTP weights, so each weight is gathered once per direction.
         """
         if self.config.delay_wgrad_compute:
             return True
-        return any(
-            _weight_requires_single_cp_projection(linear.weight)
-            for linear in (self.linear_wkv, self.linear_wgate)
-        )
+        linears = (self.linear_wkv, self.linear_wgate)
+        # GTP gathers a sharded weight on every linear call. Projecting the local rows
+        # and the halo separately would gather each weight twice per direction, and the
+        # second gather has no prefetch in flight, so it runs synchronously on the
+        # compute stream and re-issues the next weight's prefetch.
+        if any(is_gtp_param(linear.weight) for linear in linears):
+            return True
+        return any(_weight_requires_single_cp_projection(linear.weight) for linear in linears)
 
     def _forward_thd_cp(
         self,
