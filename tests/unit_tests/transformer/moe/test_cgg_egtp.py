@@ -22,6 +22,9 @@ roundings. Checks:
     B-vs-A difference printed beside the A'-vs-A control;
   * GTP gathered the exact bytes A quantized (CGG_HOOK_CHECK_WEIGHTS=1 asserts each rank's own rows of the gather
     against its shard, and the driver's operands against the gather).
+B runs the default wgrad mode 'overwrite' (the driver stores each backward's dW over unzeroed scratch). B0 repeats it
+with CGG_EGTP_WGRAD_OVERWRITE=0 (zeroed scratch, reduce-add): outputs must equal B0's bitwise, the last layer's shard
+main_grads (summed over both microbatches) within the same FP32 noise as A' vs A (2e-5), layer 0's within 2e-3.
 
 Needs a Rubin node and the CGG hook (CGG_HOOK_ROOT: EPCompOverlap branch cgg-egtp with its nccl-ep build) and
 CUDA_DEVICE_MAX_CONNECTIONS unset.
@@ -97,9 +100,10 @@ def _reset_cgg():
     cgg._BACKENDS.clear()
 
 
-def _run(egtp):
+def _run(egtp, wgrad_mode="accumulate"):
     """Build the two layers, load the masters, run the microbatches. Returns (outputs, input grads, router grads,
-    {(layer, 'fc1'|'fc2', local expert): main_grad}, ep rank, egtp rank, expert-DP group)."""
+    {(layer, 'fc1'|'fc2', local expert): main_grad}, ep rank, egtp rank, expert-DP group). ``wgrad_mode``: the CGG
+    backend's expected wgrad mode."""
     from transformer_engine.common.recipe import MXFP8BlockScaling
     from transformer_engine.pytorch import fp8_model_init
 
@@ -151,6 +155,7 @@ def _run(egtp):
     with torch.no_grad():
         for n, layer in enumerate(layers):
             assert layer.megakernel_experts is not None and layer.megakernel_experts.egtp == egtp
+            assert layer.megakernel_experts.wgrad_mode == wgrad_mode, layer.megakernel_experts.wgrad_mode
             layer.router.weight.copy_(
                 torch.randn(layer.router.weight.shape, generator=router_g, device=device) * 0.05
             )
@@ -221,7 +226,10 @@ def test_cgg_egtp_matches_cgg(monkeypatch):
         # A's expert grads summed over expert DP: the same tokens as B's EGTP group.
         for grad in g_a.values():
             dist.all_reduce(grad, group=expt_dp_a)
-        out_b, dx_b, dr_b, g_b, ep_b, egtp_rank, _ = _run(egtp=True)
+        out_b, dx_b, dr_b, g_b, ep_b, egtp_rank, _ = _run(egtp=True, wgrad_mode="overwrite")
+        monkeypatch.setenv("CGG_EGTP_WGRAD_OVERWRITE", "0")
+        out_b0, _, _, g_b0, ep_b0, egtp_rank_b0, _ = _run(egtp=True, wgrad_mode="accumulate")
+        monkeypatch.delenv("CGG_EGTP_WGRAD_OVERWRITE")
     finally:
         for key, value in saved_gtp.items():
             setattr(GTP_CONFIG, key, value)
@@ -279,6 +287,20 @@ def test_cgg_egtp_matches_cgg(monkeypatch):
                     2e-5 if n == NUM_LAYERS - 1 else 2e-3,
                     _rel(control, reference),
                 )
+    # Wgrad mode 'overwrite' (B) against zeroed scratch (B0), the same placement. A call's dW is not bitwise
+    # reproducible (the dispatch places an expert's rows in arrival order, the wgrad sums them in that order), so the
+    # main_grads compare within the A'-vs-A noise; NaN would mean an element the overwrite did not write.
+    assert (ep_b0, egtp_rank_b0) == (ep_b, egtp_rank)
+    for mb in range(MICROBATCHES):
+        check(f"mb {mb} output, overwrite vs zeroed scratch", _rel(out_b[mb], out_b0[mb]), 0.0)
+    for key, grad_b in sorted(g_b.items()):
+        n, fc, j = key
+        name = f"layer {n} {fc} local expert {j} shard main_grad, overwrite vs zeroed scratch"
+        if not bool(torch.isfinite(grad_b).all()):
+            print(f"[rank {rank}] FAIL {name}: non-finite elements", flush=True)
+            failures.append(name)
+            continue
+        check(name, _rel(grad_b, g_b0[key]), 2e-5 if n == NUM_LAYERS - 1 else 2e-3)
     verdict = torch.tensor([len(failures)], device="cuda")
     dist.all_reduce(verdict)
     assert int(verdict) == 0, failures

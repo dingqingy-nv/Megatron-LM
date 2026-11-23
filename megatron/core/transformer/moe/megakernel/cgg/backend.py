@@ -17,9 +17,13 @@ Expert GTP (``expert_tensor_parallel_num_weight_shards`` > 1): each rank holds a
 MXFP8 weight and GTP gathers the full weight per use. The backend drives GTP's grouped-weight protocol itself,
 as TE's GroupedLinear does: ``materialize_group_for_forward`` (rowwise, fc1 then fc2: the two prefetch chains
 gather the next layer's group one block ahead) before every forward; ``materialize_group_for_backward``
-(columnwise, fc2 then fc1) before every backward; the routed dW reduce-adds into full-size FP32 scratch from
-GTP's wgrad pool, which ``finalize_group_grads`` reduce-scatters into the shard ``main_grad``. The driver then
-keeps one LayerWeights for every layer (CggMoE(shared_weights=True)), refreshed from the gathered buffers per call.
+(columnwise, fc2 then fc1) before every backward; the routed dW goes into full-size FP32 scratch from GTP's wgrad
+pool, which ``finalize_group_grads`` reduce-scatters into the shard ``main_grad``. The driver then keeps one
+LayerWeights for every layer (CggMoE(shared_weights=True)), refreshed from the gathered buffers per call. Each
+backward's scratch holds that backward's dW only (gradient accumulation happens in ``main_grad``, at the
+reduce-scatter's add), so by default the driver stores the dW over it (wgrad mode 'overwrite', which writes every
+element, zeros for an expert without rows) instead of reduce-adding into zeroed scratch (cgg_egtp_wgrad_overwrite /
+CGG_EGTP_WGRAD_OVERWRITE=0: the zeroed scratch, bitwise the same gradients).
 """
 
 from __future__ import annotations
@@ -221,11 +225,17 @@ class CGGMegakernel(MegakernelBackend):
                 stacklevel=2,
             )
         self._gtp_leaders = None
+        # The driver's wgrad mode (cgg_layer.WGRAD_MODES): 'accumulate' reduce-adds into main_grad (or, under expert
+        # GTP with cgg_egtp_wgrad_overwrite=0, into zeroed scratch); 'overwrite' stores each backward's dW over
+        # expert GTP's per-call scratch, so it needs no zeroing.
+        self.wgrad_mode = "accumulate"
         if self.egtp:
             self._gtp_leaders = (
                 _gtp_group_leader(fc1, num_local_experts, "fc1"),
                 _gtp_group_leader(fc2, num_local_experts, "fc2"),
             )
+            if str(option("cgg_egtp_wgrad_overwrite", "CGG_EGTP_WGRAD_OVERWRITE", "1")).lower() in ("1", "true"):
+                self.wgrad_mode = "overwrite"
         self._fc1_names, self._fc2_names = [], []
         # Aliases of the MCore-owned Parameters, so DDP's forward pre-hook waits for their param-gather buckets.
         for expert in range(num_local_experts):
@@ -265,6 +275,11 @@ class CGGMegakernel(MegakernelBackend):
                     "moe_megakernel_backend='cgg' needs EPCompOverlap (branch cgg-quick-hook) on PYTHONPATH "
                     "and libnccl_ep on LD_LIBRARY_PATH"
                 ) from exc
+            if self.wgrad_mode != "accumulate" and self.wgrad_mode not in getattr(cgg_layer, "WGRAD_MODES", ()):
+                raise RuntimeError(
+                    f"CGG wgrad mode {self.wgrad_mode!r} needs a CGG hook with CggMoE(wgrad_modes=) (hook branch "
+                    "cgg-egtp-lean); set cgg_egtp_wgrad_overwrite / CGG_EGTP_WGRAD_OVERWRITE=0 for an older hook"
+                )
             _DRIVER = cgg_layer.CggMoE(
                 ep_group=self.ep_group,
                 num_layers=len(_BACKENDS),
@@ -281,6 +296,8 @@ class CGGMegakernel(MegakernelBackend):
                 **({"saved_state": "caller"} if self.saved_state == "caller" else {}),
                 # Expert GTP refreshes every call from transient gathered weights: one LayerWeights for all layers.
                 **({"shared_weights": True} if self.egtp else {}),
+                # Every layer shares one configuration, so one wgrad mode compiled (the default: 'accumulate').
+                **({"wgrad_modes": (self.wgrad_mode,)} if self.wgrad_mode != "accumulate" else {}),
             )
         if getattr(_DRIVER, "saved_state", "layer") != self.saved_state:
             raise RuntimeError(
@@ -294,6 +311,11 @@ class CGGMegakernel(MegakernelBackend):
             raise RuntimeError(
                 "Expert GTP with CGG needs a CGG hook with CggMoE(shared_weights=True) and "
                 "update_main_grads (hook branch cgg-egtp)"
+            )
+        if self.wgrad_mode not in getattr(_DRIVER, "wgrad_modes", ("accumulate",)):
+            raise RuntimeError(
+                f"CGG driver has wgrad modes {getattr(_DRIVER, 'wgrad_modes', ('accumulate',))}, layer "
+                f"{self.layer_index} needs {self.wgrad_mode!r}"
             )
         return _DRIVER
 
@@ -405,16 +427,21 @@ class CGGMegakernel(MegakernelBackend):
             self._weights_checked = getattr(self, "_weights_checked", 0) + 1
 
     def egtp_wgrad_buffers(self) -> tuple[list, list]:
-        """Zeroed full-size FP32 wgrad scratch per local expert (fc1, fc2), from GTP's wgrad pool: the driver
-        reduce-adds into it and finalize_group_grads reduce-scatters it into the shard main_grad (recycling it once
-        the collective has read it). FP32 whatever main_grad's dtype: a BF16 main_grad then rounds once, at the
-        reduce-scatter's add."""
+        """Full-size FP32 wgrad scratch per local expert (fc1, fc2), from GTP's wgrad pool, for one backward: the
+        driver writes that backward's dW into it and finalize_group_grads reduce-scatters it into the shard main_grad
+        (recycling it once the collective has read it). FP32 whatever main_grad's dtype: a BF16 main_grad then rounds
+        once, at the reduce-scatter's add. Wgrad mode 'overwrite' stores every element (zeros for an expert without
+        rows), so the scratch is handed over as is; 'accumulate' reduce-adds, so it is zeroed first."""
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import _wgrad_pool_get
 
         buffers = []
         for leader in self._gtp_leaders:
             group = []
             for w in leader._weights:
+                if getattr(w, "_wgrad_accum_buf", None) is not None:
+                    # GTP's cross-backward accumulation window (output layer only) would hand back a buffer that
+                    # already holds a sum: neither mode may write over it or zero it.
+                    raise RuntimeError(f"CGG expert GTP: {w._debug_name} is inside a GTP wgrad accumulation window")
                 if w.main_grad.dtype == torch.float32:
                     buf = w.get_wgrad_tensor()
                 else:
@@ -426,7 +453,8 @@ class CGGMegakernel(MegakernelBackend):
                     )
                 group.append(buf)
             buffers.append(group)
-        torch._foreach_zero_(buffers[0] + buffers[1])
+        if self.wgrad_mode == "accumulate":
+            torch._foreach_zero_(buffers[0] + buffers[1])
         return buffers[0], buffers[1]
 
     @torch.no_grad()
@@ -665,7 +693,8 @@ class _CGGAutograd(torch.autograd.Function):
         if module.egtp:
             module.refresh_weights_egtp_backward(_DRIVER)
             fc1_wgrads, fc2_wgrads = module.egtp_wgrad_buffers()
-            _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads)
+            mode = {} if module.wgrad_mode == "accumulate" else {"mode": module.wgrad_mode}
+            _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads, **mode)
         else:
             _DRIVER.set_main_grads(
                 module.layer_index,
