@@ -171,6 +171,22 @@ def print_offload_summary_table(
     torch.distributed.barrier(group=process_group)
 
 
+def _is_weight_for_offload(tensor) -> bool:
+    """Weights are never activations, whatever object the saved-tensor hook receives.
+
+    Autograd hands the pack hook an alias of a saved parameter, not the Parameter object, so
+    Python-level markers (and isinstance(torch.nn.Parameter)) are lost; a distributed weight's
+    tensor subclass still reports ``is_distributed_weight`` (TE DistributedWeight protocol, e.g.
+    GTP_MXFP8Tensor).
+    """
+    return (
+        isinstance(tensor, torch.nn.Parameter)
+        or bool(getattr(tensor, "_is_param", False))
+        or bool(getattr(tensor, "is_gtp_weight_remat", False))
+        or bool(getattr(tensor, "is_distributed_weight", False))
+    )
+
+
 class OffloadTensorPool:
     """
     Memory pool for efficient allocation and deallocation of tensors.
@@ -1178,7 +1194,7 @@ class ChunkOffloadHandler:
             ),
         )
         return (
-            not isinstance(tensor, torch.nn.Parameter)
+            not _is_weight_for_offload(tensor)
             and not torch_stray_tensor
             and tensor.device.type == "cuda"
         )
