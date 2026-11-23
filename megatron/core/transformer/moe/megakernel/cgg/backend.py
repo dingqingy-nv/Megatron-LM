@@ -12,6 +12,14 @@ or with DSV4_SEPLACE=1 inside the forward combine window.
 FC1 rows are read gate|up interleaved in 32-row blocks (CGG's GLU layout). It is the same parameter with a
 differently ordered gate/up split; under i.i.d. init the model is distributed identically, but checkpoints do
 not transfer between this backend and MoK or the native path. The routed SwiGLU runs unclamped.
+
+Expert GTP (``expert_tensor_parallel_num_weight_shards`` > 1): each rank holds a row shard of every local expert's
+MXFP8 weight and GTP gathers the full weight per use. The backend drives GTP's grouped-weight protocol itself,
+as TE's GroupedLinear does: ``materialize_group_for_forward`` (rowwise, fc1 then fc2: the two prefetch chains
+gather the next layer's group one block ahead) before every forward; ``materialize_group_for_backward``
+(columnwise, fc2 then fc1) before every backward; the routed dW reduce-adds into full-size FP32 scratch from
+GTP's wgrad pool, which ``finalize_group_grads`` reduce-scatters into the shard ``main_grad``. The driver then
+keeps one LayerWeights for every layer (CggMoE(shared_weights=True)), refreshed from the gathered buffers per call.
 """
 
 from __future__ import annotations
@@ -73,6 +81,38 @@ def _load_cgg_from_hook_root() -> None:
     os.environ.setdefault("NCCL_HOME", "/usr")        # NCCL device headers: /usr/include
     os.environ.setdefault("NCCL_EP_HT_PULL_PUSH", "1")
     ctypes.CDLL(os.path.join(build, "lib", "libnccl_ep.so.0"), mode=ctypes.RTLD_GLOBAL)
+
+
+def _as_list(value) -> list:
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _gtp_group_leader(module: nn.Module, num_local_experts: int, name: str):
+    """The GTP group leader (weight0) of a routed GroupedLinear under expert GTP, checked for the protocol CGG drives:
+    one native-MXFP8 group over every local expert."""
+    from megatron.core.tensor_parallel.generalized_tensor_parallelism import is_gtp_param
+
+    leader = module.get_parameter("weight0")
+    weights = getattr(leader, "weight_list", None)
+    if not is_gtp_param(leader) or weights is None or len(weights) != num_local_experts:
+        raise ValueError(
+            f"CGG with expert GTP: routed {name}.weight0 must lead a GTP group over all {num_local_experts} local "
+            "experts (moe_grouped_gemm with split per-expert weights)"
+        )
+    if not getattr(leader, "_gtp_native_fp8", False):
+        raise ValueError(
+            f"CGG with expert GTP: routed {name} must be native MXFP8 GTP shards (fp8_param with MXFP8), so GTP "
+            "gathers the MXFP8 bytes CGG reads"
+        )
+    for e, w in enumerate(weights):
+        if w is not module.get_parameter(f"weight{e}"):
+            raise ValueError(f"CGG with expert GTP: {name} GTP group member {e} is not weight{e}")
+        if getattr(w, "pad_length", 0):
+            raise ValueError(
+                f"CGG with expert GTP: {name}.weight{e} shard is padded ({w.pad_length} rows); CGG needs "
+                "evenly divided expert rows"
+            )
+    return leader
 
 
 def _unswizzle(atoms: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
@@ -169,6 +209,23 @@ class CGGMegakernel(MegakernelBackend):
         self.topk = config.moe_router_topk
         self.num_experts = config.num_moe_experts
         fc1, fc2 = routed_experts.linear_fc1, routed_experts.linear_fc2
+        # Expert GTP: the routed weights are row shards; GTP's group leaders (weight0) gather them per call.
+        # Decided by the parameters themselves (they are sharded when the expert GTP group has > 1 rank).
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import is_gtp_param
+
+        self.egtp = is_gtp_param(fc1.get_parameter("weight0"))
+        if self.egtp != (config.expert_gtp_weight_remat_size > 1):
+            warnings.warn(
+                f"CGG: routed experts are {'' if self.egtp else 'not '}GTP-sharded but "
+                f"expert_gtp_weight_remat_size={config.expert_gtp_weight_remat_size}",
+                stacklevel=2,
+            )
+        self._gtp_leaders = None
+        if self.egtp:
+            self._gtp_leaders = (
+                _gtp_group_leader(fc1, num_local_experts, "fc1"),
+                _gtp_group_leader(fc2, num_local_experts, "fc2"),
+            )
         self._fc1_names, self._fc2_names = [], []
         # Aliases of the MCore-owned Parameters, so DDP's forward pre-hook waits for their param-gather buckets.
         for expert in range(num_local_experts):
@@ -222,6 +279,8 @@ class CGGMegakernel(MegakernelBackend):
                 dispatch_sms=self.dispatch_sms,
                 combine_sms=self.combine_sms,
                 **({"saved_state": "caller"} if self.saved_state == "caller" else {}),
+                # Expert GTP refreshes every call from transient gathered weights: one LayerWeights for all layers.
+                **({"shared_weights": True} if self.egtp else {}),
             )
         if getattr(_DRIVER, "saved_state", "layer") != self.saved_state:
             raise RuntimeError(
@@ -231,6 +290,11 @@ class CGGMegakernel(MegakernelBackend):
             )
         if _DRIVER.tokens != tokens:
             raise RuntimeError(f"CGG driver built for {_DRIVER.tokens} tokens per rank, got {tokens}")
+        if self.egtp and not getattr(_DRIVER, "shared_weights", False):
+            raise RuntimeError(
+                "Expert GTP with CGG needs a CGG hook with CggMoE(shared_weights=True) and "
+                "update_main_grads (hook branch cgg-egtp)"
+            )
         return _DRIVER
 
     @torch.no_grad()
@@ -247,33 +311,123 @@ class CGGMegakernel(MegakernelBackend):
         )
 
         weights = driver.layers[self.layer_index].weights
-        i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
-        u8 = lambda t: t.view(torch.uint8)
-        fc2_rowwise, fc1_columnwise = [], []
         for e, (p1, p2) in enumerate(zip(self.routed_fc1_parameters, self.routed_fc2_parameters)):
             # The atoms convert TE's compact scales; GEMM-swizzled ones would be misread silently.
             _require_compact_mxfp8_scales(p1, name=f"CGG routed fc1 expert {e}")
             _require_compact_mxfp8_scales(p2, name=f"CGG routed fc2 expert {e}")
-            # FC1 [2I, H]: forward B = rowwise copy (along H); dgrad B = columnwise in place (blocked along 2I).
-            u8(weights.fc1)[e * i2:(e + 1) * i2].copy_(u8(_te_attr(p1, "rowwise_data")).view(i2, h))
-            _swizzle(_te_attr(p1, "_rowwise_scale_inv").view(i2, h // 32),
-                     weights.fc1_atoms[e * i2 * h // 32:(e + 1) * i2 * h // 32])
-            fc1_columnwise.append(_te_attr(p1, "columnwise_data"))
-            _swizzle(_te_attr(p1, "_columnwise_scale_inv").view(i2 // 32, h).t(),
-                     weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
-            # FC2 [H, I]: forward B = rowwise in place (along I); dGLU's B = columnwise^T copy [I, H] (along H).
-            fc2_rowwise.append(_te_attr(p2, "rowwise_data"))
-            _swizzle(_te_attr(p2, "_rowwise_scale_inv").view(h, i // 32),
-                     weights.fc2_atoms[e * h * i // 32:(e + 1) * h * i // 32])
-            u8(weights.fc2_t)[e * i:(e + 1) * i].copy_(u8(_te_attr(p2, "columnwise_data")).view(h, i).t())
-            _swizzle(_te_attr(p2, "_columnwise_scale_inv").view(h // 32, i).t(),
-                     weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
+        fc2_rowwise = self._refresh_rowwise(weights, self.routed_fc1_parameters, self.routed_fc2_parameters)
+        fc1_columnwise = self._refresh_columnwise(
+            weights, self.routed_fc1_parameters, self.routed_fc2_parameters
+        )
         weights.set_codes(fc2_rowwise, fc1_columnwise)
         self.is_first_microbatch = False
         # Twice: at the first refresh and again after an optimizer step (stale columnwise data shows only then).
         if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and getattr(self, "_weights_checked", 0) < 2:
             self._check_weights(weights)
             self._weights_checked = getattr(self, "_weights_checked", 0) + 1
+
+    def _refresh_rowwise(self, weights, fc1_weights, fc2_weights) -> list:
+        """What the forward reads: FC1 rowwise codes copied (along H) with their atoms, FC2 rowwise atoms; returns
+        the FC2 rowwise codes the FC2 GEMM reads in place."""
+        i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
+        u8 = lambda t: t.view(torch.uint8)
+        fc2_rowwise = []
+        for e, (w1, w2) in enumerate(zip(fc1_weights, fc2_weights)):
+            # FC1 [2I, H]: forward B = rowwise copy (along H).
+            u8(weights.fc1)[e * i2:(e + 1) * i2].copy_(u8(_te_attr(w1, "rowwise_data")).view(i2, h))
+            _swizzle(_te_attr(w1, "_rowwise_scale_inv").view(i2, h // 32),
+                     weights.fc1_atoms[e * i2 * h // 32:(e + 1) * i2 * h // 32])
+            # FC2 [H, I]: forward B = rowwise in place (along I).
+            fc2_rowwise.append(_te_attr(w2, "rowwise_data"))
+            _swizzle(_te_attr(w2, "_rowwise_scale_inv").view(h, i // 32),
+                     weights.fc2_atoms[e * h * i // 32:(e + 1) * h * i // 32])
+        return fc2_rowwise
+
+    def _refresh_columnwise(self, weights, fc1_weights, fc2_weights) -> list:
+        """What the backward reads: FC2 columnwise^T codes copied [I, H] (along H) with their atoms, FC1 columnwise
+        atoms; returns the FC1 columnwise codes FC1 dgrad reads in place (blocked along 2I)."""
+        i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
+        u8 = lambda t: t.view(torch.uint8)
+        fc1_columnwise = []
+        for e, (w1, w2) in enumerate(zip(fc1_weights, fc2_weights)):
+            fc1_columnwise.append(_te_attr(w1, "columnwise_data"))
+            _swizzle(_te_attr(w1, "_columnwise_scale_inv").view(i2 // 32, h).t(),
+                     weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
+            u8(weights.fc2_t)[e * i:(e + 1) * i].copy_(u8(_te_attr(w2, "columnwise_data")).view(h, i).t())
+            _swizzle(_te_attr(w2, "_columnwise_scale_inv").view(h // 32, i).t(),
+                     weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
+        return fc1_columnwise
+
+    # ---- expert GTP ----
+
+    def _egtp_gathered(self, forward: bool) -> tuple[list, list]:
+        """GTP's gathered full MXFP8 weights of every local expert, (fc1, fc2): rowwise for the forward (consumed
+        fc1 then fc2, as TE's MLP does), columnwise for the backward (fc2 then fc1). Each consume prefetches the
+        same role of the neighbouring MoE layer on GTP's grouped-expert chain."""
+        fc1_leader, fc2_leader = self._gtp_leaders
+        if forward:
+            fc1 = _as_list(fc1_leader.materialize_group_for_forward())
+            fc2 = _as_list(fc2_leader.materialize_group_for_forward())
+        else:
+            fc2 = _as_list(fc2_leader.materialize_group_for_backward())
+            fc1 = _as_list(fc1_leader.materialize_group_for_backward())
+        i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
+        for name, gathered, shape in (("fc1", fc1, (i2, h)), ("fc2", fc2, (h, i))):
+            if len(gathered) != self.num_local_experts:
+                raise RuntimeError(
+                    f"CGG expert GTP: {name} gathered {len(gathered)} experts, expected {self.num_local_experts}"
+                )
+            for e, w in enumerate(gathered):
+                if tuple(w.shape) != shape:
+                    raise RuntimeError(
+                        f"CGG expert GTP: gathered {name} expert {e} is {tuple(w.shape)}, expected {shape} "
+                        "(GTP padding is not supported: the shard rows must divide evenly)"
+                    )
+        return fc1, fc2
+
+    @torch.no_grad()
+    def refresh_weights_egtp_forward(self, driver) -> None:
+        """Expert GTP, every forward: the forward's operands from GTP's gathered rowwise weights."""
+        fc1, fc2 = self._egtp_gathered(forward=True)
+        weights = driver.layers[self.layer_index].weights
+        weights.set_fc2_codes(self._refresh_rowwise(weights, fc1, fc2))
+        if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and getattr(self, "_weights_checked", 0) < 2:
+            self._check_weights_egtp(weights, fc1, fc2, forward=True)
+
+    @torch.no_grad()
+    def refresh_weights_egtp_backward(self, driver) -> None:
+        """Expert GTP, every backward: the backward's operands from GTP's gathered columnwise weights."""
+        fc1, fc2 = self._egtp_gathered(forward=False)
+        weights = driver.layers[self.layer_index].weights
+        weights.set_fc1_t_codes(self._refresh_columnwise(weights, fc1, fc2))
+        if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and getattr(self, "_weights_checked", 0) < 2:
+            self._check_weights_egtp(weights, fc1, fc2, forward=False)
+            self._weights_checked = getattr(self, "_weights_checked", 0) + 1
+
+    def egtp_wgrad_buffers(self) -> tuple[list, list]:
+        """Zeroed full-size FP32 wgrad scratch per local expert (fc1, fc2), from GTP's wgrad pool: the driver
+        reduce-adds into it and finalize_group_grads reduce-scatters it into the shard main_grad (recycling it once
+        the collective has read it). FP32 whatever main_grad's dtype: a BF16 main_grad then rounds once, at the
+        reduce-scatter's add."""
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import _wgrad_pool_get
+
+        buffers = []
+        for leader in self._gtp_leaders:
+            group = []
+            for w in leader._weights:
+                if w.main_grad.dtype == torch.float32:
+                    buf = w.get_wgrad_tensor()
+                else:
+                    buf = _wgrad_pool_get(tuple(w._unsharded_shape), torch.float32, w.device)
+                if buf.dtype != torch.float32 or tuple(buf.shape) != tuple(w._unsharded_shape):
+                    raise RuntimeError(
+                        f"CGG expert GTP: wgrad scratch {tuple(buf.shape)} {buf.dtype} for "
+                        f"{w._debug_name}, expected FP32 {tuple(w._unsharded_shape)}"
+                    )
+                group.append(buf)
+            buffers.append(group)
+        torch._foreach_zero_(buffers[0] + buffers[1])
+        return buffers[0], buffers[1]
 
     @torch.no_grad()
     def _check_weights(self, weights) -> None:
@@ -313,6 +467,59 @@ class CGGMegakernel(MegakernelBackend):
               + f", tables {'match' if tables_match else 'MISMATCH'}", flush=True)
         if not ok:
             raise RuntimeError(f"CGG weights do not match TE's parameters: {checks}, tables {tables} vs {expected}")
+
+    @torch.no_grad()
+    def _check_weights_egtp(self, weights, fc1, fc2, forward: bool) -> None:
+        """Diagnostic (CGG_HOOK_CHECK_WEIGHTS=1) under expert GTP, expert 0: this rank's rows of the gathered weight
+        equal its own shard (the gather is a byte concatenation: exact), the driver's operands (copies or in-place
+        codes at the table's address, with its atoms) dequantize to the gathered weight, and the backward's
+        columnwise operands match the forward's rowwise dequantization (1e-5, as _check_weights)."""
+        from mxfp8_rubin import dequantize_mxfp8_rows
+
+        i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
+        rel = lambda a, b: float((a - b).norm() / b.norm().clamp_min(1e-30))
+        codes = lambda t, name, rows, cols: _te_attr(t, name).view(weights.fc1.dtype).view(rows, cols)
+        checks = {}
+        if forward:
+            table = weights.fc2_codes_table.tolist()
+            tables_match = table == [_te_attr(w, "rowwise_data").data_ptr() for w in fc2]
+            w1 = dequantize_mxfp8_rows(codes(fc1[0], "rowwise_data", i2, h),
+                                       _te_attr(fc1[0], "_rowwise_scale_inv").view(i2, h // 32)).float()
+            w2 = dequantize_mxfp8_rows(codes(fc2[0], "rowwise_data", h, i),
+                                       _te_attr(fc2[0], "_rowwise_scale_inv").view(h, i // 32)).float()
+            self._egtp_check_reference = (w1, w2)
+            rank = self._gtp_leaders[0].group.rank()
+            for name, full, param in (("fc1", w1, self.routed_fc1_parameters[0]),
+                                      ("fc2", w2, self.routed_fc2_parameters[0])):
+                rows = param.shape[0]
+                checks[f"{name} own shard rows"] = rel(full[rank * rows:(rank + 1) * rows],
+                                                       param.dequantize().float())
+            checks["fc1 rowwise copy"] = rel(dequantize_mxfp8_rows(
+                weights.fc1[:i2], _unswizzle(weights.fc1_atoms[:i2 * h // 32], i2, h // 32)), w1)
+            checks["fc2 rowwise in place"] = rel(dequantize_mxfp8_rows(
+                codes(fc2[0], "rowwise_data", h, i), _unswizzle(weights.fc2_atoms[:h * i // 32], h, i // 32)), w2)
+            # Copies and in-place codes go through the same dequantization as the gathered weight: exactly equal.
+            # The shard reference is TE's own dequantize of this rank's parameter.
+            ok = tables_match and all(
+                v < 1e-6 if k.endswith("own shard rows") else v == 0.0 for k, v in checks.items()
+            )
+        else:
+            table = weights.fc1_t_codes_table.tolist()
+            tables_match = table == [_te_attr(w, "columnwise_data").data_ptr() for w in fc1]
+            w1, w2 = self._egtp_check_reference
+            self._egtp_check_reference = None
+            checks["fc1 columnwise in place"] = rel(dequantize_mxfp8_rows(
+                codes(fc1[0], "columnwise_data", i2, h).t().contiguous(),
+                _unswizzle(weights.fc1_t_atoms[:h * i2 // 32], h, i2 // 32)).t(), w1)
+            checks["fc2 columnwise^T copy"] = rel(dequantize_mxfp8_rows(weights.fc2_t[:i], _unswizzle(
+                weights.fc2_t_atoms[:i * h // 32], i, h // 32)).t(), w2)
+            ok = all(v < 1e-5 for v in checks.values()) and tables_match
+        print(f"CGG_HOOK_CHECK_WEIGHTS egtp {'fwd' if forward else 'bwd'} layer {self.layer_index} rank "
+              f"{torch.distributed.get_rank()}: {'PASS' if ok else 'FAIL'} "
+              + ", ".join(f"{k} {v:.2e}" for k, v in checks.items())
+              + f", tables {'match' if tables_match else 'MISMATCH'}", flush=True)
+        if not ok:
+            raise RuntimeError(f"CGG expert-GTP weights do not match GTP's gathered weights: {checks}")
 
     def finish_routed_weight_gradients(self) -> tuple[torch.Tensor, ...]:
         return tuple(_finish_weight_gradient(param) for param in self.autograd_routed_parameters)
@@ -374,7 +581,10 @@ class CGGMegakernel(MegakernelBackend):
         routing_map = routing_map.reshape(x.shape[0], -1)
         router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
         driver = self.driver(x.shape[0])
-        self.refresh_weights(driver)
+        if self.egtp:
+            self.refresh_weights_egtp_forward(driver)
+        else:
+            self.refresh_weights(driver)
         if torch.is_grad_enabled():
             if self._backward_pending:
                 raise RuntimeError(
@@ -452,11 +662,16 @@ class _CGGAutograd(torch.autograd.Function):
         module = ctx.module
         ctx.module = None
         module._backward_pending = False
-        _DRIVER.set_main_grads(
-            module.layer_index,
-            [_main_grad_buffer(p) for p in module.routed_fc1_parameters],
-            [_main_grad_buffer(p) for p in module.routed_fc2_parameters],
-        )
+        if module.egtp:
+            module.refresh_weights_egtp_backward(_DRIVER)
+            fc1_wgrads, fc2_wgrads = module.egtp_wgrad_buffers()
+            _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads)
+        else:
+            _DRIVER.set_main_grads(
+                module.layer_index,
+                [_main_grad_buffer(p) for p in module.routed_fc1_parameters],
+                [_main_grad_buffer(p) for p in module.routed_fc2_parameters],
+            )
         grad_output = grad_output.contiguous()
         d_x = torch.empty_like(grad_output)
         d_router_weights = torch.empty(
@@ -466,4 +681,11 @@ class _CGGAutograd(torch.autograd.Function):
         _DRIVER.backward(
             module.layer_index, grad_output, dx_out=d_x, dweights_out=d_router_weights, **extra
         )
+        if module.egtp:
+            # GTP's reduce-scatter (async except at the chain head; a later layer's backward or the end-of-backward
+            # fence adds it into main_grad and fires DDP's grad-ready). Same order as TE's MLP: fc2, then fc1.
+            fc1_leader, fc2_leader = module._gtp_leaders
+            fc2_grads = _as_list(fc2_leader.finalize_group_grads(fc2_wgrads))
+            fc1_grads = _as_list(fc1_leader.finalize_group_grads(fc1_wgrads))
+            return (None, d_x, d_router_weights, None, *fc1_grads, *fc2_grads)
         return (None, d_x, d_router_weights, None, *module.finish_routed_weight_gradients())

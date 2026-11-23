@@ -4132,11 +4132,13 @@ class TransformerConfig(ModelParallelConfig):
                     "MOK does not support overlap_dispatch_backward_with_experts_wgrad; "
                     "the megakernel never runs the native dispatch path"
                 )
-            if self.expert_gtp_weight_remat_size != 1 or (
-                self.moe_megakernel_backend == "mok" and self.gtp_weight_remat_size != 1
+            if self.moe_megakernel_backend == "mok" and (
+                self.expert_gtp_weight_remat_size != 1 or self.gtp_weight_remat_size != 1
             ):
                 # CGG reads only the routed experts' weights; its shared expert runs natively in
-                # MoELayer, so dense GTP (which shards that shared expert) is allowed.
+                # MoELayer, so dense GTP (which shards that shared expert) is allowed. Expert GTP is
+                # allowed too: the CGG backend drives GTP's grouped-weight gather and wgrad
+                # reduce-scatter itself (megakernel/cgg/backend.py).
                 raise ValueError(
                     "MOK does not support GTP weight rematerialization; the megakernel "
                     "bypasses native expert weight-gather hooks"
