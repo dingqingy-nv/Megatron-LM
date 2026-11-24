@@ -31,9 +31,9 @@ from ..fp4_utils import (
     modify_nvfp4_rowwise_storage,
 )
 from ..fp8_utils import (
+    QuantizedParamCastGraph,
     _stage_param_to_bf16,
     copy_back_gathered_bf16_into_fp8_param,
-    copy_tensors_to_quantized_params,
     is_float8tensor,
     is_grouped_mxfp8tensor,
     is_grouped_tensor,
@@ -147,6 +147,35 @@ def _param_uses_quantized_storage(param: torch.nn.Parameter) -> bool:
         or is_nvfp4tensor(param)
         or is_grouped_tensor_with_quantized_storage(param)
     )
+
+
+def _quantized_param_casts(bucket) -> Tuple[QuantizedParamCastGraph, bool]:
+    """The post-gather casts of a ``reuse_grad_buf_for_mxfp8_param_ag`` bucket, cached on it.
+
+    Returns the casts (quantized params up to the first non-quantized one, each from its slice of
+    the gathered ``param_data``) and whether the bucket holds a non-quantized param. Rebuilt when
+    ``param_data`` is replaced; the slices are views, so an in-place storage resize moves them too.
+    """
+    cached = getattr(bucket, "_quantized_param_casts", None)
+    if cached is not None and cached[0] is bucket.param_data:
+        return cached[1], cached[2]
+    has_non_quantized_weight = False
+    quantized_params = []
+    param_slices = []
+    flat_param_data = bucket.param_data.view(-1)
+    for param in bucket.params:
+        # Non-quantized weights are already mapped to param.data. Skip
+        # mixed buckets because zeroing bucket.param_data would also
+        # clear those model weights.
+        if not _param_uses_quantized_storage(param):
+            has_non_quantized_weight = True
+            break
+        param_start, param_end = bucket.param_to_index[param]
+        quantized_params.append(param)
+        param_slices.append(flat_param_data[param_start:param_end])
+    casts = QuantizedParamCastGraph(quantized_params, param_slices)
+    bucket._quantized_param_casts = (bucket.param_data, casts, has_non_quantized_weight)
+    return casts, has_non_quantized_weight
 
 
 class _ParamAndGradBucket:
@@ -494,23 +523,11 @@ class _ParamAndGradBucketGroup:
                 # param-buffer copy/zero below only applies to buckets that own a param buffer.
                 if bucket.param_data is None:
                     continue
-                has_non_quantized_weight = False
-                quantized_params = []
-                param_slices = []
-                flat_param_data = bucket.param_data.view(-1)
-                for param in bucket.params:
-                    # Non-quantized weights are already mapped to param.data. Skip
-                    # mixed buckets because zeroing bucket.param_data would also
-                    # clear those model weights.
-                    if not _param_uses_quantized_storage(param):
-                        has_non_quantized_weight = True
-                        break
-                    param_start, param_end = bucket.param_to_index[param]
-                    quantized_params.append(param)
-                    param_slices.append(flat_param_data[param_start:param_end])
-                # Cast the bucket in one call: these casts are small, so the per-param cost of
-                # issuing them is worth avoiding.
-                copy_tensors_to_quantized_params(quantized_params, param_slices)
+                casts, has_non_quantized_weight = _quantized_param_casts(bucket)
+                # The bucket's casts are small, so issuing them costs more host time than they
+                # take on the GPU: replay them from a CUDA graph (eager on the first call, or
+                # whenever an address or the cast configuration changed).
+                casts()
                 if has_non_quantized_weight:
                     continue
                 # All-gathered params are not needed after being copied to param.data.

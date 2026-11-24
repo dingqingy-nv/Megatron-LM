@@ -221,8 +221,11 @@ class TestCopyTensorsToQuantizedParams:
 
     SHAPES = [(1024, 512), (2048, 256), (512, 1024)]
 
-    def _make_param(self, shape):
+    def _make_param(self, shape, swizzled=False):
         quantizer = MXFP8Quantizer(fp8_dtype=tex.DType.kFloat8E4M3, rowwise=True, columnwise=True)
+        # GEMM-swizzled scales, as MXFP8 primary weights keep them under
+        # NVTE_MXFP8_PRESWIZZLE_PRIMARY_WEIGHTS=1.
+        quantizer.optimize_for_gemm = swizzled
         tensor = quantizer.make_empty(shape, dtype=torch.bfloat16, device="cuda")
         return torch.nn.Parameter(tensor, requires_grad=False)
 
@@ -271,6 +274,240 @@ class TestCopyTensorsToQuantizedParams:
     def test_empty_input(self):
         """No params is a no-op rather than an error."""
         fp8_utils.copy_tensors_to_quantized_params([], [])
+
+    # GTP16 shards of the DSV4 proxy's dense MXFP8 weights: compact scales, and GEMM-swizzled ones,
+    # some with rows or columns that are not whole 128-element tiles (their casts also zero the
+    # scale padding).
+    GRAPH_CASES = [
+        ((448, 7168), False),
+        ((1536, 448), False),
+        ((96, 7168), True),
+        ((512, 1536), True),
+        ((4096, 224), True),
+        ((2048, 7168), False),
+    ]
+
+    def _bucket(self, cases, swizzle_all=None):
+        """Params of ``cases`` and their sources: slices of one flat BF16 buffer with padding
+        between them, as ``_post_param_sync`` views a bucket's gathered ``param_data``."""
+        offsets, start = [], 0
+        for shape, _ in cases:
+            offsets.append(start)
+            start += shape[0] * shape[1] + 64
+        flat = torch.zeros(start, dtype=torch.bfloat16, device="cuda")
+        srcs = [
+            flat[offset : offset + shape[0] * shape[1]]
+            for offset, (shape, _) in zip(offsets, cases)
+        ]
+
+        def params():
+            return [self._make_param(shape, swizzled) for shape, swizzled in cases]
+
+        return flat, srcs, params
+
+    def _refill(self, flat, generator):
+        flat.copy_(
+            torch.randn(flat.numel(), generator=generator, device="cuda", dtype=torch.float32) * 4.0
+        )
+
+    def _assert_same(self, reference_params, params):
+        for reference, param in zip(reference_params, params):
+            for expected, actual in zip(self._raw_buffers(reference), self._raw_buffers(param)):
+                assert torch.equal(expected, actual)
+
+    def _reference_casts(self, params, srcs):
+        for param, src in zip(params, srcs):
+            fp8_utils.copy_tensor_to_quantized_param(param, src)
+
+    def test_cast_graph_matches_eager_casts(self, monkeypatch):
+        """QuantizedParamCastGraph: eager first, then captured and replayed; every call bitwise
+        the per-param casts, on fresh source values each time."""
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        generator = torch.Generator(device="cuda").manual_seed(11)
+        flat, srcs, make = self._bucket(self.GRAPH_CASES)
+        reference, graphed = make(), make()
+        casts = fp8_utils.QuantizedParamCastGraph(graphed, srcs)
+
+        def step(rowwise_only=False):
+            self._refill(flat, generator)
+            self._reference_casts(reference, srcs)
+            casts()
+            torch.cuda.synchronize()
+            if rowwise_only:
+                for ref, param in zip(reference, graphed):
+                    assert torch.equal(self._raw_buffers(ref)[0], self._raw_buffers(param)[0])
+                    assert torch.equal(self._raw_buffers(ref)[1], self._raw_buffers(param)[1])
+            else:
+                self._assert_same(reference, graphed)
+
+        for _ in range(4):
+            step()
+        assert (casts.eager_calls, casts.captures, casts.replays) == (1, 1, 3)
+
+        # A storage rebound on a param: that call is eager and writes the new storage (the old
+        # one, still referenced by the graph, stays untouched); the next call re-captures.
+        old = graphed[2]._rowwise_scale_inv
+        old_bytes = old.clone()
+        graphed[2]._rowwise_scale_inv = torch.zeros_like(old)
+        step()
+        assert torch.equal(old, old_bytes)
+        assert (casts.eager_calls, casts.captures) == (2, 1)
+        step()
+        step()
+        assert (casts.eager_calls, casts.captures, casts.replays) == (2, 2, 5)
+
+        # A usage switched off on a quantizer: no cast of that usage, eagerly or replayed.
+        for params in (reference, graphed):
+            params[3]._quantizer.set_usage(rowwise=True, columnwise=False)
+        columnwise = graphed[3]._columnwise_data.clone()
+        step(rowwise_only=True)  # eager: the configuration changed
+        assert casts.eager_calls == 3
+        step(rowwise_only=True)  # re-captured without that param's columnwise cast
+        step(rowwise_only=True)
+        assert torch.equal(graphed[3]._columnwise_data, columnwise)
+        assert (casts.eager_calls, casts.captures, casts.replays) == (3, 3, 7)
+        for params in (reference, graphed):
+            params[3]._quantizer.set_usage(rowwise=True, columnwise=True)
+        step()
+
+        # Inside another capture (e.g. a full-iteration graph) the casts are captured eagerly
+        # into it.
+        outer = torch.cuda.CUDAGraph()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            with torch.cuda.graph(outer):
+                casts()
+        torch.cuda.current_stream().wait_stream(stream)
+        self._refill(flat, generator)
+        self._reference_casts(reference, srcs)
+        outer.replay()
+        torch.cuda.synchronize()
+        self._assert_same(reference, graphed)
+
+        # Disabled: eager every call.
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "0")
+        eager_calls, replays = casts.eager_calls, casts.replays
+        step()
+        assert (casts.eager_calls, casts.replays) == (eager_calls + 1, replays)
+
+    def test_cast_graph_keeps_ineligible_params_eager(self, monkeypatch):
+        """A list with anything but plain MXFP8 params (here a BF16 one, which the eager path
+        copies) stays on the eager path every call."""
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:2])
+        params = make()
+        bf16 = torch.nn.Parameter(
+            torch.zeros(self.GRAPH_CASES[1][0], dtype=torch.bfloat16, device="cuda"),
+            requires_grad=False,
+        )
+        reference = make()[:1]
+        casts = fp8_utils.QuantizedParamCastGraph([params[0], bf16], srcs)
+        self._refill(flat, torch.Generator(device="cuda").manual_seed(2))
+        for _ in range(3):
+            casts()
+        self._reference_casts(reference, srcs[:1])
+        torch.cuda.synchronize()
+        assert (casts.eager_calls, casts.captures) == (3, 0)
+        self._assert_same(reference, params[:1])
+        assert torch.equal(bf16.view(-1), srcs[1])
+
+    def test_post_param_sync_replays_bucket_casts(self, monkeypatch):
+        """``_post_param_sync`` (--reuse-grad-buf-for-mxfp8-param-ag) through the cached bucket
+        casts: params bitwise the per-param casts and ``param_data`` zeroed after every call; a
+        bucket that also holds a BF16 param is cast up to it and not zeroed."""
+        from types import SimpleNamespace
+
+        from megatron.core.distributed.param_and_grad_buffer import _ParamAndGradBucketGroup
+
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        generator = torch.Generator(device="cuda").manual_seed(5)
+        flat, srcs, make = self._bucket(self.GRAPH_CASES)
+        reference, params = make(), make()
+        offsets = [src.data_ptr() - flat.data_ptr() for src in srcs]
+        bucket = SimpleNamespace(
+            param_data=flat,
+            params=params,
+            param_to_index={
+                p: (o // 2, o // 2 + s.numel()) for p, o, s in zip(params, offsets, srcs)
+            },
+        )
+        mixed_flat, mixed_srcs, mixed_make = self._bucket(self.GRAPH_CASES[:2])
+        mixed_params = mixed_make()
+        mixed_reference = mixed_make()
+        bf16_param = torch.nn.Parameter(
+            torch.zeros(64, dtype=torch.bfloat16, device="cuda"), requires_grad=False
+        )
+        mixed_offsets = [s.data_ptr() - mixed_flat.data_ptr() for s in mixed_srcs]
+        mixed = SimpleNamespace(
+            param_data=mixed_flat,
+            params=[mixed_params[0], bf16_param, mixed_params[1]],
+            param_to_index={
+                mixed_params[0]: (0, mixed_srcs[0].numel()),
+                bf16_param: (mixed_offsets[1] // 2 - 64, mixed_offsets[1] // 2),
+                mixed_params[1]: (
+                    mixed_offsets[1] // 2,
+                    mixed_offsets[1] // 2 + mixed_srcs[1].numel(),
+                ),
+            },
+        )
+        group = SimpleNamespace(
+            buckets=[bucket, mixed],
+            ddp_config=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=True),
+        )
+        for _ in range(3):
+            self._refill(flat, generator)
+            self._refill(mixed_flat, generator)
+            self._reference_casts(reference, srcs)
+            self._reference_casts(mixed_reference[:1], mixed_srcs[:1])
+            mixed_bytes = mixed_flat.clone()
+            _ParamAndGradBucketGroup._post_param_sync(group)
+            torch.cuda.synchronize()
+            self._assert_same(reference, params)
+            self._assert_same(mixed_reference[:1], mixed_params[:1])
+            assert not flat.any()
+            assert torch.equal(mixed_flat, mixed_bytes)
+        casts = bucket._quantized_param_casts[1]
+        assert (casts.eager_calls, casts.captures, casts.replays) == (1, 1, 2)
+        assert bucket._quantized_param_casts[2] is False
+        assert mixed._quantized_param_casts[2] is True
+        assert len(mixed._quantized_param_casts[1].params) == 1
+
+    def test_cast_graph_host_time(self):
+        """Host time of ~330 casts (the proxy's per-forward count on one rank) eager vs replayed
+        with its per-call checks; printed, not asserted."""
+        import time
+
+        cases = [((256, 1024), False), ((128, 2048), True), ((96, 1536), True)] * 110
+        flat, srcs, make = self._bucket(cases)
+        params = make()
+        self._refill(flat, torch.Generator(device="cuda").manual_seed(3))
+        casts = fp8_utils.QuantizedParamCastGraph(params, srcs)
+        casts()
+        casts()
+        assert casts.replays == 1
+
+        def host_ms(fn, reps=20):
+            torch.cuda.synchronize()
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            t0 = time.perf_counter()
+            start.record()
+            for _ in range(reps):
+                fn()
+            end.record()
+            host = (time.perf_counter() - t0) / reps * 1e3
+            torch.cuda.synchronize()
+            return host, start.elapsed_time(end) / reps
+
+        eager_host, eager_gpu = host_ms(
+            lambda: fp8_utils.copy_tensors_to_quantized_params(params, srcs)
+        )
+        graph_host, graph_gpu = host_ms(casts)
+        print(
+            f"\nMXFP8 param casts, {len(cases)} params: host {eager_host:.2f} -> {graph_host:.2f} ms "
+            f"per call, stream span {eager_gpu:.3f} -> {graph_gpu:.3f} ms (eager -> graph replay)",
+            flush=True,
+        )
 
 
 def test_stage_param_to_bf16_rejects_cpu_master():
