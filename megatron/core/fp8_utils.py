@@ -309,11 +309,12 @@ class QuantizedParamCastGraph:
     caller's stream, hence the same bytes in the same order.
 
     A graph is valid only while those addresses and the cast configuration hold, so every call
-    checks, per param, the source address, the four storage tensors (identity and address) and the
-    quantizer (identity, usages, scale layout, dtype, 2D blocking). Any change, or a call inside
-    another graph capture, runs the eager casts, and the next call re-captures. Only plain MXFP8
-    params are graphed (others always run eagerly). The first call runs eagerly, so the kernels are
-    loaded before the second call captures.
+    checks, per param, the source address, the four storage tensors (identity and address), the
+    quantizer (identity, usages, scale layout, dtype, 2D blocking) and what the eager cast checks
+    or sets on the param besides its storage (its scale layout flag and FP8 dtype). Any change, or
+    a call inside another graph capture, runs the eager casts (with every check TE makes), and the
+    next call re-captures. Only plain MXFP8 params are graphed (others always run eagerly). The
+    first call runs eagerly, so the kernels are loaded before the second call captures.
 
     A failed capture raises instead of falling back to the eager casts. It means the casts are not
     graph-safe in this environment, and an invalidated capture can leave CUDA state behind: torch
@@ -352,10 +353,14 @@ class QuantizedParamCastGraph:
         self._pinned = None
         self._snapshot_at_capture = None
 
-    def _snapshot(self) -> list:
+    def _snapshot(self) -> Optional[list]:
+        """Everything a replay takes as given, or None when a param has no quantizer (the eager
+        path then builds one)."""
         state = []
         for param, src in zip(self.params, self.srcs):
             quantizer = param._quantizer
+            if quantizer is None:
+                return None
             state += (
                 src.data_ptr(),
                 id(quantizer),
@@ -364,6 +369,11 @@ class QuantizedParamCastGraph:
                 quantizer.optimize_for_gemm,
                 quantizer.dtype,
                 quantizer.with_2d_quantization,
+                # Checked or set by the eager cast, not by its kernels: TE raises rather than
+                # write compact scales into a tensor marked GEMM-swizzled, and records the
+                # quantizer's FP8 dtype on it.
+                param._with_gemm_swizzled_scales,
+                param._fp8_dtype,
             )
             for name in self._STORAGE_ATTRS:
                 storage = getattr(param, name)
@@ -409,12 +419,12 @@ class QuantizedParamCastGraph:
             self.graph = None
             self._pinned = None
         if self.graph is None:
-            if self.eager_calls == 0 or snapshot != self._snapshot_at_capture:
+            if snapshot is None or snapshot != self._snapshot_at_capture:
                 # First call, or the first with a changed configuration: run eagerly (loads any
-                # new kernel) and capture on the next call.
-                self._snapshot_at_capture = snapshot
+                # new kernel, and raises whatever TE rejects) and capture on the next call.
                 self.eager_calls += 1
                 copy_tensors_to_quantized_params(self.params, self.srcs)
+                self._snapshot_at_capture = snapshot
                 return
             try:
                 self._capture()

@@ -404,6 +404,47 @@ class TestCopyTensorsToQuantizedParams:
         step()
         assert (casts.eager_calls, casts.replays) == (eager_calls + 1, replays)
 
+    def test_cast_graph_rechecks_param_scale_layout_and_fp8_dtype(self, monkeypatch):
+        """A replay skips what the eager cast checks or sets on the param besides its storage, so a
+        changed scale-layout flag or FP8 dtype on a param leaves the graph: a compact cast into a
+        param marked GEMM-swizzled raises TE's error, as the eager cast does, instead of replaying;
+        a changed FP8 dtype runs eagerly and is captured again. Bitwise the per-param casts."""
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:3])  # compact, compact, swizzled
+        reference, params = make(), make()
+        casts = fp8_utils.QuantizedParamCastGraph(params, srcs)
+        generator = torch.Generator(device="cuda").manual_seed(6)
+
+        def step():
+            self._refill(flat, generator)
+            self._reference_casts(reference, srcs)
+            casts()
+            torch.cuda.synchronize()
+            self._assert_same(reference, params)
+
+        for _ in range(3):
+            step()
+        assert (casts.eager_calls, casts.captures, casts.replays) == (1, 1, 2)
+
+        params[0]._with_gemm_swizzled_scales = True  # its quantizer writes compact scales
+        for _ in range(2):
+            with pytest.raises(ValueError, match="GEMM-swizzled"):
+                casts()
+        assert casts.graph is None and casts.captures == 1
+        params[0]._with_gemm_swizzled_scales = False
+        step()  # the configuration captured before: captured again right away
+        step()
+        assert (casts.eager_calls, casts.captures, casts.replays) == (3, 2, 4)
+
+        fp8_dtype = params[1]._fp8_dtype
+        params[1]._fp8_dtype = tex.DType.kFloat8E5M2
+        step()  # eager
+        step()  # captured
+        params[1]._fp8_dtype = fp8_dtype
+        step()  # eager
+        step()  # captured
+        assert (casts.eager_calls, casts.captures, casts.replays) == (5, 4, 6)
+
     def test_cast_graph_capture_failure_raises(self, monkeypatch):
         """A capture that fails raises (no eager fallback that could continue on a broken
         allocator), at every call that tries again; the opt-out still runs the eager casts."""
