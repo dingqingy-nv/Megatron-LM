@@ -6,10 +6,18 @@ split and ``cuda_graph_modules=[attn, moe_router]``: attention wrappers capture 
 attention after eager mHC aggregation, MoE wrappers capture their prefix (mHC aggregate,
 pre-MLP norm, router) and resume the backend eagerly on replay. The backend here is a
 deterministic stand-in with CGG's contract (``schedules_shared_expert``: MoELayer passes the
-native shared expert as ``shared_expert_fn`` and the backend runs it after the router), so the
-graphed layers must reproduce eager execution bit for bit: outputs, input and parameter
+native shared expert as ``shared_expert_fn`` and the backend runs it after the router).
+
+The reference is the same stack with ``cuda_graph_modules=[attn]`` (split attention graphs,
+eager MoE layers), the configuration the router graphs extend: outputs, input and parameter
 gradients, routing (including the hash-routed layer and random force-load-balancing logits,
-whose RNG the router graph must advance), expert-bias token counts and aux-loss metrics.
+whose RNG the router graph must advance), expert-bias token counts and aux-loss metrics must be
+bit for bit equal (the seq-aux-loss metric to one ulp: it differs by an ulp between identical
+eager runs too). Against fully eager layers the forward is bitwise; gradients match to the
+``[attn]`` split's own tolerance: the split's direct-write aggregate (``NativeHAggregateInto``)
+reduces ``grad_h_pre`` with an eager fp32 sum where eager layers use the compiled aggregate's
+backward, a summation-order difference that reaches the split layers' mHC parameter gradients
+and everything upstream of them.
 """
 
 from copy import deepcopy
@@ -65,6 +73,30 @@ def _rng_generators():
     )
 
 
+@pytest.fixture
+def isolated_compiler_cache():
+    """Give every case the full torch.compile recompile budget.
+
+    The mHC ops are torch.compile'd per function; graph and eager runs, grad and no-grad
+    (checkpointed) calls, and the SBHD fp32 and THD bf16 cases each need their own
+    specializations. Once a function exhausts the recompile limit (8), dynamo runs the remaining
+    variants uncompiled, whose bf16 rounding differs from the compiled kernels, so whichever run
+    hits the limit first would diverge by an ulp.
+    """
+    torch.compiler.reset()
+    try:
+        yield
+    finally:
+        torch.compiler.reset()
+
+
+# Gradient tolerance against fully eager layers: test_mhc_attention_graph_split's for the split.
+_EAGER_GRAD_TOLERANCE = {torch.float32: (1e-5, 1e-4), torch.bfloat16: (1e-2, 1e-2)}
+# The seq-aux-loss metric value differs by 1-2 fp32 ulps between identical eager runs too.
+_METRIC_RTOL = 1e-6
+
+
+@pytest.mark.usefixtures("isolated_compiler_cache")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph test requires a GPU")
 @pytest.mark.parametrize("force_load_balancing", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
@@ -80,7 +112,11 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
         initialize_rng_tracker,
         model_parallel_cuda_manual_seed,
     )
-    from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
+    from megatron.core.transformer.cuda_graphs import (
+        _get_graphable_te_callables,
+        _set_capture_end,
+        _set_capture_start,
+    )
     from megatron.core.transformer.enums import AttnBackend
     from megatron.core.transformer.mhc_recompute import uses_mhc_recompute_attn_cuda_graph_split
     from megatron.core.transformer.moe import moe_layer as moe_layer_module
@@ -184,18 +220,51 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
             layers.append(HyperConnectionHybridLayer(layer_config, inner))
         return layers.cuda()
 
+    seq_length = 64 if packed else 8
+
+    def capture(layers, layer_config):
+        # As TECudaGraphHelper: the graphable callables, two microbatches in flight.
+        callables = _get_graphable_te_callables(list(layers), layer_config)
+        sample_kwargs = [
+            layer.get_layer_static_inputs(seq_length, 1) for _ in range(2) for layer in callables
+        ]
+        sample_args = [(kwargs.pop("hidden_states"),) for kwargs in sample_kwargs]
+        _set_capture_start()
+        try:
+            graphs = te_graph.make_graphed_callables(
+                tuple(callables),
+                sample_args,
+                sample_kwargs=sample_kwargs,
+                num_warmup_iters=3,
+                allow_unused_input=True,
+                _order=[1, 1, -1, -1],
+                _num_layers_per_chunk=[len(callables)],
+            )
+        finally:
+            _set_capture_end()
+        for layer_index, layer in enumerate(callables):
+            indices = [slot * len(callables) + layer_index for slot in range(2)]
+            layer.te_cuda_graphs = [graphs[index] for index in indices]
+            layer.set_te_cuda_graph_static_hidden_inputs(
+                [sample_args[index][0] for index in indices]
+            )
+        return callables
+
     try:
-        reference = build_layers(
+        eager = build_layers(
             make_config(
                 cuda_graph_impl="none",
                 cuda_graph_modules=[],
                 mhc_recompute_attn_cuda_graph_split=False,
             )
         )
+        attn_config = make_config(cuda_graph_modules=[CudaGraphModule.attn])
+        attn_graphed = build_layers(attn_config)
         graphed_config = make_config()
         assert uses_mhc_recompute_attn_cuda_graph_split(graphed_config)
         graphed = build_layers(graphed_config)
-        graphed.load_state_dict(reference.state_dict())
+        attn_graphed.load_state_dict(eager.state_dict())
+        graphed.load_state_dict(eager.state_dict())
         moe_wrappers = [graphed[1], graphed[3]]
         assert graphed[1].inner_layer.mlp.router.is_hash_layer
         assert not graphed[3].inner_layer.mlp.router.is_hash_layer
@@ -210,57 +279,29 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
         for wrapper in (graphed[0], graphed[2]):
             assert wrapper._uses_mhc_recompute_attn_cuda_graph_split()
 
-        seq_length = 64 if packed else 8
-        dtype = graphed_config.params_dtype
-        sample_kwargs = [
-            layer.get_layer_static_inputs(seq_length, 1) for _ in range(2) for layer in graphed
-        ]
-        assert "input_ids" in sample_kwargs[1] and "input_ids" not in sample_kwargs[3]
-        sample_args = [(kwargs.pop("hidden_states"),) for kwargs in sample_kwargs]
-        _set_capture_start()
-        try:
-            graphs = te_graph.make_graphed_callables(
-                tuple(graphed),
-                sample_args,
-                sample_kwargs=sample_kwargs,
-                num_warmup_iters=3,
-                allow_unused_input=True,
-                _order=[1, 1, -1, -1],
-                _num_layers_per_chunk=[len(graphed)],
-            )
-        finally:
-            _set_capture_end()
-        for layer_index, layer in enumerate(graphed):
-            indices = [slot * len(graphed) + layer_index for slot in range(2)]
-            layer.te_cuda_graphs = [graphs[index] for index in indices]
-            layer.set_te_cuda_graph_static_hidden_inputs(
-                [sample_args[index][0] for index in indices]
-            )
+        assert len(capture(attn_graphed, attn_config)) == 2
+        assert len(capture(graphed, graphed_config)) == 4
         # The router graphs must advance the force-load-balancing RNG, which TE can only do for
         # the graph-safe generators it registered.
         ep_rng = get_cuda_rng_tracker().get_states()[get_expert_parallel_rng_tracker_name()]
         assert any(gen is ep_rng for gen in _rng_generators())
 
-        def backends(layers):
-            return [
-                layers[1].inner_layer.mlp.megakernel_experts,
-                layers[3].inner_layer.mlp.megakernel_experts,
-            ]
-
         def run(layers, data, grad_outputs, layer_inputs):
             layers.zero_grad(set_to_none=True)
-            for backend in backends(layers):
+            for backend in (layer.inner_layer.mlp.megakernel_experts for layer in layers[1::2]):
                 backend.routing_maps.clear()
-            graphed[3].inner_layer.mlp.router.local_tokens_per_expert.zero_()
-            reference[3].inner_layer.mlp.router.local_tokens_per_expert.zero_()
+            # Expert-bias token counts (the hash-routed layer has none).
+            layers[3].inner_layer.mlp.router.local_tokens_per_expert.zero_()
             get_moe_metrics_tracker().clear()
             inputs = [value.detach().clone().requires_grad_() for value in data]
             outputs = []
             for microbatch, hidden in enumerate(inputs):
-                manager = MHCCheckpointManager()
-                for layer_index, layer in enumerate(layers):
+                # As set_te_cuda_graph_current_microbatch: every layer before the forward step.
+                for layer in layers:
                     layer.current_microbatch = microbatch
                     layer.te_cuda_graph_current_microbatch = microbatch
+                manager = MHCCheckpointManager()
+                for layer_index, layer in enumerate(layers):
                     manager.is_last_layer_in_recompute_block = layer_index == len(layers) - 1
                     hidden, _ = layer(
                         hidden,
@@ -276,7 +317,10 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                 outputs=[output.detach() for output in outputs],
                 input_grads=[value.grad for value in inputs],
                 param_grads={name: param.grad for name, param in layers.named_parameters()},
-                routing_maps=[list(backend.routing_maps) for backend in backends(layers)],
+                routing_maps=[
+                    list(layer.inner_layer.mlp.megakernel_experts.routing_maps)
+                    for layer in layers[1::2]
+                ],
                 tokens_per_expert=layers[3].inner_layer.mlp.router.local_tokens_per_expert.clone(),
                 metrics={
                     name: entry.values.clone()
@@ -284,14 +328,62 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                 },
             )
 
-        def assert_equal(got, want, name):
-            assert torch.equal(
-                got, want
-            ), f"{name}: max abs diff {(got.float() - want.float()).abs().max().item()}"
+        mismatches = []
+
+        def check(got, want, name, atol=0.0, rtol=0.0):
+            """Record every mismatch beyond the tolerance (bitwise by default)."""
+            if (got is None) != (want is None):
+                mismatches.append(f"{name}: None mismatch")
+                return
+            if want is None:
+                return
+            if got.shape != want.shape:
+                mismatches.append(f"{name}: shape {tuple(got.shape)} vs {tuple(want.shape)}")
+                return
+            diff = (got.float() - want.float()).abs()
+            if not torch.equal(got, want) and not bool(
+                (diff <= atol + rtol * want.float().abs()).all()
+            ):
+                mismatches.append(
+                    f"{name}: max abs diff {diff.max().item():.3e} "
+                    f"({int((diff > 0).sum())}/{diff.numel()} elements, {got.dtype})"
+                )
+
+        def compare(actual, expected, tag, grad_tolerance=None):
+            """Bitwise, except gradients within ``grad_tolerance[dtype]`` (atol, rtol) if given."""
+
+            def check_grad(got, want, name):
+                atol, rtol = (0.0, 0.0)
+                if grad_tolerance is not None and want is not None:
+                    atol, rtol = grad_tolerance[want.dtype]
+                check(got, want, name, atol=atol, rtol=rtol)
+
+            for microbatch, (got, want) in enumerate(zip(actual["outputs"], expected["outputs"])):
+                check(got, want, f"{tag} outputs[{microbatch}]")
+            for microbatch, (got, want) in enumerate(
+                zip(actual["input_grads"], expected["input_grads"])
+            ):
+                check_grad(got, want, f"{tag} input_grads[{microbatch}]")
+            for name, want in expected["param_grads"].items():
+                check_grad(actual["param_grads"][name], want, f"{tag} grad {name}")
+            for layer, (got_maps, want_maps) in enumerate(
+                zip(actual["routing_maps"], expected["routing_maps"])
+            ):
+                assert len(got_maps) == len(want_maps) == 2
+                for microbatch, (got, want) in enumerate(zip(got_maps, want_maps)):
+                    check(got, want, f"{tag} MoE {layer} routing map[{microbatch}]")
+            check(actual["tokens_per_expert"], expected["tokens_per_expert"], f"{tag} tokens")
+            assert expected["metrics"].keys() == actual["metrics"].keys()
+            assert "seq_load_balancing_loss" in expected["metrics"]
+            for name, want in expected["metrics"].items():
+                check(actual["metrics"][name], want, f"{tag} metric {name}", rtol=_METRIC_RTOL)
 
         routing_by_replay = []
         for replay_index in range(3):
-            data = [torch.randn(seq_length, 1, 128, device="cuda", dtype=dtype) for _ in range(2)]
+            data = [
+                torch.randn(seq_length, 1, 128, device="cuda", dtype=graphed_config.params_dtype)
+                for _ in range(2)
+            ]
             grads = [torch.randn_like(value) for value in data]
             layer_inputs = []
             for microbatch in range(2):
@@ -299,8 +391,10 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                 if packed:
                     boundary = 16 * (1 + (replay_index + microbatch) % 3)
                     cu = torch.tensor([0, boundary, 64], dtype=torch.int32, device="cuda")
+                    # The mask changes between replays and microbatches, so a router graph that
+                    # kept the capture-time (or a previous call's) mask would diverge.
                     padding_mask = torch.zeros(1, 64, dtype=torch.bool, device="cuda")
-                    padding_mask[0, -4:] = True
+                    padding_mask[0, -(2 + 4 * ((replay_index + microbatch) % 3)) :] = True
                     common = dict(
                         packed_seq_params=PackedSeqParams(
                             qkv_format="thd",
@@ -317,36 +411,21 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                 input_ids = torch.randint(0, VOCAB, (1, seq_length), device="cuda")
                 # As HybridStack does, only the hash-routed layer receives the token IDs.
                 layer_inputs.append([common, dict(common, input_ids=input_ids), common, common])
-            # Both runs start from the same RNG states; TE restored them after capture warmup.
+            # Every run starts from the same RNG states; TE restored them after capture warmup.
             rng_states = [gen.get_state() for gen in _rng_generators()]
-            expected = run(reference, data, grads, layer_inputs)
-            for gen, state in zip(_rng_generators(), rng_states):
-                gen.set_state(state)
-            actual = run(graphed, data, grads, layer_inputs)
-
-            for kind in ("outputs", "input_grads"):
-                for microbatch, (got, want) in enumerate(zip(actual[kind], expected[kind])):
-                    assert_equal(got, want, f"replay {replay_index} {kind}[{microbatch}]")
-            for name, want in expected["param_grads"].items():
-                got = actual["param_grads"][name]
-                assert (got is None) == (want is None), f"replay {replay_index} {name}"
-                if want is not None:
-                    assert_equal(got, want, f"replay {replay_index} grad {name}")
-            for layer, (got_maps, want_maps) in enumerate(
-                zip(actual["routing_maps"], expected["routing_maps"])
-            ):
-                assert len(got_maps) == len(want_maps) == 2
-                for got, want in zip(got_maps, want_maps):
-                    assert_equal(got, want, f"replay {replay_index} MoE {layer} routing map")
-            assert_equal(
-                actual["tokens_per_expert"], expected["tokens_per_expert"], "tokens per expert"
+            results = []
+            for layers in (eager, attn_graphed, graphed):
+                for gen, state in zip(_rng_generators(), rng_states):
+                    gen.set_state(state)
+                results.append(run(layers, data, grads, layer_inputs))
+            expected_eager, expected_attn, actual = results
+            compare(actual, expected_attn, f"replay {replay_index} vs [attn]")
+            compare(
+                actual, expected_eager, f"replay {replay_index} vs eager", _EAGER_GRAD_TOLERANCE
             )
-            assert expected["tokens_per_expert"].sum() > 0
-            assert expected["metrics"].keys() == actual["metrics"].keys()
-            assert "seq_load_balancing_loss" in expected["metrics"]
-            for name, want in expected["metrics"].items():
-                assert_equal(actual["metrics"][name], want, f"replay {replay_index} metric {name}")
+            assert expected_eager["tokens_per_expert"].sum() > 0
             routing_by_replay.append(actual["routing_maps"][1][0])
+        assert not mismatches, f"{len(mismatches)} mismatches:\n" + "\n".join(mismatches)
         if force_load_balancing:
             # Random logits: a replay that did not advance the RNG would route alike.
             assert not torch.equal(routing_by_replay[0], routing_by_replay[1])
