@@ -33,7 +33,7 @@ class _TECudaGraphBackwardDWWrapperMixin:
             and self.layer.te_cuda_graphs
         )
         if self.shared_expert_dw_callable is not None and (
-            not is_replay or CudaGraphModule.moe_router not in self.cuda_graph_modules
+            not is_replay or not self._graph_computes_shared_expert()
         ):
             self.shared_expert_dw_callable()
         if not is_replay or CudaGraphModule.attn not in self.cuda_graph_modules:
@@ -41,6 +41,17 @@ class _TECudaGraphBackwardDWWrapperMixin:
         if is_replay and self.graphed_backward_dw_callable is not None:
             self.graphed_backward_dw_callable()
         self.layer = None
+
+    def _graph_computes_shared_expert(self) -> bool:
+        """Whether the replayed router graph ran the shared expert, so its wgrad is graphed.
+
+        Asks the MoE layer (te_cuda_graph_captures_shared_expert): a shared expert that
+        overlaps dispatch, or that a megakernel backend fuses or schedules, stays eager.
+        """
+        if CudaGraphModule.moe_router not in self.cuda_graph_modules:
+            return False
+        captures_shared = getattr(self.layer.mlp, "te_cuda_graph_captures_shared_expert", None)
+        return captures_shared is not None and captures_shared()
 
     def set_graphed_backward_dw_callable(self, graphed_backward_dw_callable):
         """Plug the cuda-graph backward wgrad replay callable."""

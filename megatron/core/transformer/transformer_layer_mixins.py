@@ -596,6 +596,26 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             cuda_graph_outputs.append(context)
         return tuple(cuda_graph_outputs)
 
+    def _te_cuda_graph_capture(self, *args, **kwargs):
+        """Capture this TransformerLayer as its own TE graph callable.
+
+        A megakernel MoE (CGG) router prefix is captured only through the HybridStack mHC
+        wrapper (HyperConnectionHybridLayer), which calls _te_cuda_graph_capture_impl directly;
+        a TransformerLayer that is itself the callable (GPT, or HybridStack without mHC) would
+        capture it through untested paths.
+        """
+        if (
+            self.is_moe_layer
+            and getattr(self.mlp, "megakernel_experts", None) is not None
+            and CudaGraphModule.moe_router in (self.config.cuda_graph_modules or [])
+        ):
+            raise RuntimeError(
+                "moe_router TE CUDA graphs with a megakernel MoE backend are supported only "
+                "for HybridStack mHC layers (HyperConnectionHybridLayer), not for a "
+                f"{type(self).__name__} captured as its own graph"
+            )
+        return super()._te_cuda_graph_capture(*args, **kwargs)
+
     def _te_cuda_graph_capture_impl(self, *args, **kwargs):
         """Capture this layer's graph-safe body without offload boundary events.
 
