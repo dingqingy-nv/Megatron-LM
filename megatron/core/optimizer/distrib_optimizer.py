@@ -125,6 +125,26 @@ def _is_trailing_padding_only_shard(
     return data_parallel_rank * gbuf_local_numel >= gbuf_world_numel_unpadded
 
 
+def _foreach_copy_by_dtype_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -> None:
+    """``dst.copy_(src)`` for every pair, as one ``torch._foreach_copy_`` per (device, dtype) pairing.
+
+    Bitwise the per-pair ``copy_``: both convert element by element with ``static_cast`` (round to
+    nearest even for FP32 -> BF16). The destinations must be pairwise disjoint and must not overlap
+    any source, so the order of the copies cannot matter. ``_foreach_copy_`` itself falls back to
+    per-tensor copies for a list that misses its fused path (mismatched shapes or strides).
+    """
+    groups: Dict[tuple, Tuple[List[torch.Tensor], List[torch.Tensor]]] = {}
+    for dst, src in zip(dsts, srcs):
+        key = (dst.device, dst.dtype, src.device, src.dtype)
+        group = groups.get(key)
+        if group is None:
+            group = groups[key] = ([], [])
+        group[0].append(dst)
+        group[1].append(src)
+    for group_dsts, group_srcs in groups.values():
+        torch._foreach_copy_(group_dsts, group_srcs)
+
+
 def _add_row_square_sums(
     row_sums: torch.Tensor, values: torch.Tensor, start: int, row_width: int
 ) -> None:
@@ -3401,6 +3421,37 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         for model_chunk in self.model_chunks:
             model_chunk.start_param_sync(force_sync=True)
 
+    def _main_param_buffer_shards(self) -> List[torch.Tensor]:
+        """This rank's slice of the DDP param buffer for every param of ``model_float16_groups``.
+
+        Flat, in group order (that of ``shard_fp32_from_float16_groups``). The slices are views,
+        so they are cached and rebuilt only when a bucket's ``param_data`` tensor is replaced; a
+        storage resized in place (buffer offload and reload) moves its views along with it.
+        """
+        param_datas = [bucket.param_data for buffer in self.buffers for bucket in buffer.buckets]
+        cache = getattr(self, "_main_param_buffer_shard_cache", None)
+        if (
+            cache is not None
+            and len(cache[0]) == len(param_datas)
+            and all(cached is current for cached, current in zip(cache[0], param_datas))
+        ):
+            return cache[1]
+        shards = []
+        for model_group in self.model_float16_groups:
+            for model_param in model_group:
+                # Get position in param buffer
+                param_range_map = self._get_model_param_range_map(model_param)
+                world_range = param_range_map["gbuf_world_in_bucket"]
+
+                # Get param buffer
+                gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
+                param_buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
+
+                # Get the correct slice of param buffer
+                shards.append(param_buffer.view(-1)[world_range.start : world_range.end])
+        self._main_param_buffer_shard_cache = (param_datas, shards)
+        return shards
+
     def _copy_main_params_to_param_buffer(self):
         """
         This function is only used for MXFP8 params.
@@ -3426,22 +3477,15 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 if bucket_group.param_gather_handle is not None:
                     model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=True)
 
-        for shard_main_group, model_group in zip(
-            self.shard_fp32_from_float16_groups, self.model_float16_groups
-        ):
-            for shard_main_param, model_param in zip(shard_main_group, model_group):
-                # Get position in param buffer
-                param_range_map = self._get_model_param_range_map(model_param)
-                world_range = param_range_map["gbuf_world_in_bucket"]
-
-                # Get param buffer
-                gbuf_index, _, bucket_id = self.model_param_gbuf_map[model_param]
-                param_buffer = self.buffers[gbuf_index].buckets[bucket_id].param_data
-
-                # Get the correct slice of param buffer
-                shard_param_buffer = param_buffer.view(-1)[world_range.start : world_range.end]
-
-                shard_param_buffer.copy_(shard_main_param)
+        # One copy per param (hundreds of tiny kernels at the start of every step) as a few
+        # multi-tensor copies: same values, and the shards are disjoint, so order is irrelevant.
+        shard_main_params = [
+            shard_main_param
+            for shard_main_group in self.shard_fp32_from_float16_groups
+            for shard_main_param in shard_main_group
+        ]
+        with torch.no_grad():
+            _foreach_copy_by_dtype_(self._main_param_buffer_shards(), shard_main_params)
 
         # Staging params into this optimizer's DDP param buffers invalidates their prior
         # "already dispatched" state. The next forward pre-hook must run post-sync cleanup,
