@@ -80,6 +80,11 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
     """
 
     supports_hybrid_recompute_kwargs = True
+    # Capability marker for callers that validate configs against the installed MCore (e.g.
+    # Megatron Bridge): a captured MoE router prefix (moe_router) of this wrapper takes the
+    # replay padding mask as a graph input (_get_te_cuda_graph_replay_args) instead of
+    # baking in, or silently dropping, the mask capture saw.
+    te_cuda_graph_router_takes_padding_mask = True
 
     def __init__(self, config: TransformerConfig, layer: MegatronModule) -> None:
         super().__init__(config=config)
