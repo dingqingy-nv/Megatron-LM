@@ -45,6 +45,42 @@ from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
 _SEED = 1234
 fp8_available, reason_for_no_fp8 = check_fp8_support()
 
+
+def param_cast_graph_stats_at_last_step(harness, monkeypatch) -> dict:
+    """Record fp8_utils.quantized_param_cast_graph_stats() at the last step of each
+    ``_run_test_helper`` run of ``harness``, keyed by MCORE_MXFP8_PARAM_CAST_GRAPH, counting only
+    the buckets that run built."""
+    import weakref
+
+    from megatron.core import fp8_utils
+
+    stats = {}
+    run_helper = harness._run_test_helper
+
+    def run_with_fresh_registry(*args, **kwargs):
+        monkeypatch.setattr(fp8_utils, "_CAST_GRAPHS", weakref.WeakSet())
+        return run_helper(*args, **kwargs)
+
+    def record(model_chunks, optimizer, args, step, num_steps):
+        if step == num_steps - 1:
+            key = os.environ.get("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+            stats[key] = fp8_utils.quantized_param_cast_graph_stats()
+
+    monkeypatch.setattr(harness, "_run_test_helper", run_with_fresh_registry)
+    monkeypatch.setattr(harness, "_on_forward_complete", record)
+    return stats
+
+
+def assert_param_cast_graphs_replayed(stats: dict) -> None:
+    """Eager run: nothing replayed. Graph run: every bucket with MXFP8 params replays, with no
+    invalidation in a steady training loop."""
+    assert stats["0"]["buckets"] > 0 and stats["0"]["replays"] == 0, stats["0"]
+    graphs = stats["1"]
+    assert graphs["buckets"] == stats["0"]["buckets"], stats
+    assert graphs["graphed"] == graphs["buckets"] and not graphs["eager"], graphs
+    assert graphs["replays"] > 0 and graphs["invalidations"] == 0, graphs
+
+
 cuda_graph_supported = False
 reason_for_no_cuda_graph = ""
 try:
@@ -788,6 +824,26 @@ class TestFP8Param:
         """
         kwargs = {"overlap_param_gather": dp_overlap[0], "overlap_grad_reduce": dp_overlap[1]}
         self.run_test_with_cuda_graph(tp_size=tp_size, recipe="mxfp8", **kwargs)
+
+    @pytest.mark.launch_on_gb200
+    @pytest.mark.skipif(
+        get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
+    )
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+    @pytest.mark.parametrize("dp_overlap", [(False, False), (True, True)])
+    def test_mxfp8_param_cast_graphs_bitwise(self, dp_overlap, monkeypatch):
+        """--reuse-grad-buf-for-mxfp8-param-ag re-quantizes each MXFP8 param after every param
+        all-gather. Replaying those casts from CUDA graphs (the default) trains bitwise like the
+        eager casts (MCORE_MXFP8_PARAM_CAST_GRAPH=0), and every bucket with MXFP8 params replays."""
+        stats = param_cast_graph_stats_at_last_step(self, monkeypatch)
+        kwargs = {"overlap_param_gather": dp_overlap[0], "overlap_grad_reduce": dp_overlap[1]}
+        losses = {}
+        for enabled in ("0", "1"):
+            monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", enabled)
+            losses[enabled] = self._run_test_helper(2, "mxfp8", fp8_param_gather=True, **kwargs)
+        torch.testing.assert_close(losses["1"], losses["0"], atol=0, rtol=0)
+        assert_param_cast_graphs_replayed(stats)
 
     @pytest.mark.skipif(
         get_device_arch_version() != 9, reason="blockwise is only supported on Hopper architecture"
