@@ -270,3 +270,69 @@ def test_swizzle_experts_matches_per_expert_swizzles():
     )
     # FC1 codes copied per expert (forward) / FC2 codes transposed per expert (backward), plus 3 for the atoms.
     assert fwd == E + 3 and bwd == E + 3
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_swizzle_experts_reads_adjacent_scales_in_place(transposed):
+    """Experts' scales already back to back in one buffer are swizzled from a view of it, with no cat; a role laid out
+    any other way (its own buffers, or one buffer with gaps) is stacked by the cat. Bitwise equal to each expert's own
+    swizzle either way, and the launches show which path ran (one copy per role, plus one cat if any role needs it).
+    """
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(13)
+    experts, rows, blocks = 3, 256, 12  # one role: [rows, K/32], or [K/32, rows] transposed
+    shape = (blocks, rows) if transposed else (rows, blocks)
+    numel = rows * blocks
+
+    def role(layout):
+        if layout == "own buffers":
+            return [
+                torch.randint(0, 256, shape, dtype=torch.uint8, device=device, generator=generator)
+                for _ in range(experts)
+            ]
+        stride = numel + (64 if layout == "gapped" else 0)
+        # Odd storage offset: also covers the int32 swizzle's byte fallback on the in-place view.
+        buffer = torch.randint(
+            0, 256, (1 + experts * stride,), dtype=torch.uint8, device=device, generator=generator
+        )
+        return [buffer[1 + e * stride : 1 + e * stride + numel].view(shape) for e in range(experts)]
+
+    for layouts, cats in (
+        (("adjacent", "adjacent"), 0),
+        (("adjacent", "own buffers"), 1),
+        (("gapped", "adjacent"), 1),
+    ):
+        groups, refs = [], []
+        for layout in layouts:
+            scales = role(layout)
+            out = torch.zeros(experts * numel + 512, dtype=torch.uint8, device=device)
+            ref = out.clone()
+            for e, s in enumerate(scales):
+                _swizzle_ref(s.t() if transposed else s, ref[e * numel : (e + 1) * numel])
+            groups.append((scales, out))
+            refs.append(ref)
+        launches = _kernels(lambda: backend._swizzle_experts(groups, transposed=transposed))
+        for (_, out), ref in zip(groups, refs):
+            assert torch.equal(out, ref), layouts
+        assert launches == len(groups) + cats, (layouts, launches)
+
+
+def test_swizzle_experts_checks_before_launching():
+    """Mismatched expert shapes, scales that are not whole SF atoms and atoms too small for every expert all raise
+    before any kernel runs (the stacking cat included), leaving the atoms untouched."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    b = lambda *shape: torch.zeros(shape, dtype=torch.uint8, device=device)
+    good = ([b(256, 12) for _ in range(3)], b(3 * 256 * 12))
+    for bad in (
+        ([b(256, 12), b(128, 12), b(256, 12)], b(3 * 256 * 12)),
+        ([b(192, 12) for _ in range(2)], b(2 * 192 * 12)),
+        ([b(256, 12) for _ in range(3)], b(3 * 256 * 12 - 1)),
+    ):
+        outs = [out.clone() for _, out in (good, bad)]
+
+        def call():
+            with pytest.raises(RuntimeError, match="_swizzle_experts"):
+                backend._swizzle_experts([good, bad])
+
+        assert _kernels(call) == 0
+        assert all(torch.equal(out, before) for (_, out), before in zip((good, bad), outs))
