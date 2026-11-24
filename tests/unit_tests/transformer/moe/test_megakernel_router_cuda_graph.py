@@ -286,6 +286,18 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
         ep_rng = get_cuda_rng_tracker().get_states()[get_expert_parallel_rng_tracker_name()]
         assert any(gen is ep_rng for gen in _rng_generators())
 
+        # Account the outputs each MoE graph returns.
+        moe_replays = []
+        resume = HyperConnectionHybridLayer._resume_partial_moe_cuda_graph
+
+        def record_resume(self, out, padding_mask=None):
+            moe_replays.append({"graph_outputs": len(out)})
+            return resume(self, out, padding_mask=padding_mask)
+
+        monkeypatch.setattr(
+            HyperConnectionHybridLayer, "_resume_partial_moe_cuda_graph", record_resume
+        )
+
         def run(layers, data, grad_outputs, layer_inputs):
             layers.zero_grad(set_to_none=True)
             for backend in (layer.inner_layer.mlp.megakernel_experts for layer in layers[1::2]):
@@ -425,6 +437,10 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
             )
             assert expected_eager["tokens_per_expert"].sum() > 0
             routing_by_replay.append(actual["routing_maps"][1][0])
+        # 3 replays x 2 microbatches x 2 MoE layers. The graphs return hidden, probs, routing
+        # map, h_post, h_res and the n-stream residual (not the inner layer's dropped residual).
+        assert len(moe_replays) == 12, moe_replays
+        assert all(replay["graph_outputs"] == 6 for replay in moe_replays), moe_replays
         assert not mismatches, f"{len(mismatches)} mismatches:\n" + "\n".join(mismatches)
         if force_load_balancing:
             # Random logits: a replay that did not advance the RNG would route alike.

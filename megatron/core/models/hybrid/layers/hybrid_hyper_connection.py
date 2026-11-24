@@ -438,9 +438,9 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         n-stream BDA) is captured as one graph. For MoE inner layers under ``moe_router``
         partial capture, only the deterministic prefix is graphed: the mHC
         ``compute_mappings``/``aggregate`` followed by the inner layer's router/preprocess.
-        The captured outputs are the inner router/preprocess intermediates plus the mHC
-        state (``h_post``, ``h_res``) and the aggregated single-stream input needed to
-        reconstruct the layer delta on replay. ``context`` is ``None`` for the graphed
+        The captured outputs are the inner router/preprocess intermediates (without the
+        inner layer's residual) plus the mHC state (``h_post``, ``h_res``) and the n-stream
+        residual the eager BDA consumes on replay. ``context`` is ``None`` for the graphed
         hybrid layer types, so it is dropped (a tuple containing ``None`` cannot be a
         CUDA-graph output).
         """
@@ -497,13 +497,19 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             inner_out = list(
                 self.inner_layer._te_cuda_graph_capture_impl(aggregated, **inner_kwargs)
             )
-            # inner_out = router/preprocess intermediates ending in the inner residual;
-            # append the mHC state AND the n-stream `residual` returned by the (graphed)
+            # inner_out = router/preprocess intermediates ending in the inner residual
+            # (`aggregated`). The n-stream BDA owns the residual combine, so replay never reads
+            # it: drop it from the graph outputs. As an output it would cost, every backward, a
+            # materialized zero gradient copied into a static grad buffer of its own, and the
+            # captured backward would add that zero to `aggregated`'s gradient (exact, so
+            # dropping it keeps the numerics).
+            inner_out.pop()
+            # Append the mHC state AND the n-stream `residual` returned by the (graphed)
             # hyper_connection. Routing `residual` through the graph as an output keeps its
             # backward grad flowing into the graph's backward (mirrors
-            # HyperConnectionTransformerLayer), instead of a second autograd path the captured
-            # backward does not account for. The experts' raw mlp_output_with_bias (produced
-            # on replay) is the layer delta, so `aggregated` need not be captured.
+            # HyperConnectionTransformerLayer), so the captured BroadcastTensorFused backward
+            # sums all three input-gradient contributions as eager does. The experts' raw
+            # mlp_output_with_bias (produced on replay) is the layer delta.
             return tuple(inner_out) + (h_post, h_res, residual)
 
         hidden_states, context = self.forward(*args, **kwargs)
@@ -673,9 +679,7 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             "HyperConnectionHybridLayer MoE CUDA-graph capture requires "
             "overlap_moe_expert_parallel_comm=False."
         )
-        # The inner layer's residual is the last captured element. The n-stream BDA owns
-        # the residual combine, so drop it before resuming the experts.
-        out.pop()
+        # The capture left the inner layer's residual out (the n-stream BDA owns the combine).
         mlp_output_with_bias = self.inner_layer.mlp._te_cuda_graph_resume(out, padding_mask)
         hidden_states = self.hyper_connection.fused_h_res_h_post_bda(
             h_res,
