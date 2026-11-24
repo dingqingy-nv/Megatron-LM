@@ -250,17 +250,79 @@ def _cgg_transformer_config(**overrides):
     )
 
 
+def _cgg_hybrid_router_graph_config(**overrides):
+    """CGG with [attn, moe_router] TE graphs on mHC layers with the split, as DSv4 validates it.
+
+    HybridModel sets is_hybrid_model only after the config is validated.
+    """
+    return _cgg_transformer_config(
+        **{
+            "enable_hyper_connections": True,
+            "num_residual_streams": 2,
+            "recompute_granularity": "selective",
+            "recompute_modules": ["mhc"],
+            "mhc_recompute_attn_cuda_graph_split": True,
+            "cuda_graph_impl": "transformer_engine",
+            "cuda_graph_modules": [CudaGraphModule.attn, CudaGraphModule.moe_router],
+            **overrides,
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "cuda_graph_modules",
-    [[CudaGraphModule.moe_router], [CudaGraphModule.attn, CudaGraphModule.moe_router]],
+    [
+        [CudaGraphModule.attn, CudaGraphModule.moe_router],
+        [CudaGraphModule.moe_router, CudaGraphModule.attn],
+    ],
 )
 def test_cgg_accepts_te_router_cuda_graph(cuda_graph_modules):
     # The router graph ends before CGG; CGG and its shared expert run eagerly on replay.
-    config = _cgg_transformer_config(
-        cuda_graph_impl="transformer_engine", cuda_graph_modules=cuda_graph_modules
-    )
+    config = _cgg_hybrid_router_graph_config(cuda_graph_modules=cuda_graph_modules)
 
     assert config.cuda_graph_modules == cuda_graph_modules
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        # No mHC: the MoE TransformerLayer would be its own graph callable (GPT or HybridStack).
+        {
+            "enable_hyper_connections": False,
+            "recompute_granularity": None,
+            "recompute_modules": None,
+            "mhc_recompute_attn_cuda_graph_split": False,
+        },
+        # mHC without the attention split (whole-wrapper attention graphs).
+        {"recompute_modules": None, "mhc_recompute_attn_cuda_graph_split": False},
+        # The router alone, without the split attention graphs it is validated beside.
+        {
+            "cuda_graph_modules": [CudaGraphModule.moe_router],
+            "mhc_recompute_attn_cuda_graph_split": False,
+        },
+    ],
+)
+def test_cgg_router_cuda_graph_requires_mhc_split(overrides):
+    # GPT HyperConnectionTransformerLayer rejects moe_router with the split at init
+    # (test_mhc_attention_graph_split.py), and a TransformerLayer captured as its own graph
+    # rejects a megakernel router (below): HybridModel sets is_hybrid_model after validation.
+    with pytest.raises(ValueError, match="only for HybridStack mHC layers"):
+        _cgg_hybrid_router_graph_config(**overrides)
+
+
+def test_megakernel_router_graph_rejects_direct_transformer_layer_capture():
+    """Only the HybridStack mHC wrapper captures a megakernel MoE layer's router prefix."""
+    from megatron.core.transformer.transformer_layer import TransformerLayer
+
+    layer = TransformerLayer.__new__(TransformerLayer)
+    torch.nn.Module.__init__(layer)
+    layer.config = SimpleNamespace(
+        cuda_graph_modules=[CudaGraphModule.attn, CudaGraphModule.moe_router]
+    )
+    layer.is_moe_layer = True
+    layer.mlp = SimpleNamespace(megakernel_experts=object())
+    with pytest.raises(RuntimeError, match="only for HybridStack mHC layers"):
+        layer._te_cuda_graph_capture(torch.zeros(1))
 
 
 @pytest.mark.parametrize(

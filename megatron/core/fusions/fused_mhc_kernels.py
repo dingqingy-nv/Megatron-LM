@@ -257,6 +257,26 @@ def _backend_uses_cutile(backend: MHCBackend) -> bool:
     return backend in ("auto", "cutile") and is_cutile_available()
 
 
+def _h_post_bda_output(
+    out: Optional[Tensor], sb: int, n: int, C: int, dtype: torch.dtype, device: torch.device
+) -> Tensor:
+    """The [s*b, n, C] output of an h_post_bda forward kernel: new, or the caller's ``out``.
+
+    A caller-owned ``out`` (for example a downstream CUDA graph's static input) is written in
+    place, so the kernel needs its exact element count, dtype, device and a dense layout.
+    """
+    if out is None:
+        return torch.empty(sb, n, C, dtype=dtype, device=device)
+    if out.numel() != sb * n * C or out.dtype != dtype or out.device != device:
+        raise ValueError(
+            f"h_post_bda output {tuple(out.shape)} {out.dtype} {out.device} does not match "
+            f"[{sb}, {n}, {C}] {dtype} {device}"
+        )
+    if not out.is_contiguous():
+        raise ValueError("h_post_bda caller-owned output must be contiguous")
+    return out.view(sb, n, C)
+
+
 # ============================================================================
 # Triton implementations (only defined when triton is available)
 # ============================================================================
@@ -714,12 +734,17 @@ if _TRITON_AVAILABLE:
             )
 
     def _triton_h_post_bda_fwd(
-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Optional[Tensor],
+        out: Optional[Tensor] = None,
     ) -> Tensor:
         s, b, n, C = original_residual.shape
         sb = s * b
         dev = h_res.device
-        out = torch.empty(sb, n, C, dtype=h_res.dtype, device=dev)
+        out = _h_post_bda_output(out, sb, n, C, h_res.dtype, dev)
         hr_flat = h_res.contiguous().view(sb, n, n)
         orig_flat = original_residual.contiguous().view(sb, n, C)
         hp_flat = h_post.contiguous().view(sb, n)
@@ -1721,12 +1746,17 @@ if _CUTILE_AVAILABLE:
     _hpb_bwd_g_hp_hr_best_cfg: dict = {}
 
     def _cutile_h_post_bda_fwd(
-        h_res: Tensor, original_residual: Tensor, h_post: Tensor, x: Tensor, bias: Optional[Tensor]
+        h_res: Tensor,
+        original_residual: Tensor,
+        h_post: Tensor,
+        x: Tensor,
+        bias: Optional[Tensor],
+        out: Optional[Tensor] = None,
     ) -> Tensor:
         s, b, n, C = original_residual.shape
         sb = s * b
         stream = torch.cuda.current_stream()
-        out = torch.empty(sb, n, C, dtype=h_res.dtype, device=h_res.device)
+        out = _h_post_bda_output(out, sb, n, C, h_res.dtype, h_res.device)
         hr_flat = h_res.view(sb, n, n)
         orig_flat = original_residual.view(sb, n, C)
         hp_flat = h_post.view(sb, n)
@@ -3759,15 +3789,30 @@ class FusedHPostBDA(torch.autograd.Function):
         bias: Optional[Tensor],
         backend: MHCBackend,
         grad_accumulator=None,
+        out: Optional[Tensor] = None,
     ):
-        """Run h_post_bda forward using the best available backend."""
+        """Run h_post_bda forward using the best available backend.
+
+        With ``out`` (a detached, contiguous tensor with the output's element count), the
+        Triton and cuTile kernels write the result into it directly, and ``out`` itself (in its
+        own shape) is the result.
+        """
+        if out is not None:
+            if out.requires_grad:
+                raise ValueError("h_post_bda caller-owned output must be a detached tensor")
+            # Autograd requires the modified input itself to be returned.
+            ctx.mark_dirty(out)
         triton_fwd = _get_triton_h_post_bda_fwd(backend)
         if triton_fwd is not None:
-            output = triton_fwd(h_res, original_residual, h_post, x, bias)
+            output = triton_fwd(h_res, original_residual, h_post, x, bias, out=out)
         elif _backend_uses_cutile(backend):
-            output = _cutile_h_post_bda_fwd(h_res, original_residual, h_post, x, bias)
+            output = _cutile_h_post_bda_fwd(h_res, original_residual, h_post, x, bias, out=out)
+        elif out is not None:
+            raise ValueError("h_post_bda writes a caller-owned output with Triton or cuTile only")
         else:
             output = native_h_post_bda(h_res, original_residual, h_post, x, bias)
+        if out is not None:
+            output = out
         if bias is not None:
             ctx.save_for_backward(h_res, original_residual, h_post, x, bias)
             ctx.has_bias = True
@@ -3801,7 +3846,7 @@ class FusedHPostBDA(torch.autograd.Function):
             # (this backward precedes h_aggregate's and compute_mappings'): it seeds the
             # accumulator, whose later contributors add into it in place.
             accumulator.grad, g_res = g_res, None
-        return g_hr, g_res, g_hp, g_x, g_bias, None, None
+        return g_hr, g_res, g_hp, g_x, g_bias, None, None, None
 
 
 def fused_sinkhorn(
@@ -3851,18 +3896,28 @@ def fused_h_post_bda(
     grad_accumulator=None,
     *,
     backend: MHCBackend = "auto",
+    out: Optional[Tensor] = None,
 ) -> Tensor:
     """Compute H_res.T @ residual + H_post * (x + bias) using the backend policy.
 
     ``grad_accumulator`` (an MHCGradAccumulator) lets the backward seed it with the
-    residual's gradient.
+    residual's gradient. ``out`` (detached, contiguous, the output's element count and dtype)
+    receives the result in place and is returned in its own shape; it needs the Triton or
+    cuTile kernels (``fused_h_post_bda_writes_out``).
     """
     _validate_mhc_backend(backend)
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
         return FusedHPostBDA.apply(
-            h_res, original_residual, h_post, x, bias, backend, grad_accumulator
+            h_res, original_residual, h_post, x, bias, backend, grad_accumulator, out
         )
+    if out is not None:
+        raise ValueError("h_post_bda writes a caller-owned output with Triton or cuTile only")
     return native_h_post_bda(h_res, original_residual, h_post, x, bias)
+
+
+def fused_h_post_bda_writes_out(backend: MHCBackend = "auto") -> bool:
+    """Whether ``fused_h_post_bda(out=...)`` writes the result into ``out`` with no extra copy."""
+    return _backend_uses_triton(backend) or _backend_uses_cutile(backend)
 
 
 def fused_proj_rms_compute_h(

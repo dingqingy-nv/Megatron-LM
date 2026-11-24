@@ -3,8 +3,8 @@
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
 import importlib
+import logging
 import os
-import warnings
 import weakref
 from contextlib import nullcontext
 from functools import wraps
@@ -294,6 +294,78 @@ def quantized_param_cast_graphs_enabled() -> bool:
 
 _CAST_GRAPH_STREAMS = {}
 
+logger = logging.getLogger(__name__)
+
+# Every live QuantizedParamCastGraph (one per DDP bucket), for quantized_param_cast_graph_stats().
+_CAST_GRAPHS = weakref.WeakSet()
+# The bucket call that logs the once-per-rank summary: the 4th, by when every bucket synced once
+# per step has run eagerly, captured and replayed.
+_CAST_GRAPH_SUMMARY_CALL = 4
+_cast_graph_summary_logged = False
+
+
+def quantized_param_cast_graph_stats() -> dict:
+    """Totals over this process's live :class:`QuantizedParamCastGraph` instances: buckets whose
+    casts replay from a graph (and how many params that covers), buckets cast eagerly by reason,
+    buckets that also hold a non-quantized param (cast up to it), buckets with no quantized param,
+    and the captures, invalidations, replays and eager calls so far."""
+    stats = dict(
+        buckets=0,
+        graphed=0,
+        params_graphed=0,
+        eager={},
+        mixed_buckets=0,
+        without_quantized_params=0,
+        captures=0,
+        invalidations=0,
+        replays=0,
+        eager_calls=0,
+        calls_in_capture=0,
+    )
+    enabled = quantized_param_cast_graphs_enabled()
+    for casts in list(_CAST_GRAPHS):
+        if not casts.params:
+            stats["without_quantized_params"] += 1
+            continue
+        stats["buckets"] += 1
+        stats["mixed_buckets"] += casts.mixed_bucket
+        if casts.graph is not None:
+            stats["graphed"] += 1
+            stats["params_graphed"] += len(casts.params)
+        else:
+            if casts.ineligible is not None:
+                reason = casts.ineligible
+            elif not enabled:
+                reason = "disabled by MCORE_MXFP8_PARAM_CAST_GRAPH=0"
+            else:
+                reason = "not captured yet"
+            stats["eager"][reason] = stats["eager"].get(reason, 0) + 1
+        for key in ("captures", "invalidations", "replays", "eager_calls", "calls_in_capture"):
+            stats[key] += getattr(casts, key)
+    return stats
+
+
+def _log_cast_graph_summary() -> None:
+    """Log :func:`quantized_param_cast_graph_stats` once per process (rank), so a training log
+    shows whether the post-gather casts replay from graphs."""
+    global _cast_graph_summary_logged
+    if _cast_graph_summary_logged:
+        return
+    _cast_graph_summary_logged = True
+    stats = quantized_param_cast_graph_stats()
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    eager = ", ".join(f"{n} {reason}" for reason, n in sorted(stats["eager"].items()))
+    logger.info(
+        f"MXFP8 param cast graphs (rank {rank}, at a bucket's call {_CAST_GRAPH_SUMMARY_CALL}): "
+        f"{stats['buckets']} buckets with quantized params, {stats['graphed']} replaying CUDA "
+        f"graphs ({stats['params_graphed']} params), {stats['buckets'] - stats['graphed']} cast "
+        f"eagerly ({eager or 'none'}); {stats['mixed_buckets']} of them also hold a non-quantized "
+        f"param; {stats['without_quantized_params']} buckets without quantized params. So far "
+        f"{stats['captures']} captures, {stats['invalidations']} invalidations, "
+        f"{stats['replays']} replays, {stats['eager_calls']} eager calls "
+        f"({stats['calls_in_capture']} inside another graph capture)."
+    )
+
 
 class QuantizedParamCastGraph:
     """:func:`copy_tensors_to_quantized_params` for a fixed list of params and sources, replayed
@@ -310,11 +382,21 @@ class QuantizedParamCastGraph:
     caller's stream, hence the same bytes in the same order.
 
     A graph is valid only while those addresses and the cast configuration hold, so every call
-    checks, per param, the source address, the four storage tensors (identity and address) and the
-    quantizer (identity, usages, scale layout, dtype, 2D blocking). Any change, or a call inside
-    another graph capture, runs the eager casts, and the next call re-captures. Only plain MXFP8
-    params are graphed (others always run eagerly). The first call runs eagerly, so the kernels are
-    loaded before the second call captures. A failed capture warns once and stays eager.
+    checks, per param, the source address, the four storage tensors (identity and address), the
+    quantizer (identity, usages, scale layout, dtype, 2D blocking) and what the eager cast checks
+    or sets on the param besides its storage (its scale layout flag and FP8 dtype). Any change, or
+    a call inside another graph capture, runs the eager casts (with every check TE makes), and the
+    next call re-captures. Only plain MXFP8 params are graphed (others always run eagerly). The
+    first call runs eagerly, so the kernels are loaded before the second call captures. Each rank
+    logs once, at a bucket's 4th call, how many buckets replay and why the others stay eager
+    (:func:`quantized_param_cast_graph_stats`); the calls themselves only count.
+
+    A failed capture raises instead of falling back to the eager casts. It means the casts are not
+    graph-safe in this environment, and an invalidated capture can leave CUDA state behind: torch
+    builds whose ``CUDAGraph.capture_end()`` raises from cudaStreamEndCapture before
+    ``endAllocateToPool`` keep the capture registered with the caching allocator, which then never
+    reclaims blocks freed with uses on other streams. MCORE_MXFP8_PARAM_CAST_GRAPH=0 keeps the
+    eager casts.
     """
 
     _STORAGE_ATTRS = (
@@ -324,33 +406,61 @@ class QuantizedParamCastGraph:
         "_columnwise_scale_inv",
     )
 
-    def __init__(self, params: List[torch.Tensor], srcs: List[torch.Tensor]):
+    def __init__(
+        self, params: List[torch.Tensor], srcs: List[torch.Tensor], mixed_bucket: bool = False
+    ):
+        """``mixed_bucket``: the bucket also holds a non-quantized param, and ``params`` are its
+        quantized params before the first one (reported by :func:`quantized_param_cast_graph_stats`).
+        """
         self.params = list(params)
         self.srcs = list(srcs)
+        self.mixed_bucket = mixed_bucket
         self.graph = None
+        self.calls = 0
         self.eager_calls = 0
+        self.calls_in_capture = 0
         self.captures = 0
+        self.invalidations = 0
         self.replays = 0
-        # Plain MXFP8 params with a quantizer of their own only; anything else (grouped storage,
-        # other recipes) keeps the eager path.
-        self._eligible = (
-            HAVE_TE_MXFP8TENSOR
-            and len(self.params) > 0
-            and all(
-                isinstance(p, MXFP8Tensor) and getattr(p, "_quantizer", None) is not None
-                for p in self.params
-            )
-        )
-        self._failed = False
+        self.ineligible = self._ineligible_reason(self.params)
         # Strong references to every object whose id() the snapshot records, so an id cannot be
         # reused by another object while the graph exists.
         self._pinned = None
         self._snapshot_at_capture = None
+        _CAST_GRAPHS.add(self)
 
-    def _snapshot(self) -> list:
+    @staticmethod
+    def _ineligible_reason(params: List[torch.Tensor]) -> Optional[str]:
+        """Why these casts stay eager, or None: only plain MXFP8 params with a quantizer of their
+        own are graphed; anything else (grouped storage, other recipes) keeps the eager path."""
+        if not params:
+            return "no quantized params"
+        if not HAVE_TE_MXFP8TENSOR:
+            return "no TE MXFP8Tensor"
+        kinds = set()
+        for param in params:
+            if isinstance(param, MXFP8Tensor) and getattr(param, "_quantizer", None) is not None:
+                kinds.add("mxfp8")
+            elif is_grouped_tensor_with_quantized_storage(param):
+                kinds.add("grouped")
+            else:
+                kinds.add("other")
+        if kinds == {"mxfp8"}:
+            return None
+        if kinds == {"grouped"}:
+            return "grouped storage"
+        if kinds == {"other"}:
+            return "not plain MXFP8"
+        return "mixed storage"
+
+    def _snapshot(self) -> Optional[list]:
+        """Everything a replay takes as given, or None when a param has no quantizer (the eager
+        path then builds one)."""
         state = []
         for param, src in zip(self.params, self.srcs):
             quantizer = param._quantizer
+            if quantizer is None:
+                return None
             state += (
                 src.data_ptr(),
                 id(quantizer),
@@ -359,6 +469,11 @@ class QuantizedParamCastGraph:
                 quantizer.optimize_for_gemm,
                 quantizer.dtype,
                 quantizer.with_2d_quantization,
+                # Checked or set by the eager cast, not by its kernels: TE raises rather than
+                # write compact scales into a tensor marked GEMM-swizzled, and records the
+                # quantizer's FP8 dtype on it.
+                param._with_gemm_swizzled_scales,
+                param._fp8_dtype,
             )
             for name in self._STORAGE_ATTRS:
                 storage = getattr(param, name)
@@ -384,44 +499,50 @@ class QuantizedParamCastGraph:
             try:
                 copy_tensors_to_quantized_params(self.params, self.srcs)
             finally:
+                # Also after an exception in the casts: a capture that was not invalidated still
+                # ends cleanly (stream, allocator pool and generator), and the exception propagates.
                 graph.capture_end()
         self.graph = graph
         self.captures += 1
 
     def __call__(self) -> None:
-        if (
-            not self._eligible
-            or self._failed
-            or not quantized_param_cast_graphs_enabled()
-            or torch.cuda.is_current_stream_capturing()
-        ):
+        self.calls += 1
+        if self.calls == _CAST_GRAPH_SUMMARY_CALL:
+            _log_cast_graph_summary()
+        if self.ineligible is not None or not quantized_param_cast_graphs_enabled():
             self.eager_calls += 1
+            copy_tensors_to_quantized_params(self.params, self.srcs)
+            return
+        if torch.cuda.is_current_stream_capturing():
+            # Captured eagerly into the caller's graph (TE or full-iteration CUDA graphs).
+            self.eager_calls += 1
+            self.calls_in_capture += 1
             copy_tensors_to_quantized_params(self.params, self.srcs)
             return
         snapshot = self._snapshot()
         if self.graph is not None and snapshot != self._snapshot_at_capture:
             self.graph = None
             self._pinned = None
+            self.invalidations += 1
         if self.graph is None:
-            if self.eager_calls == 0 or snapshot != self._snapshot_at_capture:
+            if snapshot is None or snapshot != self._snapshot_at_capture:
                 # First call, or the first with a changed configuration: run eagerly (loads any
-                # new kernel) and capture on the next call.
-                self._snapshot_at_capture = snapshot
+                # new kernel, and raises whatever TE rejects) and capture on the next call.
                 self.eager_calls += 1
                 copy_tensors_to_quantized_params(self.params, self.srcs)
+                self._snapshot_at_capture = snapshot
                 return
             try:
                 self._capture()
-            except Exception as exc:  # pylint: disable=broad-except
-                self._failed = True
-                self.graph = None
-                warnings.warn(
-                    f"MXFP8 param cast graph capture failed ({exc!r}); keeping the eager casts "
-                    "for this bucket"
-                )
-                self.eager_calls += 1
-                copy_tensors_to_quantized_params(self.params, self.srcs)
-                return
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Capturing the post-gather casts of {len(self.params)} MXFP8 params into a "
+                    "CUDA graph failed. Not falling back to the eager casts: an invalidated "
+                    "capture can leave it registered with the CUDA caching allocator (torch builds "
+                    "whose CUDAGraph.capture_end() raises before endAllocateToPool), which then "
+                    "never reclaims blocks freed with uses on other streams. Set "
+                    "MCORE_MXFP8_PARAM_CAST_GRAPH=0 to keep the eager casts."
+                ) from exc
             self._pinned = self._pin()
         self.replays += 1
         self.graph.replay()

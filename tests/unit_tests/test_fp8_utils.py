@@ -404,6 +404,136 @@ class TestCopyTensorsToQuantizedParams:
         step()
         assert (casts.eager_calls, casts.replays) == (eager_calls + 1, replays)
 
+    def test_cast_graph_rechecks_param_scale_layout_and_fp8_dtype(self, monkeypatch):
+        """A replay skips what the eager cast checks or sets on the param besides its storage, so a
+        changed scale-layout flag or FP8 dtype on a param leaves the graph: a compact cast into a
+        param marked GEMM-swizzled raises TE's error, as the eager cast does, instead of replaying;
+        a changed FP8 dtype runs eagerly and is captured again. Bitwise the per-param casts."""
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:3])  # compact, compact, swizzled
+        reference, params = make(), make()
+        casts = fp8_utils.QuantizedParamCastGraph(params, srcs)
+        generator = torch.Generator(device="cuda").manual_seed(6)
+
+        def step():
+            self._refill(flat, generator)
+            self._reference_casts(reference, srcs)
+            casts()
+            torch.cuda.synchronize()
+            self._assert_same(reference, params)
+
+        for _ in range(3):
+            step()
+        assert (casts.eager_calls, casts.captures, casts.replays) == (1, 1, 2)
+
+        params[0]._with_gemm_swizzled_scales = True  # its quantizer writes compact scales
+        for _ in range(2):
+            with pytest.raises(ValueError, match="GEMM-swizzled"):
+                casts()
+        assert casts.graph is None and casts.captures == 1
+        params[0]._with_gemm_swizzled_scales = False
+        step()  # the configuration captured before: captured again right away
+        step()
+        assert (casts.eager_calls, casts.captures, casts.replays) == (3, 2, 4)
+
+        fp8_dtype = params[1]._fp8_dtype
+        params[1]._fp8_dtype = tex.DType.kFloat8E5M2
+        step()  # eager
+        step()  # captured
+        params[1]._fp8_dtype = fp8_dtype
+        step()  # eager
+        step()  # captured
+        assert (casts.eager_calls, casts.captures, casts.replays) == (5, 4, 6)
+
+    def test_cast_graph_summary_logged_once(self, monkeypatch, caplog):
+        """One INFO line per process, at a bucket's 4th call, says how many buckets replay from
+        graphs and why the others stay eager; quantized_param_cast_graph_stats has the totals."""
+        import logging
+        import weakref
+
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        monkeypatch.setattr(fp8_utils, "_CAST_GRAPHS", weakref.WeakSet())
+        monkeypatch.setattr(fp8_utils, "_cast_graph_summary_logged", False)
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:2])
+        self._refill(flat, torch.Generator(device="cuda").manual_seed(8))
+        bf16 = torch.nn.Parameter(
+            torch.zeros(self.GRAPH_CASES[1][0], dtype=torch.bfloat16, device="cuda"),
+            requires_grad=False,
+        )
+        graphed = fp8_utils.QuantizedParamCastGraph(make(), srcs)
+        mixed_storage = fp8_utils.QuantizedParamCastGraph([make()[0], bf16], srcs)
+        before_bf16 = fp8_utils.QuantizedParamCastGraph(make()[:1], srcs[:1], mixed_bucket=True)
+        empty = fp8_utils.QuantizedParamCastGraph([], [], mixed_bucket=True)
+        buckets = (graphed, mixed_storage, before_bf16, empty)
+
+        def summaries():
+            return [r for r in caplog.records if "MXFP8 param cast graphs" in r.getMessage()]
+
+        with caplog.at_level(logging.INFO, logger="megatron.core.fp8_utils"):
+            for _ in range(3):
+                for casts in buckets:
+                    casts()
+            assert not summaries()
+            for _ in range(2):
+                for casts in buckets:
+                    casts()
+        torch.cuda.synchronize()
+        assert len(summaries()) == 1
+        message = summaries()[0].getMessage()
+        # Logged at the first 4th call: each bucket has had 3 (the one without quantized params
+        # counts apart).
+        for part in (
+            "3 buckets with quantized params, 2 replaying CUDA graphs (3 params), 1 cast eagerly "
+            "(1 mixed storage); 1 of them also hold a non-quantized param; 1 buckets without",
+            "2 captures, 0 invalidations, 4 replays, 5 eager calls",
+        ):
+            assert part in message, message
+        assert fp8_utils.quantized_param_cast_graph_stats() == dict(
+            buckets=3,
+            graphed=2,
+            params_graphed=3,
+            eager={"mixed storage": 1},
+            mixed_buckets=1,
+            without_quantized_params=1,
+            captures=2,
+            invalidations=0,
+            replays=8,
+            eager_calls=7,
+            calls_in_capture=0,
+        )
+
+    def test_cast_graph_capture_failure_raises(self, monkeypatch):
+        """A capture that fails raises (no eager fallback that could continue on a broken
+        allocator), at every call that tries again; the opt-out still runs the eager casts."""
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:3])
+        reference, params = make(), make()
+        self._refill(flat, torch.Generator(device="cuda").manual_seed(4))
+        casts = fp8_utils.QuantizedParamCastGraph(params, srcs)
+        casts()  # eager
+        real_casts = fp8_utils.copy_tensors_to_quantized_params
+
+        def failing_casts(params, srcs):
+            # One cast recorded, then an error inside the capture (one that does not invalidate
+            # it, so this process stays usable after the test).
+            real_casts(params[:1], srcs[:1])
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError("injected cast failure")
+            real_casts(params[1:], srcs[1:])
+
+        monkeypatch.setattr(fp8_utils, "copy_tensors_to_quantized_params", failing_casts)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="MCORE_MXFP8_PARAM_CAST_GRAPH=0") as info:
+                casts()
+            assert isinstance(info.value.__cause__, ValueError)
+            assert casts.graph is None and casts.replays == 0
+        monkeypatch.setattr(fp8_utils, "copy_tensors_to_quantized_params", real_casts)
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "0")
+        casts()
+        self._reference_casts(reference, srcs)
+        torch.cuda.synchronize()
+        self._assert_same(reference, params)
+
     def test_cast_graph_keeps_ineligible_params_eager(self, monkeypatch):
         """A list with anything but plain MXFP8 params (here a BF16 one, which the eager path
         copies) stays on the eager path every call."""

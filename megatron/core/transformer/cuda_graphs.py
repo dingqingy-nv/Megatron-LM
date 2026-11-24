@@ -2318,6 +2318,15 @@ def _te_cuda_graph_layer_is_graphable(layer, config):
     )
 
 
+def _te_cuda_graph_captures_shared_expert(layer) -> bool:
+    """Whether a graphed layer's MoE router graph computes its shared expert (and its wgrad)."""
+    layer = getattr(layer, "inner_layer", layer)
+    captures_shared = getattr(
+        getattr(layer, "mlp", None), "te_cuda_graph_captures_shared_expert", None
+    )
+    return captures_shared is not None and captures_shared()
+
+
 def _get_graphable_te_callables(layers, config):
     """Return graphable layers, grouping a supported adjacent hybrid attention/MoE pair."""
     graphable_layers = []
@@ -2340,6 +2349,10 @@ def _get_graphable_te_callables(layers, config):
                 graphable_layers.append(layer)
                 layer_number += 2
                 continue
+            link_consumer = getattr(layer, '_link_te_cuda_graph_output_consumer', None)
+            if link_consumer is not None and _te_cuda_graph_layer_is_graphable(next_layer, config):
+                # e.g. a split mHC attention writing straight into the next MoE graph's input
+                link_consumer(next_layer)
 
         graphable_layers.append(layer)
         layer_number += 1
@@ -3579,8 +3592,10 @@ class TECudaGraphHelper:
         if self.config.overlap_moe_expert_parallel_comm:
             wgrad_in_graph_scope = CudaGraphModule.attn in self.config.cuda_graph_modules or (
                 CudaGraphModule.moe_router in self.config.cuda_graph_modules
-                and self.config.moe_shared_expert_intermediate_size is not None
-                and not self.config.moe_shared_expert_overlap
+                and any(
+                    _te_cuda_graph_captures_shared_expert(layer)
+                    for layer in self.flattened_callables
+                )
             )
             capture_wgrad_graph = self.config.delay_wgrad_compute and wgrad_in_graph_scope
             order, chunk_id_list = get_te_cuda_graph_overlap_moe_expert_parallel_comm_order(

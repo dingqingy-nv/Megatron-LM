@@ -45,7 +45,12 @@ from megatron.training.utils import get_device_arch_version
 # Non-"Test*" alias so pytest does not re-collect the whole TestFP8Param suite here (wrong
 # world/DP config + global-state pollution); reused by composition only.
 from tests.unit_tests.test_fp8_param import TestFP8Param as _FP8ParamHarness
-from tests.unit_tests.test_fp8_param import fp8_available, reason_for_no_fp8
+from tests.unit_tests.test_fp8_param import (
+    assert_param_cast_graphs_replayed,
+    fp8_available,
+    param_cast_graph_stats_at_last_step,
+    reason_for_no_fp8,
+)
 from tests.unit_tests.test_utilities import Utils
 
 HAVE_FLA_SEQUENCE_PACKING, FLA_SEQUENCE_PACKING_REASON = check_fla_sequence_packing_support()
@@ -385,6 +390,47 @@ class TestGTPFp8ParamGather:
         finally:
             harness.teardown_method(None)
             # Restore GTP_CONFIG defaults mutated by the mxfp8 arg setup.
+            from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
+                update_gtp_config,
+            )
+
+            update_gtp_config(pad_for_alignment=16, calculate_per_token_loss=False)
+
+    @pytest.mark.skipif(
+        get_device_arch_version() < 10, reason="MXFP8 is supported since Blackwell architecture"
+    )
+    @pytest.mark.skipif(not fp8_available, reason=reason_for_no_fp8)
+    @pytest.mark.skipif(not is_te_min_version("2.3.0.dev0"), reason="TE 2.3.0.dev0 is required")
+    def test_gtp_mxfp8_param_cast_graphs_bitwise(self, monkeypatch):
+        """GTP native-MXFP8 shards in real DDP buckets, re-quantized after each param all-gather
+        inside the forward (ensure_params_ready and the overlapped pre-hooks): replaying those casts
+        from CUDA graphs trains bitwise like the eager casts (MCORE_MXFP8_PARAM_CAST_GRAPH=0), and
+        every bucket with MXFP8 params replays."""
+        if torch.cuda.device_count() < 2:
+            pytest.skip("Requires 2 CUDA devices for GTP weight-remat=2")
+        harness = _FP8ParamHarness()
+        harness.setup_method(None)
+        harness.micro_batch_size = 1
+        stats = param_cast_graph_stats_at_last_step(harness, monkeypatch)
+        try:
+            common = dict(
+                tp_size=1,
+                global_batch_size=4,
+                overlap_param_gather=True,
+                overlap_grad_reduce=True,
+                tensor_parallel_num_weight_shards=2,
+                untie_embeddings_and_output_weights=True,
+            )
+            losses = {}
+            for enabled in ("0", "1"):
+                monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", enabled)
+                losses[enabled] = harness._run_test_helper(
+                    recipe="mxfp8", fp8_param_gather=True, **common
+                )
+            torch.testing.assert_close(losses["1"], losses["0"], atol=0, rtol=0)
+            assert_param_cast_graphs_replayed(stats)
+        finally:
+            harness.teardown_method(None)
             from megatron.core.tensor_parallel.generalized_tensor_parallelism import (
                 update_gtp_config,
             )

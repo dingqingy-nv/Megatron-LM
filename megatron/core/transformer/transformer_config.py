@@ -5636,6 +5636,30 @@ class TransformerConfig(ModelParallelConfig):
                         "CUDA Graph scopes containing "
                         + "/".join(scope.name for scope in rejected_moe_scopes)
                     )
+                from megatron.core.transformer.mhc_recompute import (
+                    uses_mhc_recompute_attn_cuda_graph_split,
+                )
+
+                if (
+                    router_graph_ok
+                    and CudaGraphModule.moe_router in self.cuda_graph_modules
+                    and not (
+                        (self.enable_mhc_connections or self.enable_hyper_connections)
+                        and uses_mhc_recompute_attn_cuda_graph_split(self)
+                    )
+                ):
+                    # The CGG router graph is validated for HybridStack mHC wrappers
+                    # (HyperConnectionHybridLayer MoE prefix beside the attention split) only.
+                    # is_hybrid_model is set by HybridModel after validation, so the layers
+                    # enforce the rest: GPT HyperConnectionTransformerLayer rejects moe_router
+                    # with the split, and a TransformerLayer captured as its own graph rejects a
+                    # megakernel router (TECudaGraphTransformerLayerMixin._te_cuda_graph_capture).
+                    raise ValueError(
+                        "moe_megakernel_backend='cgg' supports Transformer Engine moe_router "
+                        "graphs only for HybridStack mHC layers with "
+                        "mhc_recompute_attn_cuda_graph_split and cuda_graph_modules="
+                        "[attn, moe_router]"
+                    )
             elif self.cuda_graph_impl not in ("none", "full_iteration"):
                 raise ValueError(f"MOK does not support cuda_graph_impl={self.cuda_graph_impl!r}")
         if (

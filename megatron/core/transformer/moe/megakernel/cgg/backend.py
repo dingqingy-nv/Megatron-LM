@@ -244,31 +244,60 @@ def _swizzle_transposed(scales: torch.Tensor, out: torch.Tensor) -> None:
     )
 
 
+def _adjacent_scales(scales):
+    """``scales`` (contiguous, one shape) as one flat view when they lie back to back, in order, in one storage: the
+    bytes a ``torch.cat`` of them would copy, in the same order. None otherwise."""
+    first = scales[0]
+    nbytes = first.numel() * first.element_size()
+    start, storage = first.data_ptr(), first.untyped_storage().data_ptr()
+    for e, s in enumerate(scales):
+        if s.data_ptr() != start + e * nbytes or s.untyped_storage().data_ptr() != storage:
+            return None
+    return torch.as_strided(first, (len(scales) * first.numel(),), (1,), first.storage_offset())
+
+
 def _swizzle_experts(groups, transposed: bool = False) -> None:
-    """Every expert's scale swizzle of a layer in 1 + len(groups) launches instead of one per expert and role.
+    """Every expert's scale swizzle of a layer in at most 1 + len(groups) launches instead of one per expert and role.
 
     ``groups`` is a list of (scales, out): one role's per-expert scales, all one shape, and the role's atoms for those
     experts, expert e at [e * numel, (e + 1) * numel) of ``out``. Compact scales [rows, K/32] take ``_swizzle``, or with
-    ``transposed`` columnwise ones [K/32, rows] take ``_swizzle_transposed``. GTP gathers each expert into its own
-    buffer, so one ``torch.cat`` stacks every role's scales in a scratch first (contiguous, 4-byte aligned); then one
-    permute copy per role covers all its experts. A swizzle maps each 128-row group (or the transposed view's) onto its
-    own 512-byte atoms in order, so the stacked copy writes each expert's atoms exactly where its own copy would.
-    Scales that are not contiguous take the per-expert path."""
+    ``transposed`` columnwise ones [K/32, rows] take ``_swizzle_transposed``. Each role's experts are swizzled by one
+    permute copy from a stack of their scales: a view when they already lie back to back in one storage, else (GTP
+    gathers each expert into its own buffer) a slice of one ``torch.cat`` of every such role's scales into a scratch
+    (contiguous, 4-byte aligned). A swizzle maps each 128-row group (or the transposed view's) onto its own 512-byte
+    atoms in order, so the stacked copy writes each expert's atoms exactly where its own copy would. Scales that are not
+    contiguous take the per-expert path. Shapes and ``out`` ranges are checked before anything is launched."""
     one = _swizzle_transposed if transposed else _swizzle
+    for scales, out in groups:
+        if not scales:
+            raise RuntimeError("_swizzle_experts: a role without experts")
+        dim0, dim1 = scales[0].shape
+        if any(tuple(s.shape) != (dim0, dim1) for s in scales):
+            raise RuntimeError(f"_swizzle_experts: expert scales differ in shape {[tuple(s.shape) for s in scales]}")
+        # Whole atoms per expert ([128 rows, 4 scale blocks]), so stacking cannot move an expert's atom boundaries.
+        rows, blocks = (dim1, dim0) if transposed else (dim0, dim1)
+        if rows % 128 or blocks % 4:
+            raise RuntimeError(f"_swizzle_experts: expert scales {(dim0, dim1)} are not whole SF atoms")
+        if out.numel() < len(scales) * dim0 * dim1:
+            raise RuntimeError(
+                f"_swizzle_experts: {out.numel()} atom bytes for {len(scales)} experts of {dim0 * dim1} scales"
+            )
     if not all(s.is_contiguous() for scales, _ in groups for s in scales):
         for scales, out in groups:
             numel = scales[0].numel()
             for e, s in enumerate(scales):
                 one(s, out[e * numel:(e + 1) * numel])
         return
-    stacked = torch.cat([s.view(-1) for scales, _ in groups for s in scales])
+    views = [_adjacent_scales(scales) for scales, _ in groups]
+    to_stack = [s.view(-1) for (scales, _), view in zip(groups, views) if view is None for s in scales]
+    stacked = torch.cat(to_stack) if to_stack else None
     offset = 0
-    for scales, out in groups:
+    for (scales, out), block in zip(groups, views):
         experts, (dim0, dim1) = len(scales), scales[0].shape
-        if any(tuple(s.shape) != (dim0, dim1) for s in scales):
-            raise RuntimeError(f"_swizzle_experts: expert scales differ in shape {[tuple(s.shape) for s in scales]}")
         numel = experts * dim0 * dim1
-        block = stacked[offset:offset + numel]
+        if block is None:
+            block = stacked[offset:offset + numel]
+            offset += numel
         if transposed:
             # [E, K/32, rows] -> E consecutive [rows // 128, K/128, 32, 4, 4] atom groups.
             out[:numel].view(experts, dim1 // 128, dim0 // 4, 32, 4, 4).copy_(
@@ -276,7 +305,6 @@ def _swizzle_experts(groups, transposed: bool = False) -> None:
             )
         else:
             _swizzle(block.view(experts * dim0, dim1), out[:numel])
-        offset += numel
 
 
 class CGGMegakernel(MegakernelBackend):

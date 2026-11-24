@@ -488,6 +488,10 @@ class HyperConnectionModule(MegatronModule):
         # input gradient into an MHCGradAccumulator instead of BroadcastTensorFused
         # summing three [s, b, n*C] gradients.
         self._accumulate_input_grad = False
+        # Whether fused_h_res_h_post_bda can write its output straight into a caller-owned
+        # buffer (output_slot), as the Triton and cuTile kernels can; the compiled native op
+        # allocates its output.
+        self.h_post_bda_writes_out = False
 
         if config.use_fused_mhc:
             if config.mhc_norm_eps_inside_sqrt or config.mhc_keep_mappings_in_fp32:
@@ -496,6 +500,7 @@ class HyperConnectionModule(MegatronModule):
                 fused_h_aggregate,
                 fused_h_aggregate_into,
                 fused_h_post_bda,
+                fused_h_post_bda_writes_out,
                 fused_mhc_input_grad_accumulation_enabled,
                 fused_proj_rms_compute_h,
                 fused_sinkhorn,
@@ -510,6 +515,7 @@ class HyperConnectionModule(MegatronModule):
             self._h_post_bda_op = partial(fused_h_post_bda, backend=backend)
             self._proj_rms_compute_h_op = partial(fused_proj_rms_compute_h, backend=backend)
             self._accumulate_input_grad = fused_mhc_input_grad_accumulation_enabled(backend)
+            self.h_post_bda_writes_out = fused_h_post_bda_writes_out(backend)
         else:
             self._sinkhorn_op = native_sinkhorn
             self._h_aggregate_op = native_h_aggregate
@@ -1018,6 +1024,7 @@ class HyperConnectionModule(MegatronModule):
         manager: Optional['MHCCheckpointManager'] = None,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
+        output_slot: Optional['MHCRecomputeArenaSlot'] = None,
     ) -> Tensor:
         """
         Fused kernel combining apply_h_res, apply_h_post and bias-dropout-add.
@@ -1044,10 +1051,21 @@ class HyperConnectionModule(MegatronModule):
                 When provided, each operation is wrapped with CheckpointWithoutOutput.
             checkpoint_fn: Optional output-discard checkpoint callable for this write.
                 Mutually exclusive with manager; omit both for an eager or terminal write.
+            output_slot: Optional fixed-address [s, b, n*C] buffer (an arena slot, e.g. the
+                next layer's CUDA graph static input) the write produces its output in, in the
+                forward and in the recompute. Requires ``h_post_bda_writes_out`` and no
+                dropout; with a manager, bind it to the manager's arena.
 
         Returns:
             output: [s, b, n*C] - final output after all operations
         """
+        if output_slot is not None and not (
+            self.h_post_bda_writes_out and (dropout_prob == 0.0 or not training)
+        ):
+            raise ValueError(
+                "fused_h_res_h_post_bda writes into an output_slot only with the Triton or "
+                "cuTile h_post_bda kernels and without dropout"
+            )
         if manager is not None or checkpoint_fn is not None:
             return self._fused_h_res_h_post_bda_with_checkpoint(
                 h_res,
@@ -1059,6 +1077,7 @@ class HyperConnectionModule(MegatronModule):
                 fused,
                 manager,
                 checkpoint_fn=checkpoint_fn,
+                output_slot=output_slot,
             )
         else:
             return self._fused_h_res_h_post_bda_native(
@@ -1069,6 +1088,7 @@ class HyperConnectionModule(MegatronModule):
                 dropout_prob,
                 training,
                 fused,
+                out=None if output_slot is None else output_slot.writer,
             )
 
     def _fused_h_res_h_post_bda_native(
@@ -1080,6 +1100,7 @@ class HyperConnectionModule(MegatronModule):
         dropout_prob: float,
         training: bool,
         fused: bool,
+        out: Optional[Tensor] = None,
     ) -> Tensor:
         """Run the shared write arithmetic eagerly."""
         x, bias = layer_output_with_bias
@@ -1092,6 +1113,7 @@ class HyperConnectionModule(MegatronModule):
             dropout_prob=dropout_prob,
             training=training,
             fused=fused,
+            out=out,
         )
 
     def _compute_write(
@@ -1106,6 +1128,7 @@ class HyperConnectionModule(MegatronModule):
         training: bool,
         fused: bool,
         grad_accumulator: Optional[MHCGradAccumulator] = None,
+        out: Optional[Tensor] = None,
     ) -> Tensor:
         """
         Compute the residual update for eager execution and checkpoint replay.
@@ -1126,6 +1149,8 @@ class HyperConnectionModule(MegatronModule):
             grad_accumulator: Accumulator for the residual's gradient (fused path only).
                 Defaults to the one carried by ``original_residual``; checkpoint replay
                 passes it explicitly because the recompute receives detached inputs.
+            out: Optional detached [s, b, n*C] buffer the fused kernel writes the output into
+                (``h_post_bda_writes_out``, no dropout).
 
         Returns:
             output: [s, b, n*C] - final output
@@ -1137,6 +1162,7 @@ class HyperConnectionModule(MegatronModule):
             n = self.n
             C = self.hidden_size
             orig_reshaped = original_residual.view(s, b, n, C)
+            out_kwargs = {} if out is None else {"out": out}
             output = self._h_post_bda_op(
                 h_res,
                 orig_reshaped,
@@ -1144,8 +1170,11 @@ class HyperConnectionModule(MegatronModule):
                 x,
                 bias,
                 **_grad_accumulator_kwargs(grad_accumulator),
+                **out_kwargs,
             )
             return output.view(s, b, n * C)
+        if out is not None:
+            raise ValueError("A caller-owned mHC write output requires no dropout")
 
         from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 
@@ -1172,6 +1201,7 @@ class HyperConnectionModule(MegatronModule):
         manager: Optional['MHCCheckpointManager'] = None,
         *,
         checkpoint_fn: Callable[..., Tensor] | None = None,
+        output_slot: Optional['MHCRecomputeArenaSlot'] = None,
     ) -> Tensor:
         """
         Checkpointed variant of _fused_h_res_h_post_bda_native.
@@ -1191,30 +1221,34 @@ class HyperConnectionModule(MegatronModule):
             fused: Whether to use fused BDA implementation
             manager: Optional MHCCheckpointManager for checkpoint management
             checkpoint_fn: Checkpoint callable, mutually exclusive with manager.
+            output_slot: Optional arena slot the forward and the recompute both write the
+                output into (requires manager).
 
         Returns:
             output: [s, b, n*C] - final output
         """
-        checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn)
+        checkpoint_fn = _resolve_mhc_checkpoint(manager, checkpoint_fn, output_slot=output_slot)
 
         x, bias = layer_output_with_bias
         # Read before checkpointing: the recompute receives detached inputs.
         write_kwargs = _grad_accumulator_kwargs(_get_grad_accumulator(original_residual))
-        return checkpoint_fn(
-            partial(
-                self._compute_write,
-                dropout_prob=dropout_prob,
-                training=training,
-                fused=fused,
-                **write_kwargs,
-            ),
-            h_res,
-            original_residual,
-            h_post,
-            x,
-            bias,
+        write = partial(
+            self._compute_write,
+            dropout_prob=dropout_prob,
+            training=training,
+            fused=fused,
+            **write_kwargs,
         )
+        if output_slot is not None:
+            write_to_buffer = write
 
+            def write_into_slot(*tensors):
+                # The forward and the recompute both produce the consumer's captured input
+                # bytes; read the writer per call so each launch gets a fresh detached view.
+                return write_to_buffer(*tensors, out=output_slot.writer)
+
+            write = write_into_slot
+        return checkpoint_fn(write, h_res, original_residual, h_post, x, bias)
 
 
 @dataclass(frozen=True)
