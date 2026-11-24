@@ -4,7 +4,6 @@
 
 import importlib
 import os
-import warnings
 import weakref
 from contextlib import nullcontext
 from functools import wraps
@@ -314,7 +313,14 @@ class QuantizedParamCastGraph:
     quantizer (identity, usages, scale layout, dtype, 2D blocking). Any change, or a call inside
     another graph capture, runs the eager casts, and the next call re-captures. Only plain MXFP8
     params are graphed (others always run eagerly). The first call runs eagerly, so the kernels are
-    loaded before the second call captures. A failed capture warns once and stays eager.
+    loaded before the second call captures.
+
+    A failed capture raises instead of falling back to the eager casts. It means the casts are not
+    graph-safe in this environment, and an invalidated capture can leave CUDA state behind: torch
+    builds whose ``CUDAGraph.capture_end()`` raises from cudaStreamEndCapture before
+    ``endAllocateToPool`` keep the capture registered with the caching allocator, which then never
+    reclaims blocks freed with uses on other streams. MCORE_MXFP8_PARAM_CAST_GRAPH=0 keeps the
+    eager casts.
     """
 
     _STORAGE_ATTRS = (
@@ -341,7 +347,6 @@ class QuantizedParamCastGraph:
                 for p in self.params
             )
         )
-        self._failed = False
         # Strong references to every object whose id() the snapshot records, so an id cannot be
         # reused by another object while the graph exists.
         self._pinned = None
@@ -384,6 +389,8 @@ class QuantizedParamCastGraph:
             try:
                 copy_tensors_to_quantized_params(self.params, self.srcs)
             finally:
+                # Also after an exception in the casts: a capture that was not invalidated still
+                # ends cleanly (stream, allocator pool and generator), and the exception propagates.
                 graph.capture_end()
         self.graph = graph
         self.captures += 1
@@ -391,7 +398,6 @@ class QuantizedParamCastGraph:
     def __call__(self) -> None:
         if (
             not self._eligible
-            or self._failed
             or not quantized_param_cast_graphs_enabled()
             or torch.cuda.is_current_stream_capturing()
         ):
@@ -412,16 +418,15 @@ class QuantizedParamCastGraph:
                 return
             try:
                 self._capture()
-            except Exception as exc:  # pylint: disable=broad-except
-                self._failed = True
-                self.graph = None
-                warnings.warn(
-                    f"MXFP8 param cast graph capture failed ({exc!r}); keeping the eager casts "
-                    "for this bucket"
-                )
-                self.eager_calls += 1
-                copy_tensors_to_quantized_params(self.params, self.srcs)
-                return
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Capturing the post-gather casts of {len(self.params)} MXFP8 params into a "
+                    "CUDA graph failed. Not falling back to the eager casts: an invalidated "
+                    "capture can leave it registered with the CUDA caching allocator (torch builds "
+                    "whose CUDAGraph.capture_end() raises before endAllocateToPool), which then "
+                    "never reclaims blocks freed with uses on other streams. Set "
+                    "MCORE_MXFP8_PARAM_CAST_GRAPH=0 to keep the eager casts."
+                ) from exc
             self._pinned = self._pin()
         self.replays += 1
         self.graph.replay()

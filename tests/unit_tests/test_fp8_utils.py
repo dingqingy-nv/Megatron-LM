@@ -404,6 +404,38 @@ class TestCopyTensorsToQuantizedParams:
         step()
         assert (casts.eager_calls, casts.replays) == (eager_calls + 1, replays)
 
+    def test_cast_graph_capture_failure_raises(self, monkeypatch):
+        """A capture that fails raises (no eager fallback that could continue on a broken
+        allocator), at every call that tries again; the opt-out still runs the eager casts."""
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:3])
+        reference, params = make(), make()
+        self._refill(flat, torch.Generator(device="cuda").manual_seed(4))
+        casts = fp8_utils.QuantizedParamCastGraph(params, srcs)
+        casts()  # eager
+        real_casts = fp8_utils.copy_tensors_to_quantized_params
+
+        def failing_casts(params, srcs):
+            # One cast recorded, then an error inside the capture (one that does not invalidate
+            # it, so this process stays usable after the test).
+            real_casts(params[:1], srcs[:1])
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError("injected cast failure")
+            real_casts(params[1:], srcs[1:])
+
+        monkeypatch.setattr(fp8_utils, "copy_tensors_to_quantized_params", failing_casts)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="MCORE_MXFP8_PARAM_CAST_GRAPH=0") as info:
+                casts()
+            assert isinstance(info.value.__cause__, ValueError)
+            assert casts.graph is None and casts.replays == 0
+        monkeypatch.setattr(fp8_utils, "copy_tensors_to_quantized_params", real_casts)
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "0")
+        casts()
+        self._reference_casts(reference, srcs)
+        torch.cuda.synchronize()
+        self._assert_same(reference, params)
+
     def test_cast_graph_keeps_ineligible_params_eager(self, monkeypatch):
         """A list with anything but plain MXFP8 params (here a BF16 one, which the eager path
         copies) stays on the eager path every call."""
