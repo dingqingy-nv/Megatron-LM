@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from megatron.core.models.hybrid.hybrid_block import HyperConnectionHybridLayer
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.enums import CudaGraphModule
-from megatron.core.transformer.identity_op import IdentityOp
+from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
 from megatron.core.transformer.transformer_layer import TransformerLayer
 
 VOCAB = 64
@@ -164,13 +164,17 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
 
     def build_layers(layer_config):
         attention = get_gpt_layer_with_transformer_engine_submodules(multi_latent_attention=True)
+        # As HybridStack's specs: attention layers have no MLP and MoE layers no attention,
+        # each with the identity bias-dropout-add of the missing branch.
         attention.mlp = IdentityOp
         attention.pre_mlp_layernorm = IdentityOp
+        attention.mlp_bda = IdentityFuncOp
         moe = get_gpt_layer_with_transformer_engine_submodules(
             num_experts=NUM_EXPERTS, moe_grouped_gemm=False, multi_latent_attention=True
         )
         moe.self_attention = IdentityOp
         moe.input_layernorm = IdentityOp
+        moe.self_attn_bda = IdentityFuncOp
         layers = torch.nn.ModuleList()
         for layer_number, spec in enumerate((attention, moe, attention, moe), start=1):
             # Hybrid stacks count hash layers over MoE positions: layer 2 is the first.
