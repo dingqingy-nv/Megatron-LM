@@ -2340,6 +2340,10 @@ def _get_graphable_te_callables(layers, config):
                 graphable_layers.append(layer)
                 layer_number += 2
                 continue
+            link_consumer = getattr(layer, '_link_te_cuda_graph_output_consumer', None)
+            if link_consumer is not None and _te_cuda_graph_layer_is_graphable(next_layer, config):
+                # e.g. a split mHC attention writing straight into the next MoE graph's input
+                link_consumer(next_layer)
 
         graphable_layers.append(layer)
         layer_number += 1

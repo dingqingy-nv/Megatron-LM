@@ -18,6 +18,15 @@ eager runs too). Against fully eager layers the forward is bitwise; gradients ma
 reduces ``grad_h_pre`` with an eager fp32 sum where eager layers use the compiled aggregate's
 backward, a summation-order difference that reaches the split layers' mHC parameter gradients
 and everything upstream of them.
+
+With fused mHC, input-gradient accumulation (MHCGradAccumulator, Rubin) is off in every model:
+a graph never uses it (its captured backward would replay a capture-time accumulator), so the
+MoE-prefix graph sums its n-stream input gradient in BroadcastTensorFused while eager MoE layers
+with accumulation fold it into the accumulator, a bf16 summation-order difference. The MoE
+layers' fp32 mHC parameter gradients (reduced over tokens by the fused proj_rms/compute_h
+backward) can then differ from eager by a few ulps in THD replays although everything else,
+input gradients included, is bitwise and eager runs repeat bitwise; they get the split test's
+fp32 tolerance against [attn].
 """
 
 from copy import deepcopy
@@ -98,10 +107,14 @@ _METRIC_RTOL = 1e-6
 
 @pytest.mark.usefixtures("isolated_compiler_cache")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph test requires a GPU")
+@pytest.mark.parametrize("fused_mhc", [False, True])
 @pytest.mark.parametrize("force_load_balancing", [False, True])
 @pytest.mark.parametrize("packed", [False, True])
-def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_balancing, packed):
+def test_hybrid_megakernel_router_graph_matches_eager(
+    monkeypatch, force_load_balancing, packed, fused_mhc
+):
     te_graph = pytest.importorskip("transformer_engine.pytorch.graph")
+    from megatron.core.fusions import fused_mhc_kernels
     from megatron.core.models.gpt.gpt_layer_specs import (
         get_gpt_layer_with_transformer_engine_submodules,
     )
@@ -127,6 +140,10 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
 
     if not is_te_min_version("2.10.0"):
         pytest.skip("Partial CUDA graph capture requires Transformer Engine >= 2.10.0")
+    if fused_mhc and not (
+        fused_mhc_kernels.is_triton_available() and fused_mhc_kernels.is_cutile_available()
+    ):
+        pytest.skip("needs the Triton and cuTile mHC backends")
     monkeypatch.setattr(
         moe_layer_module,
         "build_megakernel_backend",
@@ -135,6 +152,10 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
     Utils.initialize_model_parallel()
     initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
     model_parallel_cuda_manual_seed(123)
+    # The fused mHC kernels run in the activation dtype (bf16, mHC parameters stay fp32), as in
+    # training; the fused h_post_bda then writes the split attention's output straight into the
+    # next MoE graph's static input.
+    bf16 = packed or fused_mhc
     config_kwargs = dict(
         num_layers=4,
         hidden_size=64,
@@ -148,6 +169,7 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
         is_hybrid_model=True,
         enable_hyper_connections=True,
         num_residual_streams=2,
+        use_fused_mhc=fused_mhc,
         recompute_granularity="selective",
         recompute_modules=["mhc"],
         cuda_graph_impl="transformer_engine",
@@ -156,8 +178,8 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
         hidden_dropout=0.0,
         attention_dropout=0.0,
         attention_backend=AttnBackend.fused if packed else AttnBackend.unfused,
-        bf16=packed,
-        params_dtype=torch.bfloat16 if packed else torch.float32,
+        bf16=bf16,
+        params_dtype=torch.bfloat16 if bf16 else torch.float32,
         create_attention_mask_in_dataloader=False,
         gradient_accumulation_fusion=False,
         use_cpu_initialization=True,
@@ -218,12 +240,15 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                 layer_config, deepcopy(spec), layer_number=layer_number, hash_moe_layer_threshold=2
             )
             layers.append(HyperConnectionHybridLayer(layer_config, inner))
+            # See the module docstring: graphs never accumulate the mHC input gradient.
+            layers[-1].hyper_connection._accumulate_input_grad = False
         return layers.cuda()
 
     seq_length = 64 if packed else 8
 
     def capture(layers, layer_config):
-        # As TECudaGraphHelper: the graphable callables, two microbatches in flight.
+        # As TECudaGraphHelper: the graphable callables (which also links each split attention
+        # to the MoE graph it feeds), two microbatches in flight.
         callables = _get_graphable_te_callables(list(layers), layer_config)
         sample_kwargs = [
             layer.get_layer_static_inputs(seq_length, 1) for _ in range(2) for layer in callables
@@ -281,19 +306,35 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
 
         assert len(capture(attn_graphed, attn_config)) == 2
         assert len(capture(graphed, graphed_config)) == 4
+        for attention, moe in ((graphed[0], graphed[1]), (graphed[2], graphed[3])):
+            consumer = getattr(attention, "_te_cuda_graph_output_consumer", None)
+            assert (consumer is moe) == fused_mhc
         # The router graphs must advance the force-load-balancing RNG, which TE can only do for
         # the graph-safe generators it registered.
         ep_rng = get_cuda_rng_tracker().get_states()[get_expert_parallel_rng_tracker_name()]
         assert any(gen is ep_rng for gen in _rng_generators())
 
-        # Account the outputs each MoE graph returns.
+        # Account the MoE graph inputs TE copies into the static input (the caller's tensor is
+        # elsewhere) and the outputs each MoE graph returns.
         moe_replays = []
+        replay_graph = HyperConnectionHybridLayer._te_cuda_graph_replay_graph
         resume = HyperConnectionHybridLayer._resume_partial_moe_cuda_graph
 
+        def record_replay_graph(self, hidden_states, *args, **kwargs):
+            if self._inner_is_partial_moe_capture():
+                static_input = self.get_te_cuda_graph_static_hidden_input()
+                moe_replays.append(
+                    {"direct_write": hidden_states.data_ptr() == static_input.data_ptr()}
+                )
+            return replay_graph(self, hidden_states, *args, **kwargs)
+
         def record_resume(self, out, padding_mask=None):
-            moe_replays.append({"graph_outputs": len(out)})
+            moe_replays[-1]["graph_outputs"] = len(out)
             return resume(self, out, padding_mask=padding_mask)
 
+        monkeypatch.setattr(
+            HyperConnectionHybridLayer, "_te_cuda_graph_replay_graph", record_replay_graph
+        )
         monkeypatch.setattr(
             HyperConnectionHybridLayer, "_resume_partial_moe_cuda_graph", record_resume
         )
@@ -361,13 +402,20 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                     f"({int((diff > 0).sum())}/{diff.numel()} elements, {got.dtype})"
                 )
 
-        def compare(actual, expected, tag, grad_tolerance=None):
-            """Bitwise, except gradients within ``grad_tolerance[dtype]`` (atol, rtol) if given."""
+        def compare(actual, expected, tag, grad_tolerance=None, moe_mhc_tolerance=None):
+            """Bitwise, except gradients within ``grad_tolerance[dtype]`` (atol, rtol) if given,
+            and the MoE layers' mHC parameter gradients within ``moe_mhc_tolerance``."""
 
             def check_grad(got, want, name):
                 atol, rtol = (0.0, 0.0)
                 if grad_tolerance is not None and want is not None:
                     atol, rtol = grad_tolerance[want.dtype]
+                elif (
+                    moe_mhc_tolerance is not None
+                    and name.split(" grad ")[-1].split(".")[0] in ("1", "3")
+                    and ".hyper_connection." in name
+                ):
+                    atol, rtol = moe_mhc_tolerance
                 check(got, want, name, atol=atol, rtol=rtol)
 
             for microbatch, (got, want) in enumerate(zip(actual["outputs"], expected["outputs"])):
@@ -431,7 +479,12 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
                     gen.set_state(state)
                 results.append(run(layers, data, grads, layer_inputs))
             expected_eager, expected_attn, actual = results
-            compare(actual, expected_attn, f"replay {replay_index} vs [attn]")
+            compare(
+                actual,
+                expected_attn,
+                f"replay {replay_index} vs [attn]",
+                moe_mhc_tolerance=_EAGER_GRAD_TOLERANCE[torch.float32] if fused_mhc else None,
+            )
             compare(
                 actual, expected_eager, f"replay {replay_index} vs eager", _EAGER_GRAD_TOLERANCE
             )
@@ -439,8 +492,11 @@ def test_hybrid_megakernel_router_graph_matches_eager(monkeypatch, force_load_ba
             routing_by_replay.append(actual["routing_maps"][1][0])
         # 3 replays x 2 microbatches x 2 MoE layers. The graphs return hidden, probs, routing
         # map, h_post, h_res and the n-stream residual (not the inner layer's dropped residual).
+        # With the fused h_post_bda, each split attention wrote the MoE graph's input in place,
+        # so TE copied none of them.
         assert len(moe_replays) == 12, moe_replays
         assert all(replay["graph_outputs"] == 6 for replay in moe_replays), moe_replays
+        assert all(replay["direct_write"] == fused_mhc for replay in moe_replays), moe_replays
         assert not mismatches, f"{len(mismatches)} mismatches:\n" + "\n".join(mismatches)
         if force_load_balancing:
             # Random logits: a replay that did not advance the RNG would route alike.

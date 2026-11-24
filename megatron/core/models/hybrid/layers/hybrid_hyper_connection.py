@@ -18,7 +18,10 @@ from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.mhc_recompute import uses_mhc_recompute_attn_cuda_graph_split
+from megatron.core.transformer.mhc_recompute import (
+    MHCRecomputeArenaSlot,
+    uses_mhc_recompute_attn_cuda_graph_split,
+)
 from megatron.core.transformer.module import (
     GraphableMegatronModule,
     MegatronModule,
@@ -401,6 +404,57 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         """Return the capture-only MoE tail, if discovery grouped this layer."""
         return getattr(self, '_te_cuda_graph_group_tail', None)
 
+    def _link_te_cuda_graph_output_consumer(self, next_layer: MegatronModule) -> None:
+        """Let this split attention write its output into the next MoE-prefix graph's input.
+
+        With [attn, moe_router], the n-stream output of a split attention wrapper (its eager
+        mHC BDA) is the next MoE wrapper's graph input. TE copies a graph input into the
+        graph's static input unless it already is that tensor, so the BDA writes the output
+        there directly (as the aggregate writes the attention graph's own input), in the
+        forward and in its mHC recompute. Only the Triton/cuTile h_post_bda writes a
+        caller-owned output; otherwise TE's copy stays. Capture-only reference, not
+        registered, like the group tail.
+        """
+        if (
+            self._uses_mhc_recompute_attn_cuda_graph_split()
+            and isinstance(next_layer, HyperConnectionHybridLayer)
+            and next_layer._inner_is_partial_moe_capture()
+            and next_layer._get_te_cuda_graph_group_tail() is None
+            and self.hyper_connection.h_post_bda_writes_out
+            and self.inner_layer.hidden_dropout == 0.0
+            and not self.config.fp32_residual_connection
+        ):
+            object.__setattr__(self, '_te_cuda_graph_output_consumer', next_layer)
+
+    def _te_cuda_graph_output_slot(
+        self, residual: Tensor, manager: Optional[MHCCheckpointManager]
+    ) -> Optional[MHCRecomputeArenaSlot]:
+        """The linked MoE graph's static input for this replay, as the BDA's output slot.
+
+        None (TE then copies) unless the consumer replays graphs for the same microbatch slot
+        and its static input matches this layer's n-stream output.
+        """
+        consumer = getattr(self, '_te_cuda_graph_output_consumer', None)
+        if (
+            consumer is None
+            or not consumer.training
+            or not consumer.te_cuda_graphs
+            or not consumer._te_cuda_graph_static_hidden_inputs
+        ):
+            return None
+        microbatch = self._te_cuda_graph_replay_microbatch()
+        if consumer._te_cuda_graph_replay_microbatch() != microbatch:
+            return None
+        target = consumer.get_te_cuda_graph_static_hidden_input(microbatch)
+        if target.shape != residual.shape or target.dtype != residual.dtype:
+            return None
+        key = ("mhc_write", self.layer_number, "moe_router_graph_input")
+        if manager is None:
+            return MHCRecomputeArenaSlot(key, target)
+        # Bound so the recompute barrier validates the address before rewriting the bytes
+        # the consumer graph's backward reads.
+        return manager.mhc_arena.bind_external_slot(key, target)
+
     def _get_active_te_cuda_graph_group_tail(self) -> Optional['HyperConnectionHybridLayer']:
         """Return the grouped tail only while this layer is replaying training graphs."""
         if self.training and getattr(self, 'te_cuda_graphs', None):
@@ -639,6 +693,7 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             self.inner_layer.hidden_dropout,
             self.inner_layer.config.bias_dropout_fusion,
             manager,
+            output_slot=self._te_cuda_graph_output_slot(residual, manager),
         )
         return hidden_states, None
 
@@ -968,8 +1023,12 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         dropout_prob: float,
         bias_dropout_fusion: bool,
         mhc_recompute_manager: Optional[MHCCheckpointManager],
+        output_slot: Optional[MHCRecomputeArenaSlot] = None,
     ) -> Tensor:
-        """Apply the same mHC group boundary and output dtype in eager and graph replay."""
+        """Apply the same mHC group boundary and output dtype in eager and graph replay.
+
+        ``output_slot`` (the next MoE graph's static input) receives the n-stream output.
+        """
         layer_output = layer_output_with_bias[0]
         # Sanity check: this contract requires the branch output to preserve shape;
         # any mismatch indicates a future layer type is breaking the residual assumption
@@ -995,6 +1054,7 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             training=self.training,
             fused=bias_dropout_fusion,
             manager=mhc_bda_manager,
+            output_slot=output_slot,
         )
         # In `HyperConnectionTransformerLayer` the n-stream output stays in compute
         # dtype because the post-attention `x` is in compute dtype. In the hybrid
