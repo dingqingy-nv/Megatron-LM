@@ -600,6 +600,29 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         # (preprocess launches on SharedExpertMLP.stream; postprocess joins+adds).
         self._latent_shared_expert_output: Optional[torch.Tensor] = None
 
+    def _megakernel_schedules_shared_expert(self) -> bool:
+        """Whether the megakernel backend calls MoELayer's shared expert itself (CGG).
+
+        Such a backend receives the native shared expert as ``shared_expert_fn`` and runs it
+        at a point of its own choosing, after the router.
+        """
+        return (
+            self.megakernel_experts is not None
+            and not self.megakernel_fuses_shared_expert
+            and self.use_shared_expert
+            and getattr(self.megakernel_experts, "schedules_shared_expert", False)
+        )
+
+    def te_cuda_graph_captures_shared_expert(self) -> bool:
+        """Whether a moe_router/moe_preprocess graph computes the shared expert.
+
+        A megakernel backend that fuses or schedules the shared expert runs it after the
+        router, so a router graph never contains it: replay leaves it to the backend.
+        """
+        return super().te_cuda_graph_captures_shared_expert() and not (
+            self.megakernel_fuses_shared_expert or self._megakernel_schedules_shared_expert()
+        )
+
     def select_token_dispatcher(self) -> None:
         """Select the inference token dispatcher if active, otherwise use training dispatcher."""
         if not hasattr(self, "_inference_token_dispatcher"):
@@ -948,30 +971,35 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
         if self.config.moe_megakernel_backend is not None:
             if intermediate_tensors is not None:
                 raise RuntimeError(
-                    "The selected MoE megakernel backend does not support partial MoE "
-                    "CUDA-graph capture; remove moe_router/moe_preprocess from cuda_graph_modules"
+                    "The selected MoE megakernel backend does not support split MoE execution "
+                    "(intermediate_tensors: local partial CUDA graphs or EP overlap); only "
+                    "CGG with Transformer Engine moe_router capture resumes after the router"
                 )
 
             # A backend that schedules the native shared expert itself (CGG) gets the
             # shared_experts_compute call and returns (routed, shared); MoELayer still owns
             # the shared expert and adds the two outputs in postprocess.
-            backend_schedules_shared = (
-                not self.megakernel_fuses_shared_expert
-                and self.use_shared_expert
-                and getattr(self.megakernel_experts, "schedules_shared_expert", False)
-            )
+            backend_schedules_shared = self._megakernel_schedules_shared_expert()
 
             def megakernel_forward(hidden_states, padding_mask):
                 shared_output = None
                 if not self.megakernel_fuses_shared_expert and not backend_schedules_shared:
                     shared_output = self.shared_experts_compute(hidden_states)
-                probs, routing_map = self.route(
-                    hidden_states,
-                    padding_mask,
-                    input_ids,
-                    packed_seq_params=packed_seq_params,
-                    replay_topk_idx=replay_topk_idx,
-                )
+                try:
+                    probs, routing_map = self.route(
+                        hidden_states,
+                        padding_mask,
+                        input_ids,
+                        packed_seq_params=packed_seq_params,
+                        replay_topk_idx=replay_topk_idx,
+                    )
+                except TEMoECudaGraphPartialCaptureSignal as e:
+                    # moe_router TE capture ends at the router (raised by the route()
+                    # decorator). The graph returns [hidden_states, probs, routing_map] plus
+                    # the shared-expert output only when it was computed above
+                    # (te_cuda_graph_captures_shared_expert); replay resumes here through
+                    # _te_cuda_graph_resume with the router outputs taken from the store.
+                    return e.get_early_return_outputs(hidden_states, shared_output)
                 if self.megakernel_fuses_shared_expert:
                     return apply_module(self.megakernel_experts)(hidden_states, probs, routing_map)
                 layer_input = hidden_states
@@ -995,6 +1023,9 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 )
             else:
                 output = megakernel_forward(hidden_states, padding_mask)
+            if isinstance(output, list):
+                # Partial-capture outputs, returned as the native path returns them.
+                return output
             return output, None
 
         # MoE forward: route -> dispatch -> compute -> combine

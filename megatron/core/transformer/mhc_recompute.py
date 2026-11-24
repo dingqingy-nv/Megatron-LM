@@ -20,6 +20,23 @@ import torch
 from torch import Tensor
 
 
+def is_mhc_recompute_attn_cuda_graph_split_scope(cuda_graph_modules) -> bool:
+    """Whether ``cuda_graph_modules`` is a scope the attention-only mHC split supports.
+
+    ``[attn]``, or ``[attn, moe_router]`` (either order). The split itself only applies
+    to attention-only wrappers; with ``moe_router`` the HybridStack MoE wrappers capture
+    their usual MoE prefix (mHC aggregate + pre-MLP norm + router) alongside it. GPT
+    ``HyperConnectionTransformerLayer`` holds attention and MoE in one callable, so it
+    rejects the ``moe_router`` variant itself.
+    """
+    from megatron.core.transformer.enums import CudaGraphModule
+
+    modules = list(cuda_graph_modules or [])
+    return modules == [CudaGraphModule.attn] or (
+        len(modules) == 2 and set(modules) == {CudaGraphModule.attn, CudaGraphModule.moe_router}
+    )
+
+
 def uses_mhc_recompute_attn_cuda_graph_split(config) -> bool:
     """Whether attention-only TE graphs consume eager mHC recompute outputs.
 
@@ -30,12 +47,10 @@ def uses_mhc_recompute_attn_cuda_graph_split(config) -> bool:
     static-input validation that keeps a rebound buffer from being read by a
     captured backward.
     """
-    from megatron.core.transformer.enums import CudaGraphModule
-
     return (
         getattr(config, "mhc_recompute_attn_cuda_graph_split", False)
         and config.cuda_graph_impl == "transformer_engine"
-        and list(config.cuda_graph_modules or []) == [CudaGraphModule.attn]
+        and is_mhc_recompute_attn_cuda_graph_split_scope(config.cuda_graph_modules)
         and config.recompute_granularity == "selective"
         and "mhc" in (config.recompute_modules or [])
         and set(config.recompute_modules) <= {"mhc", "mla_up_proj"}

@@ -605,6 +605,39 @@ class TestGroupedExpertChainClassification:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="GTPShardedParam requires CUDA")
+class TestSharedExpertChainClassification:
+    """Under moe_router a shared expert is GRAPHED only if its MoE layer's graph computes it."""
+
+    def teardown_method(self, method):
+        gtp_module.set_cuda_graph_modules(None, cuda_graph_impl="none")
+        gtp_module.reset_gtp_state()
+
+    @pytest.mark.parametrize("captures_shared", [True, False])
+    def test_router_graph_shared_expert_chain_follows_moe_layer(self, captures_shared):
+        class _MoE(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shared_experts = nn.Module()
+                self.shared_experts.linear_fc1 = nn.Module()
+                self.shared_experts.linear_fc1.weight = GTPShardedParam(
+                    torch.zeros(1, device="cuda")
+                )
+
+            def te_cuda_graph_captures_shared_expert(self):
+                # False for a backend that runs the shared expert after the router (CGG).
+                return captures_shared
+
+        model = nn.Module()
+        model.layers = nn.ModuleList([nn.Module()])
+        model.layers[0].mlp = _MoE()
+        gtp_module.classify_gtp_remat_chains(
+            model, cuda_graph_modules={"attn", "moe_router"}, cuda_graph_impl="transformer_engine"
+        )
+        weight = model.layers[0].mlp.shared_experts.linear_fc1.weight
+        assert gtp_module._chain_is_graphed(weight.chain_id) == captures_shared
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GTPShardedParam requires CUDA")
 class TestLatentProjectionChainClassification:
     """Classify opted-in latent projections through the public GTP chain API."""
 

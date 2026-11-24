@@ -464,10 +464,7 @@ class TECudaGraphTransformerLayerMixin(TECudaGraphMixin):
             submodules += [self.pre_mlp_layernorm, self.mlp]
         elif self.is_moe_layer and CudaGraphModule.moe_router in self.config.cuda_graph_modules:
             submodules += [self.pre_mlp_layernorm, self.mlp.router]
-            if (
-                self.config.moe_shared_expert_intermediate_size is not None
-                and not self.config.moe_shared_expert_overlap
-            ):
+            if self.mlp.te_cuda_graph_captures_shared_expert():
                 submodules += [self.mlp.shared_experts]
         return submodules
 

@@ -111,6 +111,22 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             )
         self.inner_layer = layer
         self.layer_number = layer.layer_number
+        if (
+            uses_mhc_recompute_attn_cuda_graph_split(config)
+            and self._inner_is_partial_moe_capture()
+        ):
+            # [attn, moe_router] with the attention split: attention wrappers split as with
+            # [attn]; this MoE wrapper captures its prefix whole (mHC aggregate, pre-MLP norm,
+            # router). Same numerics as eager; the aggregate and pre-MLP norm activations are
+            # kept by the graph instead of recomputed, and the graph's static input is the
+            # n-stream [s, b, n*C] hidden state.
+            warnings.warn(
+                "HybridStack MoE-prefix CUDA graphs (moe_router) capture the mHC aggregate "
+                "and pre-MLP norm, so their mHC recompute checkpoints do not apply to MoE "
+                "layers; attention layers keep the mhc_recompute_attn_cuda_graph_split.",
+                UserWarning,
+                stacklevel=2,
+            )
         if self._uses_mhc_recompute_attn_cuda_graph_split() and (
             not isinstance(layer.cross_attention, IdentityOp)
             or not isinstance(layer.mlp, IdentityOp)
@@ -537,9 +553,21 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         return (output,) if bias is None else (output, bias)
 
     def _get_te_cuda_graph_replay_args(self, *args, **kwargs):
-        """Use the inner attention's mask normalization for a split graph."""
+        """Use the inner attention's mask normalization for a split graph.
+
+        A partial MoE graph takes ``padding_mask`` exactly when the inner layer reserved it
+        at capture; reconcile the caller's mask with that input as the inner layer does, so a
+        captured router never silently ignores a mask (nor misses a required one).
+        """
         if self._uses_mhc_recompute_attn_cuda_graph_split():
             return self.inner_layer._get_te_cuda_graph_replay_args(*args, **kwargs)
+        if self._inner_is_partial_moe_capture() and self._get_te_cuda_graph_group_tail() is None:
+            hidden_states = args[0] if args else kwargs["hidden_states"]
+            graph_padding_mask = self.inner_layer._te_cuda_graph_padding_mask(
+                kwargs.pop("padding_mask", None), hidden_states.device
+            )
+            if graph_padding_mask is not None:
+                kwargs["padding_mask"] = graph_padding_mask
         return super()._get_te_cuda_graph_replay_args(*args, **kwargs)
 
     def _replay_mhc_attention_cuda_graph(self, args, kwargs):
@@ -859,6 +887,16 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
 
         if mhc_recompute_manager is None:
             mhc_recompute_manager = getattr(self, '_mhc_recompute_manager', None)
+
+        if (
+            padding_mask is not None
+            and self.config.cuda_graph_impl == "transformer_engine"
+            and self._inner_is_partial_moe_capture()
+        ):
+            # The raw MLP path below bypasses the inner layer's _forward_attention, where a
+            # TransformerLayer records the mask an eager warmup step saw; record it here so the
+            # router graph reserves a padding_mask input (THD graphs always reserve one).
+            self.inner_layer._te_cuda_graph_record_padding_mask_shape(padding_mask)
 
         aggregated, h_res, h_post, residual = self.hyper_connection(
             hidden_states, mhc_recompute_manager=mhc_recompute_manager, return_residual=True

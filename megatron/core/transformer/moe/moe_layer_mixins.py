@@ -32,6 +32,18 @@ class TEPartialCaptureMoEMixin:
             ):
                 self.run_shared_experts_after_router = False
 
+    def te_cuda_graph_captures_shared_expert(self) -> bool:
+        """Whether a moe_router/moe_preprocess graph computes the shared expert.
+
+        When True the shared-expert output is the graph's last MoE output, its parameters
+        are driven by the graph's manual hooks, and replay skips the eager call. The
+        shared expert runs inside the graph unless it overlaps with dispatch.
+        """
+        return (
+            self.config.moe_shared_expert_intermediate_size is not None
+            and not self.config.moe_shared_expert_overlap
+        )
+
     def _te_cuda_graph_resume(self, cuda_graph_output, padding_mask, packed_seq_params=None):
         """Restore captured intermediates and resume the eager MoE steps.
 
@@ -39,10 +51,7 @@ class TEPartialCaptureMoEMixin:
         remaining work and receives (hidden_states, probs, shared_expert_output).
         """
         shared_expert_output, routing_map = None, None
-        if (
-            self.config.moe_shared_expert_intermediate_size is not None
-            and not self.config.moe_shared_expert_overlap
-        ):
+        if self.te_cuda_graph_captures_shared_expert():
             # The shared expert output is the last second element in the CUDA graph output.
             shared_expert_output = cuda_graph_output.pop()
 
