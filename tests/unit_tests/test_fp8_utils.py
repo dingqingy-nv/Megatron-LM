@@ -445,6 +445,63 @@ class TestCopyTensorsToQuantizedParams:
         step()  # captured
         assert (casts.eager_calls, casts.captures, casts.replays) == (5, 4, 6)
 
+    def test_cast_graph_summary_logged_once(self, monkeypatch, caplog):
+        """One INFO line per process, at a bucket's 4th call, says how many buckets replay from
+        graphs and why the others stay eager; quantized_param_cast_graph_stats has the totals."""
+        import logging
+        import weakref
+
+        monkeypatch.setenv("MCORE_MXFP8_PARAM_CAST_GRAPH", "1")
+        monkeypatch.setattr(fp8_utils, "_CAST_GRAPHS", weakref.WeakSet())
+        monkeypatch.setattr(fp8_utils, "_cast_graph_summary_logged", False)
+        flat, srcs, make = self._bucket(self.GRAPH_CASES[:2])
+        self._refill(flat, torch.Generator(device="cuda").manual_seed(8))
+        bf16 = torch.nn.Parameter(
+            torch.zeros(self.GRAPH_CASES[1][0], dtype=torch.bfloat16, device="cuda"),
+            requires_grad=False,
+        )
+        graphed = fp8_utils.QuantizedParamCastGraph(make(), srcs)
+        mixed_storage = fp8_utils.QuantizedParamCastGraph([make()[0], bf16], srcs)
+        before_bf16 = fp8_utils.QuantizedParamCastGraph(make()[:1], srcs[:1], mixed_bucket=True)
+        empty = fp8_utils.QuantizedParamCastGraph([], [], mixed_bucket=True)
+        buckets = (graphed, mixed_storage, before_bf16, empty)
+
+        def summaries():
+            return [r for r in caplog.records if "MXFP8 param cast graphs" in r.getMessage()]
+
+        with caplog.at_level(logging.INFO, logger="megatron.core.fp8_utils"):
+            for _ in range(3):
+                for casts in buckets:
+                    casts()
+            assert not summaries()
+            for _ in range(2):
+                for casts in buckets:
+                    casts()
+        torch.cuda.synchronize()
+        assert len(summaries()) == 1
+        message = summaries()[0].getMessage()
+        # Logged at the first 4th call: each bucket has had 3 (the one without quantized params
+        # counts apart).
+        for part in (
+            "3 buckets with quantized params, 2 replaying CUDA graphs (3 params), 1 cast eagerly "
+            "(1 mixed storage); 1 of them also hold a non-quantized param; 1 buckets without",
+            "2 captures, 0 invalidations, 4 replays, 5 eager calls",
+        ):
+            assert part in message, message
+        assert fp8_utils.quantized_param_cast_graph_stats() == dict(
+            buckets=3,
+            graphed=2,
+            params_graphed=3,
+            eager={"mixed storage": 1},
+            mixed_buckets=1,
+            without_quantized_params=1,
+            captures=2,
+            invalidations=0,
+            replays=8,
+            eager_calls=7,
+            calls_in_capture=0,
+        )
+
     def test_cast_graph_capture_failure_raises(self, monkeypatch):
         """A capture that fails raises (no eager fallback that could continue on a broken
         allocator), at every call that tries again; the opt-out still runs the eager casts."""

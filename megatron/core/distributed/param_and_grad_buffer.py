@@ -173,7 +173,9 @@ def _quantized_param_casts(bucket) -> Tuple[QuantizedParamCastGraph, bool]:
         param_start, param_end = bucket.param_to_index[param]
         quantized_params.append(param)
         param_slices.append(flat_param_data[param_start:param_end])
-    casts = QuantizedParamCastGraph(quantized_params, param_slices)
+    casts = QuantizedParamCastGraph(
+        quantized_params, param_slices, mixed_bucket=has_non_quantized_weight
+    )
     bucket._quantized_param_casts = (bucket.param_data, casts, has_non_quantized_weight)
     return casts, has_non_quantized_weight
 
