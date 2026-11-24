@@ -310,9 +310,22 @@ class TestCopyTensorsToQuantizedParams:
             torch.randn(flat.numel(), generator=generator, device="cuda", dtype=torch.float32) * 4.0
         )
 
+    def _cast_outputs(self, param):
+        """What a cast defines: the data buffers whole, and the scales without the padding of
+        compact (not GEMM-swizzled) scales. TE's MXFP8 cast leaves that padding unspecified: two
+        eager casts of one source can differ there, e.g. scale columns 14-15 of a (1536, 448)
+        param. GEMM-swizzled scales have their padding zeroed by the cast, so they compare whole.
+        """
+        rowwise_data, rowwise_scale, columnwise_data, columnwise_scale = self._raw_buffers(param)
+        if not param.data._quantizer.optimize_for_gemm:
+            rows, cols = param.data.shape
+            rowwise_scale = rowwise_scale[:rows, : cols // 32]
+            columnwise_scale = columnwise_scale[: rows // 32, :cols]
+        return rowwise_data, rowwise_scale, columnwise_data, columnwise_scale
+
     def _assert_same(self, reference_params, params):
         for reference, param in zip(reference_params, params):
-            for expected, actual in zip(self._raw_buffers(reference), self._raw_buffers(param)):
+            for expected, actual in zip(self._cast_outputs(reference), self._cast_outputs(param)):
                 assert torch.equal(expected, actual)
 
     def _reference_casts(self, params, srcs):
@@ -335,8 +348,8 @@ class TestCopyTensorsToQuantizedParams:
             torch.cuda.synchronize()
             if rowwise_only:
                 for ref, param in zip(reference, graphed):
-                    assert torch.equal(self._raw_buffers(ref)[0], self._raw_buffers(param)[0])
-                    assert torch.equal(self._raw_buffers(ref)[1], self._raw_buffers(param)[1])
+                    assert torch.equal(self._cast_outputs(ref)[0], self._cast_outputs(param)[0])
+                    assert torch.equal(self._cast_outputs(ref)[1], self._cast_outputs(param)[1])
             else:
                 self._assert_same(reference, graphed)
 
