@@ -16,7 +16,11 @@ from megatron.core.tensor_parallel.random import MHCCheckpointManager
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
 from megatron.core.transformer.identity_op import IdentityOp
-from megatron.core.transformer.mhc_recompute import MHCRecomputeArenaSlot, MHCRecomputeSlotMetadata
+from megatron.core.transformer.mhc_recompute import (
+    MHCRecomputeArenaSlot,
+    MHCRecomputeSlotMetadata,
+    uses_mhc_recompute_attn_cuda_graph_split,
+)
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import (
     HyperConnectionTransformerLayer,
@@ -108,6 +112,40 @@ class TestHybridMHCAttentionGraphSplit:
         helper._mhc_sample_order_intervals = {0: [0, 2], 1: [1, 3]}
         with pytest.raises(RuntimeError, match="windows overlap"):
             helper._validate_mhc_static_hidden_inputs(samples)
+
+    @pytest.mark.parametrize(
+        "modules",
+        [
+            [CudaGraphModule.attn, CudaGraphModule.moe_router],
+            [CudaGraphModule.moe_router, CudaGraphModule.attn],
+        ],
+    )
+    def test_split_accepts_hybrid_moe_router_scope(self, modules):
+        # HybridStack MoE wrappers capture their router prefix beside the attention split.
+        config = _hybrid_split_config(cuda_graph_modules=modules, num_moe_experts=4)
+        assert uses_mhc_recompute_attn_cuda_graph_split(config)
+
+    @pytest.mark.parametrize(
+        "modules",
+        [
+            [CudaGraphModule.moe_router],
+            [CudaGraphModule.attn, CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess],
+        ],
+    )
+    def test_split_rejects_other_moe_scopes(self, modules):
+        with pytest.raises(ValueError, match="mhc_recompute_attn_cuda_graph_split requires"):
+            _hybrid_split_config(cuda_graph_modules=modules, num_moe_experts=4)
+
+    def test_gpt_split_rejects_moe_router_scope(self):
+        # One GPT callable holds attention and MoE; the split would leave the router eager.
+        layer = HyperConnectionTransformerLayer.__new__(HyperConnectionTransformerLayer)
+        torch.nn.Module.__init__(layer)
+        layer.config = _hybrid_split_config(
+            cuda_graph_modules=[CudaGraphModule.attn, CudaGraphModule.moe_router], num_moe_experts=4
+        )
+        layer.cross_attention = IdentityOp()
+        with pytest.raises(ValueError, match="only for HybridModel mHC layers"):
+            layer._validate_mhc_recompute_attn_cuda_graph_split()
 
     @pytest.mark.parametrize("branch", ["mlp", "cross_attention"])
     def test_split_rejects_compound_inner_layer(self, hybrid_split_wrapper, branch):

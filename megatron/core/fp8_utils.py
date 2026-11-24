@@ -3,6 +3,8 @@
 """Utility functions related to FP8 that are used throughout Megatron core"""
 
 import importlib
+import os
+import warnings
 import weakref
 from contextlib import nullcontext
 from functools import wraps
@@ -282,6 +284,147 @@ def copy_tensors_to_quantized_params(params: List[torch.Tensor], srcs: List[torc
     # QuantizedTensor.__torch_dispatch__ (type and usage checks) and dst.quantize_(src).
     for src, quantizer, dst in zip(srcs_to_cast, quantizers, dsts_to_cast):
         quantizer.update_quantized(src, dst)
+
+
+def quantized_param_cast_graphs_enabled() -> bool:
+    """MCORE_MXFP8_PARAM_CAST_GRAPH (default 1): replay the post-gather MXFP8 param casts from
+    CUDA graphs (:class:`QuantizedParamCastGraph`); 0 keeps the eager casts."""
+    return os.environ.get("MCORE_MXFP8_PARAM_CAST_GRAPH", "1") != "0"
+
+
+_CAST_GRAPH_STREAMS = {}
+
+
+class QuantizedParamCastGraph:
+    """:func:`copy_tensors_to_quantized_params` for a fixed list of params and sources, replayed
+    from a CUDA graph.
+
+    Under --reuse-grad-buf-for-mxfp8-param-ag every forward re-quantizes each MXFP8 param from its
+    all-gathered BF16 slice of the param buffer: one TE cast per param (and, for GEMM-swizzled
+    scales of a shape that is not whole 128 x 128 tiles, two scale-zeroing kernels), hundreds of
+    small launches per forward whose host cost exceeds their GPU time. TE's grouped quantize does
+    not fit (it writes one contiguous grouped output, and reuses an output only for uniform shapes;
+    these params differ in shape and each owns its storage), and a different kernel would not be
+    bitwise the same anyway. The sources and destinations are fixed addresses, so the casts are
+    captured once and replayed as one graph launch: the same kernels with the same arguments on the
+    caller's stream, hence the same bytes in the same order.
+
+    A graph is valid only while those addresses and the cast configuration hold, so every call
+    checks, per param, the source address, the four storage tensors (identity and address) and the
+    quantizer (identity, usages, scale layout, dtype, 2D blocking). Any change, or a call inside
+    another graph capture, runs the eager casts, and the next call re-captures. Only plain MXFP8
+    params are graphed (others always run eagerly). The first call runs eagerly, so the kernels are
+    loaded before the second call captures. A failed capture warns once and stays eager.
+    """
+
+    _STORAGE_ATTRS = (
+        "_rowwise_data",
+        "_rowwise_scale_inv",
+        "_columnwise_data",
+        "_columnwise_scale_inv",
+    )
+
+    def __init__(self, params: List[torch.Tensor], srcs: List[torch.Tensor]):
+        self.params = list(params)
+        self.srcs = list(srcs)
+        self.graph = None
+        self.eager_calls = 0
+        self.captures = 0
+        self.replays = 0
+        # Plain MXFP8 params with a quantizer of their own only; anything else (grouped storage,
+        # other recipes) keeps the eager path.
+        self._eligible = (
+            HAVE_TE_MXFP8TENSOR
+            and len(self.params) > 0
+            and all(
+                isinstance(p, MXFP8Tensor) and getattr(p, "_quantizer", None) is not None
+                for p in self.params
+            )
+        )
+        self._failed = False
+        # Strong references to every object whose id() the snapshot records, so an id cannot be
+        # reused by another object while the graph exists.
+        self._pinned = None
+        self._snapshot_at_capture = None
+
+    def _snapshot(self) -> list:
+        state = []
+        for param, src in zip(self.params, self.srcs):
+            quantizer = param._quantizer
+            state += (
+                src.data_ptr(),
+                id(quantizer),
+                quantizer.rowwise_usage,
+                quantizer.columnwise_usage,
+                quantizer.optimize_for_gemm,
+                quantizer.dtype,
+                quantizer.with_2d_quantization,
+            )
+            for name in self._STORAGE_ATTRS:
+                storage = getattr(param, name)
+                state += (id(storage), 0 if storage is None else storage.data_ptr())
+        return state
+
+    def _pin(self) -> list:
+        pinned = list(self.srcs)
+        for param in self.params:
+            pinned.append(param._quantizer)
+            pinned += [getattr(param, name) for name in self._STORAGE_ATTRS]
+        return pinned
+
+    def _capture(self) -> None:
+        device = self.srcs[0].device
+        stream = _CAST_GRAPH_STREAMS.get(device)
+        if stream is None:
+            stream = _CAST_GRAPH_STREAMS[device] = torch.cuda.Stream(device=device)
+        graph = torch.cuda.CUDAGraph()
+        # Thread-local capture mode: other threads (NCCL watchdogs, profilers) keep running.
+        with torch.cuda.stream(stream):
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                copy_tensors_to_quantized_params(self.params, self.srcs)
+            finally:
+                graph.capture_end()
+        self.graph = graph
+        self.captures += 1
+
+    def __call__(self) -> None:
+        if (
+            not self._eligible
+            or self._failed
+            or not quantized_param_cast_graphs_enabled()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            self.eager_calls += 1
+            copy_tensors_to_quantized_params(self.params, self.srcs)
+            return
+        snapshot = self._snapshot()
+        if self.graph is not None and snapshot != self._snapshot_at_capture:
+            self.graph = None
+            self._pinned = None
+        if self.graph is None:
+            if self.eager_calls == 0 or snapshot != self._snapshot_at_capture:
+                # First call, or the first with a changed configuration: run eagerly (loads any
+                # new kernel) and capture on the next call.
+                self._snapshot_at_capture = snapshot
+                self.eager_calls += 1
+                copy_tensors_to_quantized_params(self.params, self.srcs)
+                return
+            try:
+                self._capture()
+            except Exception as exc:  # pylint: disable=broad-except
+                self._failed = True
+                self.graph = None
+                warnings.warn(
+                    f"MXFP8 param cast graph capture failed ({exc!r}); keeping the eager casts "
+                    "for this bucket"
+                )
+                self.eager_calls += 1
+                copy_tensors_to_quantized_params(self.params, self.srcs)
+                return
+            self._pinned = self._pin()
+        self.replays += 1
+        self.graph.replay()
 
 
 def modify_grouped_tensor_rowwise_storage(tensor: torch.Tensor, new_storage: torch.Tensor) -> None:

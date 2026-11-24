@@ -244,6 +244,41 @@ def _swizzle_transposed(scales: torch.Tensor, out: torch.Tensor) -> None:
     )
 
 
+def _swizzle_experts(groups, transposed: bool = False) -> None:
+    """Every expert's scale swizzle of a layer in 1 + len(groups) launches instead of one per expert and role.
+
+    ``groups`` is a list of (scales, out): one role's per-expert scales, all one shape, and the role's atoms for those
+    experts, expert e at [e * numel, (e + 1) * numel) of ``out``. Compact scales [rows, K/32] take ``_swizzle``, or with
+    ``transposed`` columnwise ones [K/32, rows] take ``_swizzle_transposed``. GTP gathers each expert into its own
+    buffer, so one ``torch.cat`` stacks every role's scales in a scratch first (contiguous, 4-byte aligned); then one
+    permute copy per role covers all its experts. A swizzle maps each 128-row group (or the transposed view's) onto its
+    own 512-byte atoms in order, so the stacked copy writes each expert's atoms exactly where its own copy would.
+    Scales that are not contiguous take the per-expert path."""
+    one = _swizzle_transposed if transposed else _swizzle
+    if not all(s.is_contiguous() for scales, _ in groups for s in scales):
+        for scales, out in groups:
+            numel = scales[0].numel()
+            for e, s in enumerate(scales):
+                one(s, out[e * numel:(e + 1) * numel])
+        return
+    stacked = torch.cat([s.view(-1) for scales, _ in groups for s in scales])
+    offset = 0
+    for scales, out in groups:
+        experts, (dim0, dim1) = len(scales), scales[0].shape
+        if any(tuple(s.shape) != (dim0, dim1) for s in scales):
+            raise RuntimeError(f"_swizzle_experts: expert scales differ in shape {[tuple(s.shape) for s in scales]}")
+        numel = experts * dim0 * dim1
+        block = stacked[offset:offset + numel]
+        if transposed:
+            # [E, K/32, rows] -> E consecutive [rows // 128, K/128, 32, 4, 4] atom groups.
+            out[:numel].view(experts, dim1 // 128, dim0 // 4, 32, 4, 4).copy_(
+                block.view(experts, dim0 // 4, 4, dim1 // 128, 4, 32).permute(0, 3, 1, 5, 4, 2)
+            )
+        else:
+            _swizzle(block.view(experts * dim0, dim1), out[:numel])
+        offset += numel
+
+
 class CGGMegakernel(MegakernelBackend):
     """Execute CGG using trainable parameters owned by native MCore modules."""
 
@@ -483,16 +518,16 @@ class CGGMegakernel(MegakernelBackend):
         the FC2 rowwise codes the FC2 GEMM reads in place."""
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
         u8 = lambda t: t.view(torch.uint8)
-        fc2_rowwise = []
-        for e, (w1, w2) in enumerate(zip(fc1_weights, fc2_weights)):
+        for e, w1 in enumerate(fc1_weights):
             # FC1 [2I, H]: forward B = rowwise copy (along H).
             u8(weights.fc1)[e * i2:(e + 1) * i2].copy_(u8(_te_attr(w1, "rowwise_data")).view(i2, h))
-            _swizzle(_te_attr(w1, "_rowwise_scale_inv").view(i2, h // 32),
-                     weights.fc1_atoms[e * i2 * h // 32:(e + 1) * i2 * h // 32])
-            # FC2 [H, I]: forward B = rowwise in place (along I).
-            fc2_rowwise.append(_te_attr(w2, "rowwise_data"))
-            _swizzle(_te_attr(w2, "_rowwise_scale_inv").view(h, i // 32),
-                     weights.fc2_atoms[e * h * i // 32:(e + 1) * h * i // 32])
+        # FC2 [H, I]: forward B = rowwise in place (along I).
+        fc2_rowwise = [_te_attr(w2, "rowwise_data") for w2 in fc2_weights]
+        # Both roles' atoms, every expert: 3 launches instead of 2 per expert.
+        _swizzle_experts([
+            ([_te_attr(w1, "_rowwise_scale_inv").view(i2, h // 32) for w1 in fc1_weights], weights.fc1_atoms),
+            ([_te_attr(w2, "_rowwise_scale_inv").view(h, i // 32) for w2 in fc2_weights], weights.fc2_atoms),
+        ])
         return fc2_rowwise
 
     def _refresh_columnwise(self, weights, fc1_weights, fc2_weights) -> list:
@@ -502,17 +537,18 @@ class CGGMegakernel(MegakernelBackend):
         The FC2 codes cannot be read in place: dGLU consumes the BWD dispatch's signals, and that scheduler takes one
         dense B (a uniform per-expert stride; no per-expert address table), while GTP gathers each expert into its own
         buffer. So they are transposed per backward, by a tiled transpose kernel (_byte_transpose, byte-exact, ~10x a
-        strided copy_); the columnwise scales swizzle from their transposed view in one strided copy."""
+        strided copy_); the columnwise scales swizzle from their transposed view, one strided copy per role for every
+        expert (_swizzle_experts)."""
         i2, h, i = 2 * self.intermediate_size, self.hidden_size, self.intermediate_size
         u8 = lambda t: t.view(torch.uint8)
-        fc1_columnwise = []
-        for e, (w1, w2) in enumerate(zip(fc1_weights, fc2_weights)):
-            fc1_columnwise.append(_te_attr(w1, "columnwise_data"))
-            _swizzle_transposed(_te_attr(w1, "_columnwise_scale_inv").view(i2 // 32, h),
-                                weights.fc1_t_atoms[e * h * i2 // 32:(e + 1) * h * i2 // 32])
+        fc1_columnwise = [_te_attr(w1, "columnwise_data") for w1 in fc1_weights]
+        for e, w2 in enumerate(fc2_weights):
             _byte_transpose(u8(_te_attr(w2, "columnwise_data")).view(h, i), u8(weights.fc2_t)[e * i:(e + 1) * i])
-            _swizzle_transposed(_te_attr(w2, "_columnwise_scale_inv").view(h // 32, i),
-                                weights.fc2_t_atoms[e * i * h // 32:(e + 1) * i * h // 32])
+        # Both roles' atoms, every expert: 3 launches instead of 2 per expert.
+        _swizzle_experts([
+            ([_te_attr(w1, "_columnwise_scale_inv").view(i2 // 32, h) for w1 in fc1_weights], weights.fc1_t_atoms),
+            ([_te_attr(w2, "_columnwise_scale_inv").view(h // 32, i) for w2 in fc2_weights], weights.fc2_t_atoms),
+        ], transposed=True)
         return fc1_columnwise
 
     # ---- expert GTP ----

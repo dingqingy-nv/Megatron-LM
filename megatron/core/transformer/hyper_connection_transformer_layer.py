@@ -208,6 +208,17 @@ class HyperConnectionTransformerLayer(
         if not self._uses_mhc_recompute_attn_cuda_graph_split():
             return
 
+        if CudaGraphModule.moe_router in self.config.cuda_graph_modules:
+            # The shared predicate also admits [attn, moe_router] for HybridStack, whose MoE
+            # layers are separate wrappers that capture their own router prefix. Here one
+            # callable holds attention and MoE, and the split captures attention only, so
+            # the router would silently stay eager.
+            raise ValueError(
+                "mhc_recompute_attn_cuda_graph_split with cuda_graph_modules=[attn, "
+                "moe_router] is supported only for HybridModel mHC layers; "
+                "HyperConnectionTransformerLayer requires cuda_graph_modules=[attn]."
+            )
+
         if not isinstance(self.cross_attention, IdentityOp):
             # A captured cross-attention adds a context output, and
             # _replay_mhc_attention_consumer accepts exactly one attention output

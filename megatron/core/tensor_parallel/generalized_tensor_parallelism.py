@@ -359,6 +359,31 @@ def _classify_param_chain(param_name: str) -> str:
     return U
 
 
+def _eager_shared_expert_prefixes(model) -> tuple:
+    """Parameter-name prefixes of shared experts that a partial MoE graph leaves eager.
+
+    ``_classify_param_chain`` makes shared experts GRAPHED under ``moe_router`` because the
+    native MoE path computes them inside the router graph. A MoE layer whose
+    ``te_cuda_graph_captures_shared_expert()`` is False (e.g. CGG, which schedules the
+    shared expert itself after the router) runs them eagerly on replay, so their chain must
+    stay UNGRAPHED.
+    """
+    named_modules = getattr(model, "named_modules", None)
+    if (
+        named_modules is None
+        or not _CUDA_GRAPH_MODULES
+        or _FULL_ITERATION
+        or "moe" in _CUDA_GRAPH_MODULES
+    ):
+        return ()
+    prefixes = []
+    for module_name, module in named_modules():
+        captures_shared = getattr(module, "te_cuda_graph_captures_shared_expert", None)
+        if callable(captures_shared) and not captures_shared():
+            prefixes.append(f"{module_name}.shared_experts." if module_name else "shared_experts.")
+    return tuple(prefixes)
+
+
 def classify_gtp_chains(model) -> None:
     """Walk model.named_parameters() and set chain_id on every GTPShardedParam.
 
@@ -367,10 +392,15 @@ def classify_gtp_chains(model) -> None:
     different chain (its prev/next links are already wired into the wrong list).
     """
     conflicts = []
+    eager_shared_expert_prefixes = _eager_shared_expert_prefixes(model)
     for name, param in model.named_parameters():
         if not is_gtp_param(param):
             continue
-        target = _registered_chain_id(param, _classify_param_chain(name))
+        if ".mlp.shared_experts." in name and name.startswith(eager_shared_expert_prefixes):
+            default_chain = GTPChain.UNGRAPHED.value
+        else:
+            default_chain = _classify_param_chain(name)
+        target = _registered_chain_id(param, default_chain)
         if param.prefetch_initialized and param.chain_id != target:
             conflicts.append((name, param.chain_id, target))
             continue

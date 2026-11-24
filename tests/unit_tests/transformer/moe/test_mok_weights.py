@@ -236,3 +236,47 @@ def test_mok_accepts_per_layer_cuda_graph_outside_moe(cuda_graph_impl):
     )
 
     assert config.cuda_graph_modules == cuda_graph_modules
+
+
+def _cgg_transformer_config(**overrides):
+    return _mok_transformer_config(
+        **{
+            "moe_megakernel_backend": "cgg",
+            "fp8": "e4m3",
+            "fp8_recipe": "mxfp8",
+            "fp8_param": True,
+            **overrides,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "cuda_graph_modules",
+    [[CudaGraphModule.moe_router], [CudaGraphModule.attn, CudaGraphModule.moe_router]],
+)
+def test_cgg_accepts_te_router_cuda_graph(cuda_graph_modules):
+    # The router graph ends before CGG; CGG and its shared expert run eagerly on replay.
+    config = _cgg_transformer_config(
+        cuda_graph_impl="transformer_engine", cuda_graph_modules=cuda_graph_modules
+    )
+
+    assert config.cuda_graph_modules == cuda_graph_modules
+
+
+@pytest.mark.parametrize(
+    ("cuda_graph_impl", "cuda_graph_modules", "error"),
+    [
+        ("transformer_engine", [CudaGraphModule.moe], "moe/moe_preprocess"),
+        (
+            "transformer_engine",
+            [CudaGraphModule.moe_router, CudaGraphModule.moe_preprocess],
+            "moe/moe_preprocess",
+        ),
+        ("local", [CudaGraphModule.moe_router], "moe/moe_router/moe_preprocess"),
+    ],
+)
+def test_cgg_rejects_cuda_graph_scopes_covering_experts(cuda_graph_impl, cuda_graph_modules, error):
+    with pytest.raises(ValueError, match=error):
+        _cgg_transformer_config(
+            cuda_graph_impl=cuda_graph_impl, cuda_graph_modules=cuda_graph_modules
+        )

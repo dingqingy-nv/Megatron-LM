@@ -207,3 +207,66 @@ def test_cgg_refresh_matches_byte_permutes(monkeypatch):
         f"{new_bwd:.3f} ms, forward (rowwise) {old_fwd:.3f} -> {new_fwd:.3f} ms of GPU time; bitwise equal",
         flush=True,
     )
+
+
+def _kernels(fn) -> int:
+    """CUDA kernels one call of ``fn`` launches."""
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        fn()
+        torch.cuda.synchronize()
+    return sum(1 for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA)
+
+
+def test_swizzle_experts_matches_per_expert_swizzles():
+    """``_swizzle_experts`` (one cat of every role's scales, then one permute copy per role) against each expert's own
+    swizzle, compact and transposed, and through its per-expert fallback for scales that are not contiguous. The refresh
+    of a layer then launches 3 swizzle kernels instead of 2 per expert."""
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(9)
+    b = lambda *shape: torch.randint(
+        0, 256, shape, dtype=torch.uint8, device=device, generator=generator
+    )
+    roles = [(3, 256, 12), (3, 128, 36)]  # (experts, rows, K/32)
+    for transposed in (False, True):
+        for contiguous in (True, False):
+            groups, refs = [], []
+            for experts, rows, blocks in roles:
+                if transposed:
+                    scales = [
+                        b(blocks, rows) if contiguous else b(rows, blocks).t()
+                        for _ in range(experts)
+                    ]
+                else:
+                    scales = [
+                        b(rows, blocks) if contiguous else b(blocks, rows).t()
+                        for _ in range(experts)
+                    ]
+                out = torch.zeros(experts * rows * blocks + 512, dtype=torch.uint8, device=device)
+                ref = out.clone()
+                for e, s in enumerate(scales):
+                    _swizzle_ref(
+                        s.t() if transposed else s, ref[e * rows * blocks : (e + 1) * rows * blocks]
+                    )
+                groups.append((scales, out))
+                refs.append(ref)
+            backend._swizzle_experts(groups, transposed=transposed)
+            torch.cuda.synchronize()
+            for (_, out), ref in zip(groups, refs):
+                assert torch.equal(out, ref), (transposed, contiguous)
+
+    fc1, fc2 = _experts(device, generator)
+    me = SimpleNamespace(intermediate_size=I, hidden_size=H)
+    weights = _layer_weights(device)
+    backend.CGGMegakernel._refresh_rowwise(me, weights, fc1, fc2)
+    backend.CGGMegakernel._refresh_columnwise(me, weights, fc1, fc2)
+    fwd = _kernels(lambda: backend.CGGMegakernel._refresh_rowwise(me, weights, fc1, fc2))
+    bwd = _kernels(lambda: backend.CGGMegakernel._refresh_columnwise(me, weights, fc1, fc2))
+    print(
+        f"\nCGG refresh kernels per layer ({E} experts): forward {fwd} (was {3 * E}), backward {bwd} (was {3 * E})",
+        flush=True,
+    )
+    # FC1 codes copied per expert (forward) / FC2 codes transposed per expert (backward), plus 3 for the atoms.
+    assert fwd == E + 3 and bwd == E + 3

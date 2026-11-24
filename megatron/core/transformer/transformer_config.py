@@ -5612,17 +5612,29 @@ class TransformerConfig(ModelParallelConfig):
                     raise ValueError(
                         "MOK does not support per-layer whole-layer CUDA Graph capture"
                     )
-                if any(
-                    scope in self.cuda_graph_modules
+                # CGG + TE may capture moe_router: the graph ends after route() (MoELayer
+                # megakernel path), and CGG and its shared expert run eagerly on replay. moe and
+                # moe_preprocess stay rejected: the expert call has host-side nccl-ep work,
+                # and megakernel backends have no token dispatcher to preprocess.
+                router_graph_ok = (
+                    self.moe_megakernel_backend == "cgg"
+                    and self.cuda_graph_impl == "transformer_engine"
+                )
+                rejected_moe_scopes = [
+                    scope
                     for scope in (
                         CudaGraphModule.moe,
                         CudaGraphModule.moe_router,
                         CudaGraphModule.moe_preprocess,
                     )
-                ):
+                    if not (router_graph_ok and scope == CudaGraphModule.moe_router)
+                ]
+                if any(scope in self.cuda_graph_modules for scope in rejected_moe_scopes):
                     raise ValueError(
-                        "MOK does not support per-layer CUDA Graph scopes containing "
-                        "moe/moe_router/moe_preprocess"
+                        f"moe_megakernel_backend={self.moe_megakernel_backend!r} with "
+                        f"cuda_graph_impl={self.cuda_graph_impl!r} does not support per-layer "
+                        "CUDA Graph scopes containing "
+                        + "/".join(scope.name for scope in rejected_moe_scopes)
                     )
             elif self.cuda_graph_impl not in ("none", "full_iteration"):
                 raise ValueError(f"MOK does not support cuda_graph_impl={self.cuda_graph_impl!r}")
@@ -5780,13 +5792,17 @@ class TransformerConfig(ModelParallelConfig):
                     f"{self.cuda_graph_impl!r}: the split is a Transformer Engine "
                     "per-layer capture."
                 )
-            if list(self.cuda_graph_modules or []) != [CudaGraphModule.attn] or set(
+            from megatron.core.transformer.mhc_recompute import (
+                is_mhc_recompute_attn_cuda_graph_split_scope,
+            )
+
+            if not is_mhc_recompute_attn_cuda_graph_split_scope(self.cuda_graph_modules) or set(
                 self.recompute_modules
             ) - {"mhc", "mla_up_proj"}:
                 raise ValueError(
                     "mhc_recompute_attn_cuda_graph_split requires "
-                    "cuda_graph_modules=[attn] with recompute_modules=[mhc] or "
-                    "[mhc, mla_up_proj]: the split "
+                    "cuda_graph_modules=[attn] (or [attn, moe_router] for HybridModel) with "
+                    "recompute_modules=[mhc] or [mhc, mla_up_proj]: the split "
                     "captures input-layernorm plus self-attention only, so the eager mHC "
                     "producer stays outside the captured consumer. Clear "
                     "mhc_recompute_attn_cuda_graph_split to capture the whole attention "
