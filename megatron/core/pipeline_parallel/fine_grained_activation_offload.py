@@ -2,9 +2,10 @@
 
 import logging
 import math
+import os
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
 from torch.autograd.graph import saved_tensors_hooks
@@ -185,6 +186,87 @@ def _is_weight_for_offload(tensor) -> bool:
         or bool(getattr(tensor, "is_gtp_weight_remat", False))
         or bool(getattr(tensor, "is_distributed_weight", False))
     )
+
+
+def _attn_offload_v2_enabled() -> bool:
+    """Whether DSV4_ATTN_OFFLOAD_V2=1 selects storage-aware group offloads.
+
+    Each offloaded group then copies a storage that several of its saved tensors share once,
+    and keeps on GPU (without copying) the storages held outside it: registered region inputs,
+    weights, and storages pinned by tensors the group itself keeps resident.
+    """
+    return os.environ.get("DSV4_ATTN_OFFLOAD_V2", "0") == "1"
+
+
+def _offload_debug_level() -> int:
+    """DSV4_OFFLOAD_DEBUG: 1 logs a per-group-name summary once, after the first steady
+    iteration, on rank 0; 2 also lists every group of the first chunk."""
+    try:
+        return int(os.environ.get("DSV4_OFFLOAD_DEBUG", "0"))
+    except ValueError:
+        return 0
+
+
+# Shared-storage copies start at this absolute-address alignment, so the reloaded views keep
+# the alignment they had in the original allocation (caching-allocator blocks are 512-aligned).
+_SHARED_STORAGE_ALIGNMENT = 512
+
+
+def _storage_keys(tensor) -> list:
+    """``(device, data_ptr)`` of every CUDA storage behind ``tensor``.
+
+    Storage pointers survive the detached aliases autograd hands the saved-tensor hooks, where
+    Python-level markers are lost. A quantized wrapper reports the storages of its data tensors.
+    Storage-less tensors and released (zero-pointer) storages report nothing.
+    """
+    if not isinstance(tensor, torch.Tensor):
+        return []
+    data_tensors = (tensor,)
+    if type(tensor) is not torch.Tensor and hasattr(tensor, "get_data_tensors"):
+        try:
+            data_tensors = tuple(t for t in tensor.get_data_tensors() if t is not None)
+        except Exception:  # pragma: no cover - best effort for third-party tensor wrappers
+            pass
+    keys = []
+    for data_tensor in data_tensors:
+        if not isinstance(data_tensor, torch.Tensor) or data_tensor.device.type != "cuda":
+            continue
+        try:
+            ptr = data_tensor.untyped_storage().data_ptr()
+        except Exception:  # storage-less tensor subclass
+            continue
+        if ptr:
+            keys.append((data_tensor.device, ptr))
+    return keys
+
+
+class _SharedStorageBackup:
+    """Host copy of a storage byte span that several saved tensors of one group alias."""
+
+    __slots__ = ("device", "cpu_backup", "use_cpu_pool", "gpu_buffer", "pending_views")
+
+    def __init__(self, device, cpu_backup, use_cpu_pool):
+        self.device = device
+        self.cpu_backup = cpu_backup
+        self.use_cpu_pool = use_cpu_pool
+        # Reloaded buffer, held only until every view of it has been handed out.
+        self.gpu_buffer = None
+        self.pending_views = 0
+
+
+class _SharedStorageView(NamedTuple):
+    """Offload state of a saved tensor that is a view of a ``_SharedStorageBackup``.
+
+    It is a tuple like every other offload state, so ``isinstance(state, tuple)`` keeps
+    meaning "offloaded". The view is rebuilt with the original size and stride at
+    ``storage_offset`` elements into the reloaded span.
+    """
+
+    backup: _SharedStorageBackup
+    dtype: torch.dtype
+    size: torch.Size
+    stride: Tuple[int, ...]
+    storage_offset: int
 
 
 class OffloadTensorPool:
@@ -512,6 +594,14 @@ class OffloadTensorGroup:
         # Warmup-only bookkeeping for redundant copies within this group.
         self.duplicate_storage_tensor_count = 0
         self.duplicate_storage_bytes = 0
+        # DSV4_ATTN_OFFLOAD_V2: storages held outside this group, recorded at each group start
+        # (registered region inputs) and push (weights); the latest offload plan adds the
+        # storages its resident tensors pin. Tensors on these storages are neither copied
+        # nor force-released.
+        self.external_storage_keys = set()
+        self.resident_storage_keys = set()
+        # DSV4_OFFLOAD_DEBUG: what the latest offload of this group did.
+        self.debug_stats = None
         # Using memory pool is for the compatibility with cuda graph.
         # Variable MoE shapes bypass the shape/dtype cache. ChunkOffloadHandler
         # overrides this when the pool has fixed byte storage for cross-shape reuse.
@@ -610,6 +700,8 @@ class PipelineOffloadManager:
         # Sometimes we need to delay the offloading and launch it later.
         # The delayed offload groups are stored in a queue.
         self._delayed_offload_groups = []
+        # DSV4_OFFLOAD_DEBUG: the per-group summary is logged once.
+        self._debug_summary_logged = False
         self.reset()
 
         # Keep the hook context object around so each offload scope can enter/exit
@@ -651,6 +743,10 @@ class PipelineOffloadManager:
 
     def reset(self, process_group: Optional[torch.distributed.ProcessGroup] = None):
         """Reset manager state for a new training iteration."""
+        # A reset that starts after warmup ends a steady (post-warmup) pass.
+        steady_pass_done = not self._is_warmup
+        if steady_pass_done and not self._debug_summary_logged and _offload_debug_level() > 0:
+            self._debug_summary_logged = self._log_debug_summary()
         self._inside_context = False
         self._cur_forward_chunk = None
         self._cur_backward_chunk = None
@@ -689,6 +785,75 @@ class PipelineOffloadManager:
         is the per-group GPU saving. Only groups with duplicates are listed.
         """
         return self._offload_summary_duplicate_bytes
+
+    def _log_debug_summary(self) -> bool:
+        """DSV4_OFFLOAD_DEBUG: on rank 0, log what the latest offload of each group did.
+
+        Returns False, so the next reset retries, until a group has been offloaded after
+        warmup. A group inside a CUDA graph reports its capture, which every replay repeats.
+        """
+
+        # pylint: disable=bad-builtin
+        def offloaded_after_warmup(group):
+            return group.debug_stats is not None and group.debug_stats["steady"]
+
+        records = [
+            (chunk_index, group_index, group)
+            for chunk_index, chunk in enumerate(self._cached_chunks_forward)
+            for group_index, group in enumerate(chunk.offload_groups)
+        ]
+        if not any(offloaded_after_warmup(group) for _, _, group in records):
+            return False
+        if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
+            return True
+
+        def mib(num_bytes):
+            return f"{num_bytes / 2**20:.1f}"
+
+        mode = "v2 (DSV4_ATTN_OFFLOAD_V2=1)" if _attn_offload_v2_enabled() else "v1"
+        lines = [
+            f"[DSV4_OFFLOAD_DEBUG] rank 0, offload {mode}: latest post-warmup offload of every "
+            "group instance, MiB (released = drop in CUDA allocated bytes across the offload; "
+            "resident = groups the policy keeps on GPU, e.g. margin groups)"
+        ]
+        stats_by_name = defaultdict(list)
+        resident_by_name = defaultdict(int)
+        for _, _, group in records:
+            if offloaded_after_warmup(group):
+                stats_by_name[group._name].append(group.debug_stats)
+            else:
+                resident_by_name[group._name] += 1
+        for name, stats in sorted(stats_by_name.items()):
+            copied = [s["copied_bytes"] for s in stats]
+            released = [s["released_bytes"] for s in stats]
+            lines.append(
+                f"  {name}: instances={len(stats)} (captured {sum(s['captured'] for s in stats)},"
+                f" resident {resident_by_name[name]})"
+                f" copied_d2h={mib(sum(copied))} (per instance {mib(min(copied))}"
+                f"..{mib(max(copied))}) released={mib(sum(released))} (per instance "
+                f"{mib(min(released))}..{mib(max(released))}) dedup_storages="
+                f"{sum(s['dedup_storages'] for s in stats)} (copies avoided "
+                f"{mib(sum(s['dedup_saved_bytes'] for s in stats))}) skipped_external="
+                f"{sum(s['skipped_tensors'] for s in stats)} tensors "
+                f"({mib(sum(s['skipped_bytes'] for s in stats))} not copied)"
+            )
+        if _offload_debug_level() > 1:
+            for chunk_index, group_index, group in records:
+                if chunk_index != 0:
+                    continue
+                if not offloaded_after_warmup(group):
+                    lines.append(f"    chunk 0 group {group_index} {group._name}: resident")
+                    continue
+                s = group.debug_stats
+                lines.append(
+                    f"    chunk 0 group {group_index} {group._name}: copied_d2h "
+                    f"{mib(s['copied_bytes'])} released {mib(s['released_bytes'])} "
+                    f"dedup_storages {s['dedup_storages']} skipped_external "
+                    f"{s['skipped_tensors']} ({mib(s['skipped_bytes'])})"
+                    f"{' captured' if s['captured'] else ''}"
+                )
+        print("\n".join(lines), flush=True)
+        return True
 
     def flush(self):
         """Flush all staged chunks to the backward queue in reverse order."""
@@ -1095,6 +1260,8 @@ class ChunkOffloadHandler:
         current stream. ``stream`` is the one the pinned source is released against.
         """
         debug_rank("------reload")
+        if isinstance(state, _SharedStorageView):
+            return self._reload_shared_view(state, non_blocking=non_blocking, stream=stream)
         dev, cpu_backup, use_cpu_pool, view_meta = state
         gpu_tensor = self._allocate_reload_buffer(state) if destination is None else destination
         if non_blocking is None:
@@ -1106,6 +1273,61 @@ class ChunkOffloadHandler:
             size, stride, storage_offset = view_meta
             gpu_tensor = gpu_tensor.as_strided(size, stride, storage_offset)
         return gpu_tensor
+
+    def _offload_storage_span(self, storage, start, num_bytes, device, use_cpu_pool):
+        """Copy ``num_bytes`` of ``storage`` from byte ``start`` to host, on the current stream."""
+        src = torch.empty(0, dtype=torch.uint8, device=device).set_(
+            storage, start, (num_bytes,), (1,)
+        )
+        # Same pinned-storage selection as offload().
+        use_cpu_pool = use_cpu_pool or self.cpu_tensor_pool.uses_fixed_buffer
+        if use_cpu_pool:
+            cpu_backup = self.cpu_tensor_pool.allocate(
+                torch.Size((num_bytes,)), dtype=torch.uint8, stream=self.d2h_stream
+            )
+        else:
+            cpu_backup = torch.empty((num_bytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
+        cpu_backup.copy_(src, non_blocking=True)
+        return _SharedStorageBackup(device, cpu_backup, use_cpu_pool)
+
+    @staticmethod
+    def _allocate_shared_reload_buffer(backup):
+        """An empty GPU buffer for a shared backup, allocated on the current stream."""
+        return torch.empty(backup.cpu_backup.size(), dtype=torch.uint8, device=backup.device)
+
+    def _reload_shared_backup(self, backup, gpu_buffer, non_blocking=None, stream=None):
+        """Copy a shared backup into ``gpu_buffer`` on the current stream and retire the host copy."""
+        cpu_backup = backup.cpu_backup
+        if non_blocking is None:
+            non_blocking = cpu_backup.is_pinned()
+        gpu_buffer.copy_(cpu_backup, non_blocking=non_blocking)
+        if backup.use_cpu_pool:
+            self.cpu_tensor_pool.free(cpu_backup, stream=stream)
+        backup.cpu_backup = None
+        backup.gpu_buffer = gpu_buffer
+
+    def _reload_shared_view(self, state, non_blocking=None, stream=None):
+        """Rebuild one saved tensor as a view of its reloaded shared storage span.
+
+        The first view reloads the span when no bulk reload did. Every view of a span shares
+        the one reloaded storage, as the saved tensors shared theirs.
+        """
+        backup = state.backup
+        if backup.gpu_buffer is None:
+            self._reload_shared_backup(
+                backup,
+                self._allocate_shared_reload_buffer(backup),
+                non_blocking=non_blocking,
+                stream=stream,
+            )
+        view = torch.empty(0, dtype=state.dtype, device=backup.device).set_(
+            backup.gpu_buffer.untyped_storage(), state.storage_offset, state.size, state.stride
+        )
+        backup.pending_views -= 1
+        if backup.pending_views == 0:
+            # The views own the buffer from here on; drop the backup's reference.
+            backup.gpu_buffer = None
+        return view
 
     def __init__(
         self,
@@ -1142,6 +1364,9 @@ class ChunkOffloadHandler:
         self._max_inflight_offloads = max_inflight_offloads
         # group_name -> FIFO of offload events for that name (same cap for every name).
         self._offload_pending_by_name: Dict[str, deque] = defaultdict(deque)
+        # Environment switches, read once per chunk.
+        self._attn_offload_v2 = _attn_offload_v2_enabled()
+        self._debug_level = _offload_debug_level()
 
     def reset(self):
         """Reset the chunk offload handler."""
@@ -1202,6 +1427,11 @@ class ChunkOffloadHandler:
     def tensor_push(self, tensor):
         """Push tensor to the offload handler."""
         if not self._can_manage_tensor_for_offload(tensor):
+            if self._attn_offload_v2 and self._offloaded_group_index > 0:
+                # A weight stays resident; an alias of it saved in this group must too.
+                self.offload_groups[self._offloaded_group_index - 1].external_storage_keys.update(
+                    _storage_keys(tensor)
+                )
             return tensor
 
         # Assign unique tag based on group index and position within group
@@ -1248,25 +1478,37 @@ class ChunkOffloadHandler:
         return True
 
     def bulk_offload_group(self, group_to_offload):
-        """offload a group of tensors recorded in tensor_push()."""
+        """offload a group of tensors recorded in tensor_push().
+
+        Returns DSV4_OFFLOAD_DEBUG statistics of the copies, or None when it is off.
+        """
         debug_rank("------bulk_offload_group")
         nvtx_msg = "activation offloading " + group_to_offload._name
         nvtx_range_push(nvtx_msg)
-        with torch.cuda.stream(self.d2h_stream):
-            if self.is_warmup:
-                self._collect_offload_info(group_to_offload)
-            for tensor_tag, tensor_on_device in group_to_offload._tensors.items():
-                if self.tensor_need_offloading_checker(tensor_on_device):
-                    state = self.offload(
-                        tensor_on_device,
-                        use_cpu_pool=group_to_offload.use_cpu_pool,
-                        stream=self.d2h_stream,
-                    )
-                    # record_stream on the view marks the shared storage
-                    # allocation, so this also covers base-storage offloads.
-                    tensor_on_device.record_stream(self.d2h_stream)
-                    group_to_offload.push_tensor(tensor_tag, state)
-            group_to_offload.record_offload_event(self.d2h_stream)
+        stats = None
+        if self._attn_offload_v2:
+            stats = self._bulk_offload_group_v2(group_to_offload)
+        else:
+            copied_bytes = 0
+            with torch.cuda.stream(self.d2h_stream):
+                if self.is_warmup:
+                    self._collect_offload_info(group_to_offload)
+                for tensor_tag, tensor_on_device in group_to_offload._tensors.items():
+                    if self.tensor_need_offloading_checker(tensor_on_device):
+                        state = self.offload(
+                            tensor_on_device,
+                            use_cpu_pool=group_to_offload.use_cpu_pool,
+                            stream=self.d2h_stream,
+                        )
+                        # record_stream on the view marks the shared storage
+                        # allocation, so this also covers base-storage offloads.
+                        tensor_on_device.record_stream(self.d2h_stream)
+                        group_to_offload.push_tensor(tensor_tag, state)
+                        if self._debug_level:
+                            copied_bytes += state[1].numel() * state[1].element_size()
+                group_to_offload.record_offload_event(self.d2h_stream)
+            if self._debug_level:
+                stats = self._new_debug_stats(copied_bytes=copied_bytes)
         nvtx_range_pop(nvtx_msg)
         # Under full-iteration CG capture, the main stream may not wait on d2h
         # events; optional max-inflight enqueues each group's offload event and
@@ -1276,10 +1518,194 @@ class ChunkOffloadHandler:
             gname = group_to_offload._name
             self._offload_pending_by_name[gname].append(group_to_offload._offload_event)
             self._drain_offload_pending(gname)
+        return stats
+
+    @staticmethod
+    def _new_debug_stats(**values):
+        """DSV4_OFFLOAD_DEBUG statistics of one group offload."""
+        stats = {
+            "copied_bytes": 0,
+            "dedup_storages": 0,
+            "dedup_saved_bytes": 0,
+            "skipped_tensors": 0,
+            "skipped_bytes": 0,
+        }
+        stats.update(values)
+        return stats
+
+    def _single_offload_bytes(self, tensor):
+        """Bytes offload() copies for ``tensor`` alone."""
+        full_storage = self._get_offload_view_meta(tensor) is not None or _covers_whole_storage(
+            tensor
+        )
+        if full_storage:
+            return tensor.untyped_storage().nbytes()
+        return tensor.numel() * tensor.element_size()
+
+    @staticmethod
+    def _byte_range(tensor):
+        """``[begin, end)`` bytes of its storage that a non-empty tensor can address."""
+        element_size = tensor.element_size()
+        begin = tensor.storage_offset() * element_size
+        extent = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+        return begin, begin + extent * element_size
+
+    @classmethod
+    def _overlapping_clusters(cls, members):
+        """Split saved tensors of one storage into clusters of overlapping byte ranges."""
+        if any(tensor.numel() == 0 for _, tensor in members):
+            return [[member] for member in members]
+        ranged = sorted(
+            ((cls._byte_range(member[1]), member) for member in members), key=lambda r: r[0]
+        )
+        clusters, cluster_end = [], None
+        for (begin, end), member in ranged:
+            if cluster_end is not None and begin < cluster_end:
+                clusters[-1].append(member)
+                cluster_end = max(cluster_end, end)
+            else:
+                clusters.append([member])
+                cluster_end = end
+        return clusters
+
+    def _shared_storage_span(self, members):
+        """Byte span ``(storage, start, num_bytes)`` covering every saved tensor in ``members``.
+
+        Returns None, so each member is copied on its own, when the members cannot be rebuilt
+        as views of one span or when one span copy would move more bytes than separate copies.
+        """
+        storage = members[0][1].untyped_storage()
+        storage_bytes = storage.nbytes()
+        low, high, separate_bytes = None, 0, 0
+        for _, tensor in members:
+            if tensor.numel() == 0:
+                return None
+            begin, end = self._byte_range(tensor)
+            low = begin if low is None else min(low, begin)
+            high = max(high, end)
+            separate_bytes += self._single_offload_bytes(tensor)
+        if high > storage_bytes:
+            return None
+        start = max(0, low - (storage.data_ptr() + low) % _SHARED_STORAGE_ALIGNMENT)
+        if high - start > separate_bytes + _SHARED_STORAGE_ALIGNMENT:
+            return None
+        for _, tensor in members:
+            element_size = tensor.element_size()
+            if (tensor.storage_offset() * element_size - start) % element_size:
+                return None
+        return storage, start, high - start
+
+    def _plan_offload_v2(self, group):
+        """Plan a DSV4_ATTN_OFFLOAD_V2 offload of ``group``.
+
+        Returns ``(singles, shared, skipped)``: ``(tag, tensor)`` pairs copied on their own,
+        ``(members, span)`` pairs whose members share one storage span copied once, and
+        ``(tag, tensor)`` pairs left resident because their storage is held outside the copy
+        (registered external, a weight, or pinned by a tensor this group keeps on GPU), where
+        copying it would free nothing. Records the resident storages on the group.
+        """
+        resident = set(group.external_storage_keys)
+        candidates = []
+        for tag, tensor in group._tensors.items():
+            if isinstance(tensor, tuple) or not isinstance(tensor, torch.Tensor):
+                continue
+            if self.tensor_need_offloading_checker(tensor):
+                candidates.append((tag, tensor))
+            elif self._can_manage_tensor_for_offload(
+                tensor
+            ) and not is_checkpoint_without_output_tensor(tensor):
+                # Kept on GPU by this group (small, or marked not to offload). A checkpoint
+                # output is excluded: its owner releases the storage itself.
+                resident.update(_storage_keys(tensor))
+        singles, skipped = [], []
+        by_storage = defaultdict(list)
+        for tag, tensor in candidates:
+            keys = _storage_keys(tensor)
+            if any(key in resident for key in keys):
+                skipped.append((tag, tensor))
+            elif type(tensor) is torch.Tensor and len(keys) == 1:
+                by_storage[keys[0]].append((tag, tensor))
+            else:
+                # Quantized wrappers and storage-less tensors keep the per-tensor path.
+                singles.append((tag, tensor))
+        shared = []
+        for members in by_storage.values():
+            # Only overlapping tensors copy bytes twice; disjoint slices keep separate copies.
+            for cluster in self._overlapping_clusters(members) if len(members) > 1 else [members]:
+                span = self._shared_storage_span(cluster) if len(cluster) > 1 else None
+                if span is None:
+                    singles.extend(cluster)
+                else:
+                    shared.append((cluster, span))
+        group.resident_storage_keys = resident
+        return singles, shared, skipped
+
+    def _bulk_offload_group_v2(self, group):
+        """DSV4_ATTN_OFFLOAD_V2 body of bulk_offload_group: one D2H copy per owned storage.
+
+        Saved tensors that share a storage are copied once and reload as views of one buffer,
+        so the original aliasing is preserved; storages held outside the group stay resident.
+        Every step is an asynchronous copy or host bookkeeping, so it is CUDA graph capturable.
+        """
+        stats = self._new_debug_stats() if self._debug_level else None
+        with torch.cuda.stream(self.d2h_stream):
+            if self.is_warmup:
+                self._collect_offload_info(group)
+            singles, shared, skipped = self._plan_offload_v2(group)
+            for tag, tensor in singles:
+                state = self.offload(
+                    tensor, use_cpu_pool=group.use_cpu_pool, stream=self.d2h_stream
+                )
+                tensor.record_stream(self.d2h_stream)
+                group.push_tensor(tag, state)
+                if stats is not None:
+                    stats["copied_bytes"] += state[1].numel() * state[1].element_size()
+            for members, (storage, start, num_bytes) in shared:
+                first = members[0][1]
+                backup = self._offload_storage_span(
+                    storage, start, num_bytes, first.device, group.use_cpu_pool
+                )
+                # Marks the one storage allocation all members alias.
+                first.record_stream(self.d2h_stream)
+                for tag, tensor in members:
+                    element_size = tensor.element_size()
+                    group.push_tensor(
+                        tag,
+                        _SharedStorageView(
+                            backup,
+                            tensor.dtype,
+                            tensor.shape,
+                            tensor.stride(),
+                            (tensor.storage_offset() * element_size - start) // element_size,
+                        ),
+                    )
+                backup.pending_views = len(members)
+                if stats is not None:
+                    stats["copied_bytes"] += num_bytes
+                    stats["dedup_storages"] += 1
+                    stats["dedup_saved_bytes"] += max(
+                        0, sum(self._single_offload_bytes(t) for _, t in members) - num_bytes
+                    )
+            if stats is not None:
+                stats["skipped_tensors"] = len(skipped)
+                stats["skipped_bytes"] = sum(t.numel() * t.element_size() for _, t in skipped)
+            group.record_offload_event(self.d2h_stream)
+        return stats
 
     def _collect_offload_info(self, group):
         """Discover eligible bytes and duplicate storage even when warmup skips the copy."""
         if group._offload_info_collected:
+            return
+        if self._attn_offload_v2:
+            # Account exactly what _bulk_offload_group_v2 copies; it copies no storage twice.
+            singles, shared, _ = self._plan_offload_v2(group)
+            for _, tensor in singles:
+                group.update_offload_info(self._single_offload_bytes(tensor))
+            for members, (_, _, num_bytes) in shared:
+                group.update_offload_info(num_bytes)
+                group.total_tensor_count += len(members) - 1
+            group.set_duplicate_storage_info(0, 0)
+            group._offload_info_collected = True
             return
         storage_records = defaultdict(
             lambda: {
@@ -1357,17 +1783,30 @@ class ChunkOffloadHandler:
         nvtx_msg = "activation reloading " + group_to_reload._name
         nvtx_range_push(nvtx_msg)
         consumer_stream = torch.cuda.current_stream()
-        staged = [
-            (tensor_tag, state, self._allocate_reload_buffer(state))
-            for tensor_tag, state in group_to_reload._tensors.items()
-            if isinstance(state, tuple)  # only tensors that were offloaded
-        ]
+        staged = []
+        # One reload buffer per shared storage backup (DSV4_ATTN_OFFLOAD_V2), keyed by id.
+        shared_buffers = {}
+        for tensor_tag, state in group_to_reload._tensors.items():
+            if not isinstance(state, tuple):  # only tensors that were offloaded
+                continue
+            if isinstance(state, _SharedStorageView):
+                backup = state.backup
+                if backup.gpu_buffer is None and id(backup) not in shared_buffers:
+                    shared_buffers[id(backup)] = (
+                        backup,
+                        self._allocate_shared_reload_buffer(backup),
+                    )
+                staged.append((tensor_tag, state, None))
+            else:
+                staged.append((tensor_tag, state, self._allocate_reload_buffer(state)))
         self.h2d_stream.wait_stream(consumer_stream)
         if not is_graph_capturing():
             # The offload event is recorded outside the graph; under capture the H2D stream is
             # already ordered behind the capturing stream (on_group_start_backward).
             group_to_reload.wait_offload_event(self.h2d_stream)
         with torch.cuda.stream(self.h2d_stream):
+            for backup, gpu_buffer in shared_buffers.values():
+                self._reload_shared_backup(backup, gpu_buffer, stream=self.h2d_stream)
             for tensor_tag, state, gpu_tensor in staged:
                 recovered_tensor = self.reload(
                     state, stream=self.h2d_stream, destination=gpu_tensor
@@ -1439,17 +1878,36 @@ class ChunkOffloadHandler:
         if not group_to_offload.is_offload_margin:
             self._groups_to_reload.append(group_to_offload)
         if self.should_bulk_offload(group_to_offload):
-            self.bulk_offload_group(group_to_offload)
+            allocated_before = torch.cuda.memory_allocated() if self._debug_level else 0
+            stats = self.bulk_offload_group(group_to_offload)
             # Manually release tensors not auto-freed by torch GC
             if len(forced_released_tensors) > 0:
                 cur_stream = torch.cuda.current_stream()
                 for release_tensor in forced_released_tensors:
-                    if self.tensor_need_offloading_checker(release_tensor):
+                    if self.tensor_need_offloading_checker(
+                        release_tensor
+                    ) and not self._is_resident_in_group(group_to_offload, release_tensor):
                         # Ensure tensor is not in use before freeing
                         release_tensor.record_stream(cur_stream)
                         release_tensor.untyped_storage().resize_(0)
+            if self._debug_level:
+                # Host-side allocator statistics only: no synchronization, capture safe.
+                stats = dict(stats or self._new_debug_stats())
+                stats["released_bytes"] = allocated_before - torch.cuda.memory_allocated()
+                stats["captured"] = is_graph_capturing()
+                stats["steady"] = not self.is_warmup
+                group_to_offload.debug_stats = stats
         # A group commit is consumed even when policy keeps its tensors on GPU.
         self._groups_to_offload.remove(group_to_offload)
+
+    def _is_resident_in_group(self, group, tensor) -> bool:
+        """Whether DSV4_ATTN_OFFLOAD_V2 keeps ``tensor``'s storage on GPU for ``group``.
+
+        Such a storage was not copied, so releasing it would lose data backward still reads.
+        """
+        if not self._attn_offload_v2:
+            return False
+        return any(key in group.resident_storage_keys for key in _storage_keys(tensor))
 
     def _drain_offload_pending(self, group_name: str) -> None:
         """For ``group_name``, have the main stream wait on older D2H events
@@ -1522,10 +1980,13 @@ class ChunkOffloadHandler:
                     self._reloading_group.remove(reloading_group)
                     break
 
-    def on_group_start_forward(self, name):
+    def on_group_start_forward(self, name, external_tensors=None):
         """
         Called at the start of a layer group's forward pass.
         Increments group index and prepares for offloading.
+
+        With DSV4_ATTN_OFFLOAD_V2, ``external_tensors`` are region inputs that stay alive
+        outside the group; the group keeps their storages, and every alias of them, on GPU.
         """
         if not self.do_offload:
             return
@@ -1542,6 +2003,11 @@ class ChunkOffloadHandler:
                 self._offloaded_group_index = self._offloaded_group_index + 1
         self._tensor_count_current_group = 0
         group = self.offload_groups[self._offloaded_group_index - 1]
+        if self._attn_offload_v2:
+            # Storage pointers of the tensors alive now; recorded afresh every forward.
+            group.external_storage_keys = {
+                key for tensor in (external_tensors or ()) for key in _storage_keys(tensor)
+            }
         self._groups_to_offload.append(group)
         debug_rank(f"groups to offload {self._groups_to_offload}")
         return group
@@ -1674,12 +2140,12 @@ class FineGrainedOffloadingGroupStartFunction(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, tensor, cpu_offload_handler, name):
+    def forward(ctx, tensor, cpu_offload_handler, name, external_tensors=None):
         # pylint: disable=missing-function-docstring
         ctx.cpu_offload_handler = cpu_offload_handler
         debug_rank("FineGrainedOffloadingGroupStartFunction forward")
 
-        ctx.offload_group = cpu_offload_handler.on_group_start_forward(name)
+        ctx.offload_group = cpu_offload_handler.on_group_start_forward(name, external_tensors)
         # return the identical tensor
         return tensor
 
@@ -1692,26 +2158,38 @@ class FineGrainedOffloadingGroupStartFunction(torch.autograd.Function):
         return grad_output, None, None, None
 
 
-def fine_grained_offloading_group_start(tensor, name=None):
-    """Mark the start of a layer group and prepare for offload/reload."""
+def fine_grained_offloading_group_start(tensor, name=None, external_tensors=None):
+    """Mark the start of a layer group and prepare for offload/reload.
+
+    ``external_tensors`` (DSV4_ATTN_OFFLOAD_V2 only) are region inputs held outside the group.
+    """
     cur_forward_chunk = PipelineOffloadManager.get_instance().pop_forward_chunk(name=name)
     if cur_forward_chunk is None:
         return tensor
-    return FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
+    if external_tensors is None:
+        return FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
+    # A list is opaque to autograd; only its storage pointers are recorded.
+    return FineGrainedOffloadingGroupStartFunction.apply(
+        tensor, cur_forward_chunk, name, list(external_tensors)
+    )
 
 
 class FineGrainedActivationOffloadingInterface:
     """Interface for fine-grained activation offloading."""
 
-    def __init__(self, offload: bool, tensor: torch.Tensor, name: str):
+    def __init__(self, offload: bool, tensor: torch.Tensor, name: str, external_tensors=None):
         self.offload = offload
         self.tensor = tensor
         self.name = name
+        # Region inputs held outside the group (DSV4_ATTN_OFFLOAD_V2): kept on GPU, not copied.
+        self.external_tensors = external_tensors
 
     def __enter__(self):
         """Enter context manager to enable activation offloading hooks."""
         if self.offload:
-            self.tensor = fine_grained_offloading_group_start(self.tensor, self.name)
+            self.tensor = fine_grained_offloading_group_start(
+                self.tensor, self.name, external_tensors=self.external_tensors
+            )
             PipelineOffloadManager.get_instance().__enter__()
         return self.tensor
 

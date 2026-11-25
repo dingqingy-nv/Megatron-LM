@@ -70,6 +70,12 @@ def _x13_keep_q_up_enabled() -> bool:
     return os.environ.get("DSV4_X13", "0") == "1"
 
 
+def _attn_offload_v2_enabled() -> bool:
+    """Return whether DSV4_ATTN_OFFLOAD_V2=1 extends the core_attn offload group over the
+    grouped output projection (see DSv4HybridAttention.forward)."""
+    return os.environ.get("DSV4_ATTN_OFFLOAD_V2", "0") == "1"
+
+
 @torch.compile
 def _q_rms_norm(q: torch.Tensor, eps: float) -> torch.Tensor:
     """Fused RMS normalization for query tensor (no learnable weight)."""
@@ -196,6 +202,10 @@ class DSv4HybridAttention(Attention):
         # all-gather before the rest of the Q/KV path, which then covers it; its backward
         # reduce-scatter is waited by a deferred edge. Same kernels and collectives.
         self.cpd1_hoist_hca_gather = _cpd1_hoist_hca_gather_enabled()
+        # Attention offload V2 (DSV4_ATTN_OFFLOAD_V2=1, default off): with core_attn offload,
+        # the core_attn group also covers the grouped output projection, the other saver of
+        # the sparse-attention output, so offloading that output frees it.
+        self.attn_offload_v2 = _attn_offload_v2_enabled()
 
         self.softmax_scale = None
 
@@ -539,9 +549,61 @@ class DSv4HybridAttention(Attention):
             An override must therefore not save the returned tensor, or a tensor that shares
             its storage, for backward. An override that builds Transformer Engine linears
             under ``delay_wgrad_compute`` must also override ``backward_dw`` so that their
-            weight gradients are computed.
+            weight gradients are computed. With ``DSV4_ATTN_OFFLOAD_V2=1`` and core_attn
+            offload, it runs inside the ``core_attn`` group, which offloads what it saves.
         """
         return attn_out
+
+    def _offload_v2_external_tensors(self, *region_inputs) -> list:
+        """Tensors whose storages outlive the core_attn offload group (DSV4_ATTN_OFFLOAD_V2).
+
+        The region inputs that stay alive outside it (the attention input, the Q latent and
+        the CP boundary rows, all kept by the Q/KV up-projection and its checkpoint), plus this
+        module's weights, buffers and Transformer Engine quantized-weight caches. The group
+        keeps these storages, and every alias of them, on GPU: copying them frees nothing.
+        """
+        tensors = [tensor for tensor in region_inputs if tensor is not None]
+        tensors += self.parameters()
+        tensors += self.buffers()
+        for module in self.modules():
+            workspaces = getattr(module, "_fp8_workspaces", None)
+            if isinstance(workspaces, dict):
+                tensors += workspaces.values()
+        return tensors
+
+    def _project_core_attention_output(
+        self, core_attn_out: torch.Tensor, q_compressed: torch.Tensor, packed_seq_params
+    ) -> torch.Tensor:
+        """Grouped output projection of the core-attention output, up to ``linear_proj``.
+
+        Also releases the Q/KV up-projection checkpoint outputs, recomputed when the gradient
+        of the core-attention output is ready, which is after this projection's backward.
+        """
+        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
+            # reshape to same output shape as unpacked case
+            # (t, np, hn) -> (t, b=1, h=np*hn)
+            # t is the pack size = sum (sq_i)
+            # note that batch is a dummy dimension in the packed case
+            core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
+
+        if self.recompute_up_proj:
+            assert self.qkv_up_checkpoint is not None
+            self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
+            self.qkv_up_checkpoint = None
+
+        # ``core_attention`` already applied the inverse RoPE to the last
+        # qk_pos_emb_head_dim of each head, fusing it into the sparse-attention
+        # Function where that path allows it.
+
+        # Grouped output
+        core_attn_out = core_attn_out.view(
+            core_attn_out.size(0), core_attn_out.size(1), self.o_local_groups, -1
+        )
+        core_attn_out = self._apply_linear_o_group_proj(core_attn_out)
+        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
+        return self._post_o_group_proj(
+            core_attn_out, q_compressed.reshape(*core_attn_out.shape[:-1], q_compressed.size(-1))
+        )
 
     def forward(
         self,
@@ -632,8 +694,19 @@ class DSv4HybridAttention(Attention):
         # core attention computation
         # ==================================
         # Need corresponding TE change
+        offload_core_attn = self.offload_core_attention and self.training
+        # V2: the sparse-attention output is saved both by core attention and by the grouped
+        # output projection, so the group must cover both for its offload to free the output.
+        # The region inputs that stay alive outside it (attention input, Q latent, CP boundary
+        # rows, weights) are registered so the group keeps them on GPU instead of copying them.
+        offload_v2 = offload_core_attn and self.attn_offload_v2
+        external_tensors = None
+        if offload_v2:
+            external_tensors = self._offload_v2_external_tensors(
+                hidden_states, q_compressed, boundary_hidden
+            )
         core_attn_manager = off_interface(
-            self.offload_core_attention and self.training, query, "core_attn"
+            offload_core_attn, query, "core_attn", external_tensors=external_tensors
         )
         with core_attn_manager as query:
             core_attn_out = self.core_attention(
@@ -647,6 +720,13 @@ class DSv4HybridAttention(Attention):
                 boundary_hidden=boundary_hidden,
                 boundary_kv=boundary_kv,
             )
+            if offload_v2:
+                # Rebinding drops the last forward reference to the sparse-attention output,
+                # so once the commit copies it, only the host copy remains (not force-released:
+                # an untracked reader would silently read freed memory).
+                core_attn_out = self._project_core_attention_output(
+                    core_attn_out, q_compressed, packed_seq_params
+                )
         forced_released_tensors = [query, key, value]
         if boundary_kv is not None:
             forced_released_tensors.append(boundary_kv)
@@ -654,31 +734,10 @@ class DSv4HybridAttention(Attention):
             core_attn_out, forced_released_tensors=forced_released_tensors
         )
 
-        if packed_seq_params is not None and packed_seq_params.qkv_format == 'thd':
-            # reshape to same output shape as unpacked case
-            # (t, np, hn) -> (t, b=1, h=np*hn)
-            # t is the pack size = sum (sq_i)
-            # note that batch is a dummy dimension in the packed case
-            core_attn_out = core_attn_out.reshape(core_attn_out.size(0), 1, -1)
-
-        if self.recompute_up_proj:
-            assert self.qkv_up_checkpoint is not None
-            self.qkv_up_checkpoint.discard_output_and_register_recompute(core_attn_out)
-            self.qkv_up_checkpoint = None
-
-        # ``core_attention`` already applied the inverse RoPE to the last
-        # qk_pos_emb_head_dim of each head, fusing it into the sparse-attention
-        # Function where that path allows it.
-
-        # Grouped output
-        core_attn_out = core_attn_out.view(
-            core_attn_out.size(0), core_attn_out.size(1), self.o_local_groups, -1
-        )
-        core_attn_out = self._apply_linear_o_group_proj(core_attn_out)
-        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
-        core_attn_out = self._post_o_group_proj(
-            core_attn_out, q_compressed.reshape(*core_attn_out.shape[:-1], q_compressed.size(-1))
-        )
+        if not offload_v2:
+            core_attn_out = self._project_core_attention_output(
+                core_attn_out, q_compressed, packed_seq_params
+            )
 
         # =================
         # Output. [sq, b, h]
