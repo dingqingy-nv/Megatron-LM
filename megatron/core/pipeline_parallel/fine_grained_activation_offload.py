@@ -207,6 +207,44 @@ def _offload_debug_level() -> int:
         return 0
 
 
+def _attn_offload_defer_requested() -> bool:
+    """Whether DSV4_ATTN_OFFLOAD_DEFER=1 asks to defer captured group copies.
+
+    A group committed inside a Transformer Engine graph forward capture then issues its D2H
+    copy at the start of the next offload-bearing graph capture (the next layer's attention
+    graph) instead of at its own commit, so the copy overlaps that graph's compute instead of
+    extending its own graph. Effective only together with DSV4_ATTN_OFFLOAD_V2=1.
+    """
+    return os.environ.get("DSV4_ATTN_OFFLOAD_DEFER", "0") == "1"
+
+
+def _attn_reload_ahead_depth() -> int:
+    """DSV4_ATTN_RELOAD_AHEAD=<k>: how many earlier graph captures a backward graph reloads.
+
+    0 (default) keeps the start-marker reloads. With k >= 1, the backward graph of a captured
+    unit (one TE graph forward capture) issues, at its very start, the reloads of its own unit
+    (if not yet reloaded) and of the next k captured units its chunk will consume.
+    """
+    value = os.environ.get("DSV4_ATTN_RELOAD_AHEAD", "0").strip() or "0"
+    try:
+        depth = int(value)
+    except ValueError as error:
+        raise ValueError(
+            f"DSV4_ATTN_RELOAD_AHEAD must be a non-negative integer: {value!r}"
+        ) from error
+    if depth < 0:
+        raise ValueError(f"DSV4_ATTN_RELOAD_AHEAD must be a non-negative integer: {value!r}")
+    return depth
+
+
+def _in_backward_capture(graph_task_id: Optional[int]) -> bool:
+    """Whether ``_capturing_graph_task_id()`` reported a backward pass under CUDA graph capture.
+
+    Outside an autograd backward the current GraphTask id is -1.
+    """
+    return graph_task_id is not None and graph_task_id >= 0
+
+
 # Shared-storage copies start at this absolute-address alignment, so the reloaded views keep
 # the alignment they had in the original allocation (caching-allocator blocks are 512-aligned).
 _SHARED_STORAGE_ALIGNMENT = 512
@@ -267,6 +305,24 @@ class _SharedStorageView(NamedTuple):
     size: torch.Size
     stride: Tuple[int, ...]
     storage_offset: int
+
+
+class _DeferredGroupOffload:
+    """A captured group commit whose D2H copy waits for the next offload-bearing capture
+    (DSV4_ATTN_OFFLOAD_DEFER=1).
+
+    Holds the force-released tensors that share storage with the group (they are released after
+    the copy is issued) and, for DSV4_OFFLOAD_DEBUG, the bytes released at the commit itself.
+    A plain slotted class: comparing it never compares the tensors it holds.
+    """
+
+    __slots__ = ("chunk", "group", "forced_released_tensors", "released_bytes")
+
+    def __init__(self, chunk, group, forced_released_tensors, released_bytes):
+        self.chunk = chunk
+        self.group = group
+        self.forced_released_tensors = forced_released_tensors
+        self.released_bytes = released_bytes
 
 
 class OffloadTensorPool:
@@ -602,6 +658,14 @@ class OffloadTensorGroup:
         self.resident_storage_keys = set()
         # DSV4_OFFLOAD_DEBUG: what the latest offload of this group did.
         self.debug_stats = None
+        # DSV4_OFFLOAD_DEBUG: a deferred copy of the latest offload was cancelled (the group
+        # stayed on GPU), and how its latest reload was issued ("ahead" or "marker").
+        self.debug_deferral_cancelled = False
+        self.debug_reload = None
+        # DSV4_ATTN_OFFLOAD_DEFER / DSV4_ATTN_RELOAD_AHEAD: the TE graph forward capture (a
+        # manager-wide increasing unit number) whose forward ran this group, or None when the
+        # group ran eagerly or neither switch is set. Assigned at every group start.
+        self.capture_unit = None
         # Using memory pool is for the compatibility with cuda graph.
         # Variable MoE shapes bypass the shape/dtype cache. ChunkOffloadHandler
         # overrides this when the pool has fixed byte storage for cross-shape reuse.
@@ -702,6 +766,29 @@ class PipelineOffloadManager:
         self._delayed_offload_groups = []
         # DSV4_OFFLOAD_DEBUG: the per-group summary is logged once.
         self._debug_summary_logged = False
+        # DSV4_ATTN_OFFLOAD_DEFER=1 (with DSV4_ATTN_OFFLOAD_V2=1): group copies committed in a TE
+        # graph forward capture are issued by the next offload-bearing capture.
+        self._defer_captured_offloads = (
+            _attn_offload_defer_requested() and _attn_offload_v2_enabled()
+        )
+        if _attn_offload_defer_requested() and not self._defer_captured_offloads:
+            logger.warning(
+                "DSV4_ATTN_OFFLOAD_DEFER=1 requires DSV4_ATTN_OFFLOAD_V2=1; "
+                "captured offload copies are not deferred."
+            )
+        # DSV4_ATTN_RELOAD_AHEAD=<k>: captured units a backward graph reloads at its start.
+        self._reload_ahead = _attn_reload_ahead_depth()
+        # TE graph forward captures that carry offload boundaries are numbered in capture order
+        # (never reset, so numbers stay unique); the open capture's number, or None.
+        self._graph_capture_unit_count = 0
+        self._graph_capture_unit = None
+        # Deferred captured group copies, in commit order (_DeferredGroupOffload).
+        self._deferred_offloads = []
+        # Capture unit -> the chunk handler whose groups that capture committed.
+        self._unit_chunks = {}
+        # Backward GraphTask whose reloads the reload-ahead boundary issued.
+        self._reload_ahead_graph_task_id = None
+        self._deferral_cancel_warned = False
         self.reset()
 
         # Keep the hook context object around so each offload scope can enter/exit
@@ -747,6 +834,14 @@ class PipelineOffloadManager:
         steady_pass_done = not self._is_warmup
         if steady_pass_done and not self._debug_summary_logged and _offload_debug_level() > 0:
             self._debug_summary_logged = self._log_debug_summary()
+        if self._deferred_offloads:
+            # No later capture issued these copies; the groups stay on GPU, which is correct
+            # (their backward reads the GPU tensors) but saves no memory.
+            self._cancel_deferred_offloads(self._deferred_offloads, "the offload manager reset")
+            self._deferred_offloads = []
+        self._graph_capture_unit = None
+        self._unit_chunks = {}
+        self._reload_ahead_graph_task_id = None
         self._inside_context = False
         self._cur_forward_chunk = None
         self._cur_backward_chunk = None
@@ -812,37 +907,53 @@ class PipelineOffloadManager:
 
         mode = "v2 (DSV4_ATTN_OFFLOAD_V2=1)" if _attn_offload_v2_enabled() else "v1"
         lines = [
-            f"[DSV4_OFFLOAD_DEBUG] rank 0, offload {mode}: latest post-warmup offload of every "
-            "group instance, MiB (released = drop in CUDA allocated bytes across the offload; "
-            "resident = groups the policy keeps on GPU, e.g. margin groups)"
+            f"[DSV4_OFFLOAD_DEBUG] rank 0, offload {mode}, deferred captured copies "
+            f"{'on' if self._defer_captured_offloads else 'off'} (DSV4_ATTN_OFFLOAD_DEFER), "
+            f"reload ahead {self._reload_ahead} (DSV4_ATTN_RELOAD_AHEAD): latest post-warmup "
+            "offload of every group instance, MiB (released = drop in CUDA allocated bytes "
+            "across the offload; resident = groups the policy keeps on GPU, e.g. margin groups; "
+            "deferred = copy issued by the next graph capture; deferral cancelled = deferred "
+            "copy never issued, group kept on GPU; reloads ahead/marker = issued at the start "
+            "of a backward graph / at a group's start marker)"
         ]
         stats_by_name = defaultdict(list)
         resident_by_name = defaultdict(int)
+        cancelled_by_name = defaultdict(int)
         for _, _, group in records:
             if offloaded_after_warmup(group):
                 stats_by_name[group._name].append(group.debug_stats)
             else:
                 resident_by_name[group._name] += 1
+                cancelled_by_name[group._name] += int(group.debug_deferral_cancelled)
+        reloads_by_name = defaultdict(lambda: defaultdict(int))
+        for _, _, group in records:
+            if offloaded_after_warmup(group) and group.debug_reload is not None:
+                reloads_by_name[group._name][group.debug_reload] += 1
         for name, stats in sorted(stats_by_name.items()):
             copied = [s["copied_bytes"] for s in stats]
             released = [s["released_bytes"] for s in stats]
+            reloads = reloads_by_name[name]
             lines.append(
                 f"  {name}: instances={len(stats)} (captured {sum(s['captured'] for s in stats)},"
-                f" resident {resident_by_name[name]})"
+                f" deferred {sum(s.get('deferred', False) for s in stats)},"
+                f" resident {resident_by_name[name]}, deferral cancelled "
+                f"{cancelled_by_name[name]})"
                 f" copied_d2h={mib(sum(copied))} (per instance {mib(min(copied))}"
                 f"..{mib(max(copied))}) released={mib(sum(released))} (per instance "
                 f"{mib(min(released))}..{mib(max(released))}) dedup_storages="
                 f"{sum(s['dedup_storages'] for s in stats)} (copies avoided "
                 f"{mib(sum(s['dedup_saved_bytes'] for s in stats))}) skipped_external="
                 f"{sum(s['skipped_tensors'] for s in stats)} tensors "
-                f"({mib(sum(s['skipped_bytes'] for s in stats))} not copied)"
+                f"({mib(sum(s['skipped_bytes'] for s in stats))} not copied) reloads "
+                f"ahead/marker={reloads['ahead']}/{reloads['marker']}"
             )
         if _offload_debug_level() > 1:
             for chunk_index, group_index, group in records:
                 if chunk_index != 0:
                     continue
                 if not offloaded_after_warmup(group):
-                    lines.append(f"    chunk 0 group {group_index} {group._name}: resident")
+                    state = "deferral cancelled" if group.debug_deferral_cancelled else "resident"
+                    lines.append(f"    chunk 0 group {group_index} {group._name}: {state}")
                     continue
                 s = group.debug_stats
                 lines.append(
@@ -851,9 +962,190 @@ class PipelineOffloadManager:
                     f"dedup_storages {s['dedup_storages']} skipped_external "
                     f"{s['skipped_tensors']} ({mib(s['skipped_bytes'])})"
                     f"{' captured' if s['captured'] else ''}"
+                    f"{' deferred' if s.get('deferred') else ''}"
+                    f" unit {group.capture_unit} reload {group.debug_reload}"
                 )
         print("\n".join(lines), flush=True)
         return True
+
+    @property
+    def reload_ahead_depth(self) -> int:
+        """DSV4_ATTN_RELOAD_AHEAD: captured units a backward graph reloads at its start."""
+        return self._reload_ahead
+
+    def begin_graph_forward_capture(self) -> Optional[int]:
+        """Open a TE graph forward capture whose callable carries offload boundaries.
+
+        Called by the TE graph capture wrapper before the captured forward, only for callables
+        that end their capture with ``TECudaGraphOffloadingInterface.forward_record`` (the D2H
+        join). Numbers the capture and, with DSV4_ATTN_OFFLOAD_DEFER=1, issues the copies that
+        earlier captures deferred: they become root nodes of this graph, overlapping its compute,
+        and its closing D2H join covers them. Replay runs this graph after the deferring one on
+        the same in-order graph stream, so the source activations are ready.
+
+        Returns the capture unit, or None when neither DSV4_ATTN_OFFLOAD_DEFER nor
+        DSV4_ATTN_RELOAD_AHEAD is set, offloading is disabled (TE warmup) or the stream is not
+        capturing.
+        """
+        if not (self._defer_captured_offloads or self._reload_ahead):
+            return None
+        if not self.do_offload or not torch.cuda.is_current_stream_capturing():
+            return None
+        self._graph_capture_unit_count += 1
+        self._graph_capture_unit = self._graph_capture_unit_count
+        if self._deferred_offloads:
+            entries, self._deferred_offloads = self._deferred_offloads, []
+            self._flush_deferred_offloads(entries, join_h2d=False)
+        return self._graph_capture_unit
+
+    def end_graph_forward_capture(self) -> None:
+        """Close the capture opened by ``begin_graph_forward_capture`` (after its D2H join)."""
+        self._graph_capture_unit = None
+
+    def note_group_capture_unit(self, chunk, group) -> None:
+        """Tag a group starting now with the open capture unit (None outside one)."""
+        unit = self._graph_capture_unit
+        if unit is not None and not torch.cuda.is_current_stream_capturing():
+            unit = None
+        group.capture_unit = unit
+        if unit is not None:
+            self._unit_chunks[unit] = chunk
+            if not chunk._capture_units or chunk._capture_units[-1] != unit:
+                chunk._capture_units.append(unit)
+
+    def defers_group_offload(self, chunk, group) -> bool:
+        """Whether DSV4_ATTN_OFFLOAD_DEFER=1 defers this group's copy to the next capture.
+
+        Only groups started and committed inside the open registered capture are deferred;
+        warmup and eager commits copy immediately.
+        """
+        return (
+            self._defer_captured_offloads
+            and self._graph_capture_unit is not None
+            and group.capture_unit == self._graph_capture_unit
+            and not chunk.is_warmup
+            and torch.cuda.is_current_stream_capturing()
+        )
+
+    def defer_group_offload(self, chunk, group, forced_released_tensors) -> None:
+        """Record a captured group commit; its copy is issued by the next capture.
+
+        Force-released tensors that share no storage with this group or any group whose copy is
+        still pending (nor with their registered external storages) are released now, exactly
+        as an immediate commit would; the others are released after the copies are issued.
+        """
+        release_now, release_later = chunk.split_deferred_releases(
+            [group] + [entry.group for entry in self._deferred_offloads], forced_released_tensors
+        )
+        released_bytes = 0
+        if release_now:
+            allocated_before = torch.cuda.memory_allocated() if chunk._debug_level else 0
+            chunk.release_forced_tensors(group, release_now, check_resident=False)
+            if chunk._debug_level:
+                released_bytes = allocated_before - torch.cuda.memory_allocated()
+        group.debug_deferral_cancelled = False
+        self._deferred_offloads.append(
+            _DeferredGroupOffload(chunk, group, release_later, released_bytes)
+        )
+        debug_rank(f"deferring offload of group {group._name} (unit {group.capture_unit})")
+
+    @torch.no_grad()
+    def _flush_deferred_offloads(self, entries, *, join_h2d: bool) -> None:
+        """Issue deferred copies on the D2H stream of the capture now underway, then release.
+
+        ``join_h2d`` orders the H2D stream after the copies: a backward capture joins only the
+        H2D stream at its tail (TECudaGraphBackwardReloadSyncFunction), and a reload of the same
+        group in that capture must read the finished host copy. No host synchronization.
+
+        Grad is disabled, as in the immediate path (FineGrainedOffloadingGroupCommitFunction
+        forward): a forward capture runs with grad on, and a copy of a requires-grad activation
+        into a pinned-buffer view would record CopySlices on the buffer's cached dtype view,
+        keeping every captured forward autograd graph (and its ctx tensors) alive.
+        """
+        self._d2h_stream.wait_stream(torch.cuda.current_stream())
+        # Every copy first, then every release: a release must not free a storage that a
+        # later entry's copy still reads.
+        copies = []
+        for entry in entries:
+            debug = entry.chunk._debug_level
+            allocated_before = torch.cuda.memory_allocated() if debug else 0
+            stats = entry.chunk.bulk_offload_group(entry.group)
+            released = allocated_before - torch.cuda.memory_allocated() if debug else 0
+            copies.append((entry, stats, released))
+        for entry, stats, released in copies:
+            debug = entry.chunk._debug_level
+            allocated_before = torch.cuda.memory_allocated() if debug else 0
+            entry.chunk.release_forced_tensors(entry.group, entry.forced_released_tensors)
+            if debug:
+                released += allocated_before - torch.cuda.memory_allocated()
+                entry.chunk.record_offload_debug_stats(
+                    entry.group, stats, entry.released_bytes + released, deferred=True
+                )
+        if join_h2d:
+            self._h2d_stream.wait_stream(self._d2h_stream)
+
+    def _cancel_deferred_offloads(self, entries, reason: str) -> None:
+        """Keep the groups of deferred copies on GPU; they are reloaded as resident slots."""
+        for entry in entries:
+            entry.group.debug_deferral_cancelled = True
+            entry.group.debug_stats = None
+        if entries and not self._deferral_cancel_warned and reason != "backward":
+            self._deferral_cancel_warned = True
+            logger.warning(
+                f"DSV4_ATTN_OFFLOAD_DEFER: {len(entries)} deferred offload copies were not issued "
+                f"before {reason}; those groups stay on GPU."
+            )
+
+    def resolve_deferred_offloads(self, backward_chunk=None) -> None:
+        """Issue or cancel deferred copies before work that needs them settled.
+
+        Called at the first backward hook (or reload-ahead boundary) and before any reload.
+        Inside a backward capture, copies of groups that ``backward_chunk`` (the chunk whose
+        backward is running) owns are cancelled: that backward consumes them next, so a copy
+        would only be undone by a reload. Other chunks' copies are issued in this capture and
+        ordered before its H2D tail join. Outside a backward capture (a forward group start
+        outside a registered capture, or eager code) copies are cancelled: an eager copy would
+        run once while the captured graphs replay without it.
+        """
+        if not self._deferred_offloads:
+            return
+        entries, self._deferred_offloads = self._deferred_offloads, []
+        if not _in_backward_capture(_capturing_graph_task_id()):
+            self._cancel_deferred_offloads(entries, "an uncaptured or unregistered offload hook")
+            return
+        cancelled = [entry for entry in entries if entry.chunk is backward_chunk]
+        issued = [entry for entry in entries if entry.chunk is not backward_chunk]
+        self._cancel_deferred_offloads(cancelled, "backward")
+        if issued:
+            self._flush_deferred_offloads(issued, join_h2d=True)
+
+    def on_graph_backward_start(self, capture_unit: int) -> None:
+        """First node of a captured unit's backward graph (DSV4_ATTN_RELOAD_AHEAD boundary).
+
+        Settles deferred copies, then issues the reloads of this unit (if still pending) and of
+        the next ``reload_ahead_depth`` captured units of its chunk, so they overlap this whole
+        backward graph and complete at its H2D tail join, before the next backward graph (on the
+        same in-order graph stream) consumes them. The start markers of this graph then leave
+        captured slots alone.
+        """
+        if not self.do_offload:
+            return
+        graph_task_id = _capturing_graph_task_id()
+        if not _in_backward_capture(graph_task_id):
+            return
+        chunk = self._unit_chunks.get(capture_unit)
+        self.resolve_deferred_offloads(chunk)
+        if self._reload_ahead <= 0 or chunk is None:
+            return
+        self._reload_ahead_graph_task_id = graph_task_id
+        chunk.reload_ahead(capture_unit, self._reload_ahead)
+
+    def reload_ahead_owns_current_backward(self) -> bool:
+        """Whether this backward capture's reloads were issued by the reload-ahead boundary."""
+        return (
+            self._reload_ahead_graph_task_id is not None
+            and _capturing_graph_task_id() == self._reload_ahead_graph_task_id
+        )
 
     def flush(self):
         """Flush all staged chunks to the backward queue in reverse order."""
@@ -1367,6 +1659,9 @@ class ChunkOffloadHandler:
         # Environment switches, read once per chunk.
         self._attn_offload_v2 = _attn_offload_v2_enabled()
         self._debug_level = _offload_debug_level()
+        # Registered TE graph forward capture units of this pass, in forward order
+        # (DSV4_ATTN_OFFLOAD_DEFER / DSV4_ATTN_RELOAD_AHEAD).
+        self._capture_units = []
 
     def reset(self):
         """Reset the chunk offload handler."""
@@ -1375,6 +1670,7 @@ class ChunkOffloadHandler:
         self._groups_to_reload = []
         self._tensor_count_current_group = 0
         self._reloading_group = []
+        self._capture_units = []
         # Clear the pending-event FIFO at iter boundary so we never wait on
         # an event recorded in a previous (non-captured) iteration.
         self._offload_pending_by_name.clear()
@@ -1760,7 +2056,7 @@ class ChunkOffloadHandler:
                 count_modules.append(group._name)
         return len(count_modules)
 
-    def bulk_reload_group(self):
+    def bulk_reload_group(self, reason="marker"):
         """Reload the next offloaded group: allocate the GPU buffers on the current
         (consumer) stream, copy into them on the H2D stream.
 
@@ -1770,8 +2066,14 @@ class ChunkOffloadHandler:
         activation. Stream order: the H2D stream waits for the consumer stream (a fresh block
         may still be in use there) and, outside CUDA-graph capture, for the group's offload
         event; the consumer waits for the group's reload event before its first use.
+
+        ``reason`` ("marker" or "ahead") is recorded for DSV4_OFFLOAD_DEBUG.
         """
         debug_rank("----bulk_reload_group")
+        manager = PipelineOffloadManager.get_instance()
+        if manager._deferred_offloads:
+            # A reload must never precede its group's deferred copy (DSV4_ATTN_OFFLOAD_DEFER).
+            manager.resolve_deferred_offloads(self)
         group_to_reload = self._groups_to_reload[-1]
         # GPU-resident or already-consumed groups still occupy a reload slot.
         # Consume only this slot: skipping ahead to the next CPU-backed group
@@ -1815,6 +2117,8 @@ class ChunkOffloadHandler:
                 group_to_reload.push_tensor(tensor_tag, recovered_tensor)
             group_to_reload.record_reload_event(self.h2d_stream)
         group_to_reload._reload_graph_task_id = _capturing_graph_task_id()
+        if self._debug_level:
+            group_to_reload.debug_reload = reason
         self._groups_to_reload.pop()
         # Add the group to the reloading group to wait for the reload event.
         self._reloading_group.append(group_to_reload)
@@ -1831,6 +2135,28 @@ class ChunkOffloadHandler:
         if len(self._groups_to_reload) > 0:
             # Reload the last group (last layer) early
             self.bulk_reload_group()
+
+    def reload_ahead(self, capture_unit: int, depth: int) -> None:
+        """DSV4_ATTN_RELOAD_AHEAD: at the start of ``capture_unit``'s backward graph, reload
+        every queued slot of that unit and of the ``depth`` captured units that precede it in
+        this chunk's forward (the next ones its backward reaches).
+
+        The reload stack is in forward order, so its top holds the units the backward reaches
+        next. Slots are consumed from the top exactly as the start markers would consume them
+        (resident slots are popped without a copy); only the issue point moves earlier. An
+        eagerly committed slot (no capture unit) stops the walk and is left to the markers.
+        """
+        units = self._capture_units
+        if capture_unit in units:
+            lowest_unit = units[max(0, units.index(capture_unit) - depth)]
+        else:
+            lowest_unit = capture_unit
+        stack = self._groups_to_reload
+        while stack:
+            top_unit = stack[-1].capture_unit
+            if top_unit is None or top_unit < lowest_unit:
+                break
+            self.bulk_reload_group(reason="ahead")
 
     def should_bulk_offload(self, group):
         """Determine if the current group should be offloaded."""
@@ -1865,7 +2191,12 @@ class ChunkOffloadHandler:
         return True
 
     def bulk_offload(self, name, forced_released_tensors):
-        """Offload a group of tensors and optionally release their GPU memory."""
+        """Offload a group of tensors and optionally release their GPU memory.
+
+        Returns the committed group. With DSV4_ATTN_OFFLOAD_DEFER=1, a group committed inside a
+        registered TE graph forward capture only records its copy here; the next offload-bearing
+        capture issues it (PipelineOffloadManager.begin_graph_forward_capture).
+        """
         debug_rank("----bulk_offload")
         # CUDA graph scoped modules can create several pending groups before a
         # commit runs, so match by name instead of assuming LIFO order.
@@ -1878,27 +2209,81 @@ class ChunkOffloadHandler:
         if not group_to_offload.is_offload_margin:
             self._groups_to_reload.append(group_to_offload)
         if self.should_bulk_offload(group_to_offload):
-            allocated_before = torch.cuda.memory_allocated() if self._debug_level else 0
-            stats = self.bulk_offload_group(group_to_offload)
-            # Manually release tensors not auto-freed by torch GC
-            if len(forced_released_tensors) > 0:
-                cur_stream = torch.cuda.current_stream()
-                for release_tensor in forced_released_tensors:
-                    if self.tensor_need_offloading_checker(
-                        release_tensor
-                    ) and not self._is_resident_in_group(group_to_offload, release_tensor):
-                        # Ensure tensor is not in use before freeing
-                        release_tensor.record_stream(cur_stream)
-                        release_tensor.untyped_storage().resize_(0)
-            if self._debug_level:
-                # Host-side allocator statistics only: no synchronization, capture safe.
-                stats = dict(stats or self._new_debug_stats())
-                stats["released_bytes"] = allocated_before - torch.cuda.memory_allocated()
-                stats["captured"] = is_graph_capturing()
-                stats["steady"] = not self.is_warmup
-                group_to_offload.debug_stats = stats
+            manager = PipelineOffloadManager.get_instance()
+            if manager.defers_group_offload(self, group_to_offload):
+                manager.defer_group_offload(self, group_to_offload, forced_released_tensors)
+            else:
+                self.offload_and_release(group_to_offload, forced_released_tensors)
         # A group commit is consumed even when policy keeps its tensors on GPU.
         self._groups_to_offload.remove(group_to_offload)
+        return group_to_offload
+
+    def offload_and_release(self, group, forced_released_tensors):
+        """Copy ``group`` to host on the D2H stream, then release the forced tensors."""
+        allocated_before = torch.cuda.memory_allocated() if self._debug_level else 0
+        stats = self.bulk_offload_group(group)
+        # Manually release tensors not auto-freed by torch GC
+        self.release_forced_tensors(group, forced_released_tensors)
+        if self._debug_level:
+            # Host-side allocator statistics only: no synchronization, capture safe.
+            self.record_offload_debug_stats(
+                group, stats, allocated_before - torch.cuda.memory_allocated(), deferred=False
+            )
+
+    def record_offload_debug_stats(self, group, stats, released_bytes, *, deferred):
+        """DSV4_OFFLOAD_DEBUG: record what the latest offload of ``group`` did.
+
+        ``deferred`` marks a DSV4_ATTN_OFFLOAD_DEFER copy issued by a later capture.
+        """
+        stats = dict(stats or self._new_debug_stats())
+        stats["released_bytes"] = released_bytes
+        stats["captured"] = is_graph_capturing()
+        stats["steady"] = not self.is_warmup
+        stats["deferred"] = deferred
+        group.debug_stats = stats
+
+    def release_forced_tensors(self, group, forced_released_tensors, *, check_resident=True):
+        """Free the storage of force-released tensors once the current stream is done with it.
+
+        ``check_resident`` skips storages DSV4_ATTN_OFFLOAD_V2 keeps on GPU for ``group``; it
+        needs the plan of the copy just issued. A deferred commit releases at once only tensors
+        sharing no storage with any pending group or its external storages (see
+        ``split_deferred_releases``), which therefore cannot be resident.
+        """
+        if len(forced_released_tensors) == 0:
+            return
+        cur_stream = torch.cuda.current_stream()
+        for release_tensor in forced_released_tensors:
+            if self.tensor_need_offloading_checker(release_tensor) and not (
+                check_resident and self._is_resident_in_group(group, release_tensor)
+            ):
+                # Ensure tensor is not in use before freeing
+                release_tensor.record_stream(cur_stream)
+                release_tensor.untyped_storage().resize_(0)
+
+    @staticmethod
+    def split_deferred_releases(groups, forced_released_tensors):
+        """Split force-released tensors of a deferred commit into ``(now, after_copy)``.
+
+        ``groups`` are the committing group and every group whose deferred copy is still
+        pending. A tensor whose storage none of their saved tensors (or registered external
+        tensors) shares is read by no pending copy, so it is released at the commit, as an
+        immediate commit would. The others wait until the deferred copies are issued: e.g. the
+        ``attn_proj`` input may alias an output that the pending ``core_attn`` copy still reads.
+        """
+        pending_keys = set()
+        for group in groups:
+            pending_keys.update(group.external_storage_keys)
+            for tensor in group._tensors.values():
+                if isinstance(tensor, torch.Tensor):
+                    pending_keys.update(_storage_keys(tensor))
+        now, after_copy = [], []
+        for tensor in forced_released_tensors:
+            if any(key in pending_keys for key in _storage_keys(tensor)):
+                after_copy.append(tensor)
+            else:
+                now.append(tensor)
+        return now, after_copy
 
     def _is_resident_in_group(self, group, tensor) -> bool:
         """Whether DSV4_ATTN_OFFLOAD_V2 keeps ``tensor``'s storage on GPU for ``group``.
@@ -1922,13 +2307,17 @@ class ChunkOffloadHandler:
             cur.wait_event(old_evt)
 
     def on_group_commit_forward(self, name, forced_released_tensors):
-        """Called at the end of a layer group's forward pass to trigger offloading."""
+        """Called at the end of a layer group's forward pass to trigger offloading.
+
+        Returns the committed group, or None when offloading is disabled.
+        """
         if not self.do_offload:
-            return
+            return None
         debug_rank(f"--on_group_commit_forward {name}")
-        # Wait for compute to finish before starting offload
+        # Wait for compute to finish before starting offload. A deferred commit
+        # (DSV4_ATTN_OFFLOAD_DEFER) keeps this fork: the capture's closing D2H join needs it.
         self.d2h_stream.wait_stream(torch.cuda.current_stream())
-        self.bulk_offload(name, forced_released_tensors)
+        return self.bulk_offload(name, forced_released_tensors)
 
     def bulk_reload(self):
         """Reload the next group of tensors from CPU to GPU."""
@@ -1947,20 +2336,28 @@ class ChunkOffloadHandler:
             ):
                 next_backward_chunk.pre_reload_last_layer()
 
-    def on_group_commit_backward(self, name):
+    def on_group_commit_backward(self, name, group=None):
         """
         Called at the end of a layer group's backward pass.
         Ensures correct chunk is active and synchronizes reloads.
+
+        ``group`` is the committed group when the forward commit knew it. With
+        DSV4_ATTN_RELOAD_AHEAD, reloads run ahead of the name order, so the reload awaited is
+        matched by identity; otherwise by name (the oldest reload of that name).
         """
         if not self.do_offload:
             return
         debug_rank("--on_group_commit_backward")
+        manager = PipelineOffloadManager.get_instance()
+        if manager._deferred_offloads:
+            manager.resolve_deferred_offloads(self)
         cur_backward_chunk = PipelineOffloadManager.get_instance().cur_backward_chunk()
         # Switch to this chunk if it's not already current
         if cur_backward_chunk is not self:
             PipelineOffloadManager.get_instance().pop_backward_chunk(name)
         cur_backward_chunk = PipelineOffloadManager.get_instance().cur_backward_chunk()
         assert cur_backward_chunk is self, f"Chunk mismatch {cur_backward_chunk} {self}"
+        match_identity = group is not None and manager.reload_ahead_depth > 0
         # Wait for reload to complete before using tensors. During CUDA graph capture, a
         # reload captured by an earlier callable is ordered by that graph's tail H2D join
         # and its event cannot be awaited here. Reload slots can also place a reload and
@@ -1971,7 +2368,11 @@ class ChunkOffloadHandler:
             capturing = is_graph_capturing()
             graph_task_id = _capturing_graph_task_id() if capturing else None
             for reloading_group in self._reloading_group:
-                if reloading_group._name == name:
+                if match_identity:
+                    matches = reloading_group is group
+                else:
+                    matches = reloading_group._name == name
+                if matches:
                     if not capturing or (
                         graph_task_id is not None
                         and reloading_group._reload_graph_task_id == graph_task_id
@@ -2008,6 +2409,12 @@ class ChunkOffloadHandler:
             group.external_storage_keys = {
                 key for tensor in (external_tensors or ()) for key in _storage_keys(tensor)
             }
+        manager = PipelineOffloadManager.get_instance()
+        if manager._deferred_offloads and manager._graph_capture_unit is None:
+            # Deferred copies are issued only by a registered capture; any other forward
+            # group start settles them (keeps their groups on GPU) instead.
+            manager.resolve_deferred_offloads()
+        manager.note_group_capture_unit(self, group)
         self._groups_to_offload.append(group)
         debug_rank(f"groups to offload {self._groups_to_offload}")
         return group
@@ -2020,6 +2427,9 @@ class ChunkOffloadHandler:
         if not self.do_offload:
             return
         debug_rank(f"--on_group_start_backward {self}")
+        manager = PipelineOffloadManager.get_instance()
+        if manager._deferred_offloads:
+            manager.resolve_deferred_offloads(self)
         self.h2d_stream.wait_stream(torch.cuda.current_stream())
         # The forward-start marker runs after this group's internal backward.
         # At backward entry, a GPU-resident final group may still have its slot
@@ -2037,6 +2447,14 @@ class ChunkOffloadHandler:
                 "its backward pass."
             )
             self._groups_to_reload.pop()
+        if (
+            self._groups_to_reload
+            and self._groups_to_reload[-1].capture_unit is not None
+            and manager.reload_ahead_owns_current_backward()
+        ):
+            # DSV4_ATTN_RELOAD_AHEAD: this backward graph's start issued the captured reloads;
+            # the remaining captured slots belong to later backward graphs' starts.
+            return
         self.bulk_reload()
 
 
@@ -2063,15 +2481,18 @@ class FineGrainedOffloadingGroupCommitFunction(torch.autograd.Function):
         # pylint: disable=missing-function-docstring
         debug_rank("FineGrainedOffloadingGroupCommitFunction forward")
 
+        group = None
         if delay_offload and PipelineOffloadManager.get_instance().defer_group_commits:
             # Queue eligible D2H work until the caller flushes the delayed groups.
             PipelineOffloadManager.get_instance().push_offload_groups(
                 cur_forward_chunk.on_group_commit_forward, name, forced_released_tensors
             )
         else:
-            cur_forward_chunk.on_group_commit_forward(name, forced_released_tensors)
+            group = cur_forward_chunk.on_group_commit_forward(name, forced_released_tensors)
         ctx.cpu_offload_handler = cur_forward_chunk
         ctx.name = name
+        # The committed group, when known now (not for queued delayed commits).
+        ctx.offload_group = group
         return tensor
 
     @staticmethod
@@ -2080,7 +2501,7 @@ class FineGrainedOffloadingGroupCommitFunction(torch.autograd.Function):
         debug_rank("FineGrainedOffloadingGroupCommitFunction backward")
 
         cpu_offload_handler = ctx.cpu_offload_handler
-        cpu_offload_handler.on_group_commit_backward(ctx.name)
+        cpu_offload_handler.on_group_commit_backward(ctx.name, ctx.offload_group)
         return grad_output + (None, None, None, None)
 
 

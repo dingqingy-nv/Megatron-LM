@@ -136,6 +136,9 @@ def test_te_cuda_graph_mixin_hooks(monkeypatch, failure):
         cuda_graph_stream=Mock(),
         cuda_graph_event=Mock(),
         backward_record=backward_record,
+        # DSV4_ATTN_OFFLOAD_DEFER / DSV4_ATTN_RELOAD_AHEAD capture hooks, both off here.
+        forward_capture_begin=lambda: None,
+        backward_start_record=lambda outputs, capture_unit: outputs,
         forward_record=lambda: record("forward"),
         enter_replay=lambda: record("enter"),
         flush_delayed_groups=lambda: record("flush"),

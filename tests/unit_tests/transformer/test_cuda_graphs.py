@@ -1896,6 +1896,16 @@ class TestHybridTECudaGraphDiscovery:
                 return hidden_states + 1
 
             @staticmethod
+            def forward_capture_begin():
+                # DSV4_ATTN_OFFLOAD_DEFER / DSV4_ATTN_RELOAD_AHEAD are off: no capture unit.
+                return None
+
+            @staticmethod
+            def backward_start_record(outputs, capture_unit):
+                assert capture_unit is None
+                return outputs
+
+            @staticmethod
             def forward_record():
                 calls.append('forward_record')
 

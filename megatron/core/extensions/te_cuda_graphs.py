@@ -92,16 +92,62 @@ class TECudaGraphOffloadingInterface:
         """Get the CUDA graph event."""
         return self._cuda_graph_event
 
+    def forward_capture_begin(self):
+        """Open an offload-bearing forward capture before the captured forward runs.
+
+        With DSV4_ATTN_OFFLOAD_DEFER=1 this issues the D2H copies that earlier captures
+        deferred, at the start of this graph, so they overlap its compute; the closing
+        ``forward_record`` joins them. Returns the capture unit used by
+        ``backward_start_record``, or None when neither DSV4_ATTN_OFFLOAD_DEFER nor
+        DSV4_ATTN_RELOAD_AHEAD is set (then nothing is recorded).
+        """
+        return self._manager.begin_graph_forward_capture()
+
     def forward_record(self) -> None:
-        """Record the forward event for cuda graph capture."""
+        """Record the forward event for cuda graph capture.
+
+        The event precedes the D2H join, so replay releases the caller's stream at the end of
+        the graph's compute while the graph itself still ends after its D2H copies (with
+        DSV4_ATTN_OFFLOAD_DEFER=1: the previous capture's copies, issued at this graph's start).
+        """
         mgr = self._manager
         torch.cuda.current_stream().record_event(self._cuda_graph_event)
         torch.cuda.current_stream().wait_stream(mgr.d2h_stream)
+        mgr.end_graph_forward_capture()
 
     @staticmethod
     def backward_record(tensor) -> torch.Tensor:
         """Insert TE graph synchronization with activation reloads in backward."""
         return TECudaGraphBackwardReloadSyncFunction.apply(tensor)
+
+    def backward_start_record(self, outputs, capture_unit):
+        """Route the capture outputs through the DSV4_ATTN_RELOAD_AHEAD backward-start boundary.
+
+        Its backward is the first node of this callable's backward graph and issues the
+        reloads of upcoming backward graphs there; they complete at this graph's H2D tail join
+        (``backward_record``). A no-op without a capture unit or reload-ahead depth.
+        """
+        if (
+            capture_unit is None
+            or self._manager.reload_ahead_depth <= 0
+            or not torch.is_grad_enabled()
+        ):
+            return outputs
+        single = isinstance(outputs, torch.Tensor)
+        flat = [outputs] if single else list(outputs)
+        grad_idx = [
+            i for i, out in enumerate(flat) if isinstance(out, torch.Tensor) and out.requires_grad
+        ]
+        if not grad_idx:
+            return outputs
+        bounded = TECudaGraphBackwardStartReloadFunction.apply(
+            capture_unit, *(flat[i] for i in grad_idx)
+        )
+        if isinstance(bounded, torch.Tensor):
+            bounded = (bounded,)
+        for i, out in zip(grad_idx, bounded):
+            flat[i] = out
+        return flat[0] if single else type(outputs)(flat)
 
     def flush_delayed_groups(self):
         """Flush the delayed groups."""
@@ -160,6 +206,31 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
         # it into a reentrant checkpoint would instead target the inner GraphTask tail.
         torch.autograd.Variable._execution_engine.queue_callback(record_backward_completion)
         return (grad_output,)
+
+
+class TECudaGraphBackwardStartReloadFunction(torch.autograd.Function):
+    """DSV4_ATTN_RELOAD_AHEAD boundary at the start of a TE callable's backward graph.
+
+    Forward is an identity over the callable's differentiable outputs, so its backward is the
+    first node of the callable's backward capture. It asks the offload manager to settle
+    deferred copies and issue the reloads of upcoming backward graphs (on the H2D stream, joined
+    at this graph's tail by TECudaGraphBackwardReloadSyncFunction). Replay never runs this
+    Python code; the reloads are part of the captured backward graph.
+    """
+
+    @staticmethod
+    def forward(ctx, capture_unit, *tensors):
+        """Identity."""
+        ctx.capture_unit = capture_unit
+        return tensors if len(tensors) > 1 else tensors[0]
+
+    @staticmethod
+    def backward(ctx, *grads):
+        """Issue the reload-ahead copies at the start of this backward graph."""
+        TECudaGraphOffloadingInterface.get_instance()._manager.on_graph_backward_start(
+            ctx.capture_unit
+        )
+        return (None, *grads)
 
 
 def _te_cuda_graph_uses_gtp(config) -> bool:
@@ -596,13 +667,19 @@ class TECudaGraphMixin:
         # Record the backward event on cuda graph stream in backward pass.
         # This is to ensure the main stream waits for computing on cuda graph stream to complete,
         # and overlaps with the H2D transfer on reload stream.
+        capture_unit = None
         if record_offload:
             hidden_states = off_interface.backward_record(hidden_states)
+            # DSV4_ATTN_OFFLOAD_DEFER / DSV4_ATTN_RELOAD_AHEAD (None when both are off).
+            capture_unit = off_interface.forward_capture_begin()
         cuda_graph_outputs = self._te_cuda_graph_capture_forward(hidden_states, *args, **kwargs)
         # Record the forward event on cuda graph stream for cuda graph capture.
         # This is to ensure the main stream waits for computing on cuda graph stream to complete,
         # and overlaps with the D2H transfer on offloading stream.
         if record_offload:
+            cuda_graph_outputs = off_interface.backward_start_record(
+                cuda_graph_outputs, capture_unit
+            )
             off_interface.forward_record()
         return cuda_graph_outputs
 

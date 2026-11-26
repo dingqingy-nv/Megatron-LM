@@ -505,6 +505,7 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         # stream dependency belongs to the graph being captured.
         offload_in_graph = self.offload_module_in_cuda_graph
         off_interface = self.get_offload_interface()
+        capture_unit = None
         if offload_in_graph:
             assert off_interface is not None, (
                 "offload_module_in_cuda_graph requires a TransformerLayer-backed "
@@ -516,10 +517,17 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
             else:
                 hidden_states = off_interface.backward_record(kwargs.pop('hidden_states'))
                 kwargs['hidden_states'] = hidden_states
+            # DSV4_ATTN_OFFLOAD_DEFER issues the previous capture's deferred D2H copies here, at
+            # this graph's start; DSV4_ATTN_RELOAD_AHEAD numbers the capture (None when both
+            # are off).
+            capture_unit = off_interface.forward_capture_begin()
 
         cuda_graph_outputs = self._te_cuda_graph_capture_impl(*args, **kwargs)
 
         if offload_in_graph:
+            cuda_graph_outputs = off_interface.backward_start_record(
+                cuda_graph_outputs, capture_unit
+            )
             off_interface.forward_record()
         return cuda_graph_outputs
 
