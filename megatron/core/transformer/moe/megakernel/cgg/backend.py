@@ -354,6 +354,10 @@ class CGGMegakernel(MegakernelBackend):
         option = lambda key, env, default: options.get(key, os.environ.get(env, default))
         self.dispatch_sms = int(option("cgg_dispatch_sms", "CGG_DISPATCH_SMS", 56))
         self.combine_sms = int(option("cgg_combine_sms", "CGG_COMBINE_SMS", 48))
+        # SMs CGG leaves free beside its dispatch windows for a foreign kernel resident during a call (a pipeline P2P
+        # posted before the compute, a data-parallel collective); see CggMoE's reserved_sms.  The communicators whose
+        # kernels can be resident must be capped (NCCL max_ctas, cga_cluster_size 1) to at most this many CTAs.
+        self.reserved_sms = int(option("cgg_reserved_sms", "CGG_RESERVED_SMS", 0))
         self.capacity_factor = float(option("cgg_capacity_factor", "CGG_CAPACITY_FACTOR", 2.0))
         if str(option("cgg_shared_expert_bf16", "CGG_SHARED_EXPERT_BF16", "0")).lower() in ("1", "true"):
             raise ValueError(
@@ -486,6 +490,11 @@ class CGGMegakernel(MegakernelBackend):
                     f"CGG under pipeline parallelism needs {inflight} routing slots per layer: a CGG hook with "
                     "CggMoE(inflight=) (hook branch cgg-pp-slots)"
                 )
+            if self.reserved_sms and "reserved_sms" not in cgg_layer.CggMoE.__init__.__code__.co_varnames:
+                raise RuntimeError(
+                    f"cgg_reserved_sms={self.reserved_sms} needs a CGG hook with CggMoE(reserved_sms=) "
+                    "(hook branch cgg-pp-reserve)"
+                )
             _DRIVER = cgg_layer.CggMoE(
                 ep_group=self.ep_group,
                 num_layers=len(_BACKENDS),
@@ -499,6 +508,7 @@ class CGGMegakernel(MegakernelBackend):
                 ),
                 dispatch_sms=self.dispatch_sms,
                 combine_sms=self.combine_sms,
+                **({"reserved_sms": self.reserved_sms} if self.reserved_sms else {}),
                 **({"saved_state": "caller"} if self.saved_state == "caller" else {}),
                 # Expert GTP refreshes every call from transient gathered weights: one LayerWeights for all layers.
                 **({"shared_weights": True} if self.egtp else {}),
@@ -511,7 +521,9 @@ class CGGMegakernel(MegakernelBackend):
             if torch.distributed.get_rank(self.ep_group) == 0:
                 print(
                     f"[CGG] rank {rank}: driver for {len(_BACKENDS)} MoE layers, {inflight} routing slot(s) per "
-                    f"layer (cgg_inflight={self.inflight_option}), saved_state={self.saved_state}",
+                    f"layer (cgg_inflight={self.inflight_option}), saved_state={self.saved_state}, "
+                    f"SMs {_DRIVER.num_sms}: dispatch {self.dispatch_sms}, reserved "
+                    f"{getattr(_DRIVER, 'reserved_sms', 0)}, base {_DRIVER.base_d} x {_DRIVER.cluster_size}",
                     flush=True,
                 )
         if getattr(_DRIVER, "saved_state", "layer") != self.saved_state:
