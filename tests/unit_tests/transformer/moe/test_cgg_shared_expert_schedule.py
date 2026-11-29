@@ -33,7 +33,8 @@ def _backend(monkeypatch, recorder, se_place):
     module.topk = 2
     module.se_place = se_place
     module._defer_join = False
-    module._backward_pending = False
+    module._free_slots, module._slots_ready = [0], True
+    module.egtp, module.offload_cgg, module.saved_state = False, False, "layer"
     module.layer_index = 0
     module._fc1_names, module._fc2_names = [], []
     monkeypatch.setattr(cgg, "_DRIVER", recorder)

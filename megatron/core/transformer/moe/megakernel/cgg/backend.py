@@ -373,13 +373,23 @@ class CGGMegakernel(MegakernelBackend):
         self.offload_cgg = bool(
             config.fine_grained_activation_offloading and "cgg_moe" in (config.offload_modules or [])
         )
+        # Pipeline parallelism keeps several forwards of a layer in flight (1F1B), each with its own saved rows: the
+        # caller's (through autograd), never one persistent set per routing slot.
+        self.pipeline = (config.pipeline_model_parallel_size or 1) > 1
         self.saved_state = (
             "caller"
-            if self.offload_cgg
+            if self.offload_cgg or self.pipeline
             else str(option("cgg_saved_state", "CGG_SAVED_STATE", "layer")).lower()
         )
         if self.saved_state not in ("layer", "caller"):
             raise ValueError(f"cgg_saved_state must be 'layer' or 'caller', got {self.saved_state!r}")
+        # Routing slots per layer (CggMoE(inflight=)): 'auto' = 1 under PP1, else the most forwards of one model
+        # chunk whose backwards are pending on this pipeline rank in MCore's 1F1B order, plus one spare for a
+        # no-grad forward (activation checkpointing's first pass) while that many are held.
+        self.inflight_option = str(option("cgg_inflight", "CGG_INFLIGHT", "auto")).lower()
+        self._config = config
+        self._free_slots: list = []
+        self._slots_ready = False
 
         self.ep_group = ep_group
         self.num_local_experts = num_local_experts
@@ -437,9 +447,6 @@ class CGGMegakernel(MegakernelBackend):
                 names.append(name)
         # MegatronModule.set_is_first_microbatch resets this once per optimizer iteration.
         self.is_first_microbatch = True
-        # PP1: each layer's forward is differentiated before that layer runs forward again (the driver keeps one
-        # set of saved rows per layer).
-        self._backward_pending = False
         self.layer_index = len(_BACKENDS)
         _BACKENDS.append(self)
 
@@ -473,6 +480,12 @@ class CGGMegakernel(MegakernelBackend):
                     "branch cgg-egtp-lean); for an older hook set CGG_EGTP_WGRAD_OVERWRITE=0 and "
                     "CGG_EGTP_WGRAD_RS_BF16=0"
                 )
+            inflight = self._inflight()
+            if inflight > 1 and "inflight" not in getattr(cgg_layer.CggMoE.__init__, "__code__").co_varnames:
+                raise RuntimeError(
+                    f"CGG under pipeline parallelism needs {inflight} routing slots per layer: a CGG hook with "
+                    "CggMoE(inflight=) (hook branch cgg-pp-slots)"
+                )
             _DRIVER = cgg_layer.CggMoE(
                 ep_group=self.ep_group,
                 num_layers=len(_BACKENDS),
@@ -491,7 +504,16 @@ class CGGMegakernel(MegakernelBackend):
                 **({"shared_weights": True} if self.egtp else {}),
                 # Every layer shares one configuration, so one wgrad mode compiled (the default: 'accumulate').
                 **({"wgrad_modes": (self.wgrad_mode,)} if self.wgrad_mode != "accumulate" else {}),
+                # Pipeline parallelism: one routing slot per forward whose backward is pending (and a spare).
+                **({"inflight": inflight} if inflight > 1 else {}),
             )
+            rank = torch.distributed.get_rank()
+            if torch.distributed.get_rank(self.ep_group) == 0:
+                print(
+                    f"[CGG] rank {rank}: driver for {len(_BACKENDS)} MoE layers, {inflight} routing slot(s) per "
+                    f"layer (cgg_inflight={self.inflight_option}), saved_state={self.saved_state}",
+                    flush=True,
+                )
         if getattr(_DRIVER, "saved_state", "layer") != self.saved_state:
             raise RuntimeError(
                 f"CGG driver keeps saved_state={getattr(_DRIVER, 'saved_state', 'layer')!r}, layer "
@@ -510,7 +532,73 @@ class CGGMegakernel(MegakernelBackend):
                 f"CGG driver has wgrad modes {getattr(_DRIVER, 'wgrad_modes', ('accumulate',))}, layer "
                 f"{self.layer_index} needs {self.wgrad_mode!r}"
             )
+        if not self._slots_ready:
+            self._free_slots = list(range(getattr(_DRIVER, "inflight", 1)))
+            self._slots_ready = True
         return _DRIVER
+
+    def _inflight(self) -> int:
+        """Routing slots per layer for this process (cgg_inflight / CGG_INFLIGHT, else 'auto'): 1 under PP1; under
+        pipeline parallelism the most forwards of one model chunk with pending backwards in MCore's own 1F1B order
+        (get_pp_rank_microbatches, get_schedule_table, convert_schedule_table_to_order) plus one spare."""
+        if self.inflight_option != "auto":
+            return max(1, int(self.inflight_option))
+        if not self.pipeline:
+            return 1
+        # Quick-hook compatibility point (no ProcessGroupCollection reaches the backend): the pipeline rank,
+        # size and virtual size come from parallel_state, as get_pp_rank_microbatches reads them by default.
+        from megatron.core import parallel_state
+        from megatron.core.num_microbatches_calculator import get_num_microbatches
+        from megatron.core.pipeline_parallel.schedules import (
+            convert_schedule_table_to_order,
+            get_pp_rank_microbatches,
+            get_schedule_table,
+        )
+
+        config = self._config
+        num_microbatches = get_num_microbatches()
+        vp = parallel_state.get_virtual_pipeline_model_parallel_world_size()
+        num_chunks = vp if vp is not None else 1
+        group = config.microbatch_group_size_per_vp_stage or config.pipeline_model_parallel_size
+        _, _, num_warmup, _ = get_pp_rank_microbatches(
+            num_microbatches,
+            num_chunks,
+            group,
+            overlap_moe_expert_parallel_comm=bool(config.overlap_moe_expert_parallel_comm),
+        )
+        order = convert_schedule_table_to_order(
+            num_warmup, num_chunks, get_schedule_table(num_microbatches, num_chunks, group)
+        )
+        # TE's order format, 1-indexed chunks: +k is a forward of chunk k - 1, -k a backward of chunk k - 1 (the
+        # schedule runs table position i's backward on chunk num_chunks - 1 - table chunk, get_model_chunk_id).
+        # Sized once, at the first step's num_microbatches: a batch-size rampup needs cgg_inflight set explicitly.
+        pending, most = [0] * num_chunks, 0
+        for entry in order:
+            if entry > 0:
+                pending[entry - 1] += 1
+                most = max(most, pending[entry - 1])
+            else:
+                pending[-entry - 1] -= 1
+        return most + 1
+
+    def _take_slot(self, hold: bool) -> int:
+        """A free routing slot: held until its backward (``hold``), or returned at once (a no-grad forward)."""
+        if not self._free_slots:
+            raise RuntimeError(
+                f"CGG layer {self.layer_index}: all {getattr(_DRIVER, 'inflight', 1)} routing slots hold a forward "
+                "whose backward is pending (pipeline parallelism needs one slot per microbatch in flight: set "
+                "cgg_inflight / CGG_INFLIGHT higher)"
+            )
+        slot = self._free_slots[0]
+        if hold:
+            self._free_slots.pop(0)
+        return slot
+
+    def _release_slot(self, slot: int) -> None:
+        if slot in self._free_slots:
+            raise RuntimeError(f"CGG layer {self.layer_index}: routing slot {slot} released twice")
+        self._free_slots.append(slot)
+        self._free_slots.sort()
 
     @torch.no_grad()
     def refresh_weights(self, driver) -> None:
@@ -814,13 +902,12 @@ class CGGMegakernel(MegakernelBackend):
             self.refresh_weights_egtp_forward(driver)
         else:
             self.refresh_weights(driver)
-        if torch.is_grad_enabled():
-            if self._backward_pending:
-                raise RuntimeError(
-                    f"CGG layer {self.layer_index}: a second forward before the previous one's backward "
-                    "(the hook keeps one set of saved rows per layer: PP1, no interleaving)"
-                )
-            self._backward_pending = True
+        # A forward that autograd will differentiate holds a routing slot until its backward (the driver's handle and
+        # layout of that slot carry its routing to the backward); a no-grad forward borrows a free slot.
+        differentiated = torch.is_grad_enabled() and any(
+            t.requires_grad for t in (x, router_weights, *self.autograd_routed_parameters)
+        )
+        slot = self._take_slot(hold=differentiated)
         se_place = self.se_place and shared_expert_fn is not None
         if se_place and not hasattr(driver, "join_forward"):
             raise RuntimeError(
@@ -835,8 +922,12 @@ class CGGMegakernel(MegakernelBackend):
         try:
             with offload_manager as x:
                 routed = _CGGAutograd.apply(
-                    self, x, router_weights, top_experts, *self.autograd_routed_parameters
+                    self, slot, x, router_weights, top_experts, *self.autograd_routed_parameters
                 )
+        except BaseException:
+            if differentiated:
+                self._release_slot(slot)
+            raise
         finally:
             self._defer_join = False
         routed = offload_manager.group_offload(routed, forced_released_tensors=[])
@@ -869,11 +960,14 @@ class _CGGAutograd(torch.autograd.Function):
     """Autograd bridge from MCore parameters to the CGG driver."""
 
     @staticmethod
-    def forward(ctx, module: CGGMegakernel, x, router_weights, top_experts, *parameters):
+    def forward(ctx, module: CGGMegakernel, slot: int, x, router_weights, top_experts, *parameters):
         y = torch.empty_like(x)
         # saved_state='caller': this call's saved rows, saved through autograd (offloadable); else the driver's own.
         saved = _DRIVER.new_saved_state() if module.saved_state == "caller" else None
         extra = {} if saved is None else {"saved": saved}
+        # Routing slot (pipeline parallelism): only a hook with CggMoE(inflight=) takes it; slot 0 is PP1's layer.
+        if slot:
+            extra["slot"] = slot
         if module._defer_join:
             # DSV4_SEPLACE: returns once FC2 is done on the caller stream; CGGMegakernel.forward joins the combine.
             _DRIVER.forward(
@@ -884,23 +978,34 @@ class _CGGAutograd(torch.autograd.Function):
         if saved is not None:
             ctx.save_for_backward(*saved)
         ctx.module = module
+        ctx.slot = slot
         return y
 
     @staticmethod
     def backward(ctx, grad_output):
-        module = ctx.module
+        module, slot = ctx.module, ctx.slot
         ctx.module = None
-        module._backward_pending = False
+        # The slot is free again once this backward is enqueued (stream order protects the in-flight kernels: the
+        # next forward on it runs behind this call on CGG's streams).
+        try:
+            return _CGGAutograd._backward(ctx, module, slot, grad_output)
+        finally:
+            module._release_slot(slot)
+
+    @staticmethod
+    def _backward(ctx, module, slot, grad_output):
+        on_slot = {"slot": slot} if slot else {}
         if module.egtp:
             module.refresh_weights_egtp_backward(_DRIVER)
             fc1_wgrads, fc2_wgrads = module.egtp_wgrad_buffers()
             mode = {} if module.wgrad_mode == "accumulate" else {"mode": module.wgrad_mode}
-            _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads, **mode)
+            _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads, **mode, **on_slot)
         else:
             _DRIVER.set_main_grads(
                 module.layer_index,
                 [_main_grad_buffer(p) for p in module.routed_fc1_parameters],
                 [_main_grad_buffer(p) for p in module.routed_fc2_parameters],
+                **on_slot,
             )
         grad_output = grad_output.contiguous()
         d_x = torch.empty_like(grad_output)
@@ -909,13 +1014,19 @@ class _CGGAutograd(torch.autograd.Function):
         )
         extra = {"saved": tuple(ctx.saved_tensors)} if module.saved_state == "caller" else {}
         _DRIVER.backward(
-            module.layer_index, grad_output, dx_out=d_x, dweights_out=d_router_weights, **extra
+            module.layer_index,
+            grad_output,
+            dx_out=d_x,
+            dweights_out=d_router_weights,
+            **extra,
+            **on_slot,
         )
+        # Gradients for (module, slot, x, router_weights, top_experts, *parameters).
         if module.egtp:
             # GTP's reduce-scatter (async except at the chain head; a later layer's backward or the end-of-backward
             # fence adds it into main_grad and fires DDP's grad-ready). Same order as TE's MLP: fc2, then fc1.
             fc1_leader, fc2_leader = module._gtp_leaders
             fc2_grads = _as_list(fc2_leader.finalize_group_grads(fc2_wgrads))
             fc1_grads = _as_list(fc1_leader.finalize_group_grads(fc1_wgrads))
-            return (None, d_x, d_router_weights, None, *fc1_grads, *fc2_grads)
-        return (None, d_x, d_router_weights, None, *module.finish_routed_weight_gradients())
+            return (None, None, d_x, d_router_weights, None, *fc1_grads, *fc2_grads)
+        return (None, None, d_x, d_router_weights, None, *module.finish_routed_weight_gradients())
