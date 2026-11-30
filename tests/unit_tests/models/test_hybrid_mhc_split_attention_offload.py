@@ -51,8 +51,9 @@ VOCAB_SIZE = 64
 NUM_WARMUP_ITERS = 3
 NUM_GRAPH_ITERS = 3
 LR = 1e-2
-# ~1 ms per copy at typical clocks: long enough that a copy racing a graph shows up.
-COPY_SLEEP_CYCLES = 2_000_000
+# ~10 ms per copy at typical clocks: long enough that a copy racing a read shows up reliably
+# (at ~1 ms the eager on-demand reload race of the last group was flaky).
+COPY_SLEEP_CYCLES = 20_000_000
 OFFLOAD_MODULES = ["core_attn", "attn_proj"]
 DSV4_OFFLOAD_ENV = {
     "DSV4_ATTN_OFFLOAD_V2": "1",

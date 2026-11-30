@@ -1744,9 +1744,17 @@ class ChunkOffloadHandler:
             return tensor_tag
         debug_rank(f"--------tensor_pop {tensor_tag}")
         group_id, idx = tensor_tag
-        tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
+        group = self.offload_groups[group_id - 1]
+        tensor = group.pop_tensor(tensor_tag)
         # If tensor is offloaded (stored as tuple), reload it
         if isinstance(tensor, tuple):
+            # On-demand reload of a group that was never bulk-reloaded (e.g. the chunk's last
+            # group in the warmup iteration, before the offload margin keeps it on GPU). The
+            # copy reads the host backup on the current stream, so it must wait for the group's
+            # D2H copy; otherwise it can read a partly written backup. Under capture the stream
+            # is already ordered behind the D2H stream (on_group_start_backward).
+            if not is_graph_capturing():
+                group.wait_offload_event(torch.cuda.current_stream())
             tensor = self.reload(tensor)
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
