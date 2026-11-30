@@ -334,6 +334,7 @@ class TestTELMHeadSharedByMTP:
                 outputs.append(out)
                 grads.append(g)
             torch.autograd.backward(outputs, grads)
+            head.weight.grad = None  # TE's dummy wgrad; MCore DDP's grad hook drops it the same way
         return head.weight.main_grad.clone()
 
     def _reference(self, head, inputs):
@@ -346,6 +347,7 @@ class TestTELMHeadSharedByMTP:
                 head.weight.main_grad.zero_()
                 out, _ = head(x.clone().requires_grad_(True))
                 out.backward(g)
+                head.weight.grad = None
                 total += head.weight.main_grad
         head.is_repeated_layer = was_repeated
         return total
