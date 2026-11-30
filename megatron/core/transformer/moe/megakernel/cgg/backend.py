@@ -437,6 +437,11 @@ def _swizzle_experts(groups, transposed: bool = False) -> None:
 class CGGMegakernel(MegakernelBackend):
     """Execute CGG using trainable parameters owned by native MCore modules."""
 
+    # Chunk-wise CUDA graph state (__init__ sets it; class defaults keep partially built stand-ins working).
+    chunk_graphs = False
+    chunk_refresh = "replay"
+    _balanced_routes = None
+
     def __init__(
         self,
         config: TransformerConfig,
