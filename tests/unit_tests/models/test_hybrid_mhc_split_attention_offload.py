@@ -21,7 +21,10 @@ synchronized. A negative control strips the wrapper's edges and must fail.
 Scope: one GPU, PP=1, one microbatch per step. Interleaved microbatches (F, F, B, B) need a
 PP>1 capture order -- with PP=1 TECudaGraphHelper captures F, B per microbatch, and replaying in
 another order would itself break TE's shared-pool contract -- so PP/VPP interleaving and
-DSV4HybridAttention are left to the DSV4 HybridModel run on the cluster.
+DSV4HybridAttention are left to the DSV4 HybridModel run on the cluster. The multi-chunk paths
+of the copy-ordering switches (deferred copies of another chunk flushed by a backward graph,
+cross-chunk prefetch) are checked by ``test_toy_multi_microbatch_offload_is_bitwise``, which
+captures a toy offload layer with TE ``make_graphed_callables`` and an F..F, B..B ``_order``.
 """
 
 import importlib
@@ -82,8 +85,8 @@ CASES = [
     # Copy-ordering switches on top of the DSV4 V2/defer/ahead case, one at a time and together.
     # With PP=1 and one microbatch the deferred copies all belong to the backward chunk and there
     # is no next backward chunk, so precise reload and cross-chunk prefetch are checked here for
-    # not perturbing results; their multi-chunk paths are covered by the CPU tests in
-    # tests/unit_tests/pipeline_parallel/test_offload_copy_ordering_flags.py and the cluster run.
+    # not perturbing results; their multi-chunk paths are exercised by
+    # test_toy_multi_microbatch_offload_is_bitwise below.
     pytest.param(
         "*E*E",
         [CudaGraphModule.attn],
@@ -209,6 +212,46 @@ def _attention_wrappers(model, pattern):
     return wrappers
 
 
+def _slow_down_copies(monkeypatch, count_d2h=None):
+    """Delay every offload D2H and reload H2D copy (captured into the graphs when capturing).
+
+    Covers the per-tensor copies (``offload``/``reload``) and the DSV4_ATTN_OFFLOAD_V2 shared
+    storage spans (``_offload_storage_span``/``_reload_shared_backup``), which bypass them. The
+    sleep runs on the copy's stream right before it, so a graph that reuses a source's pool
+    block too early overwrites it first, and a consumer that does not wait for a reload reads
+    a stale buffer. ``count_d2h(num_bytes)`` is called for every D2H copy.
+    """
+    original_offload = ChunkOffloadHandler.offload
+    original_reload = ChunkOffloadHandler.reload
+    original_span = ChunkOffloadHandler._offload_storage_span
+    original_shared_reload = ChunkOffloadHandler._reload_shared_backup
+
+    def slow_offload(self, src_tensor, *args, **kwargs):
+        if count_d2h is not None:
+            count_d2h(src_tensor.numel() * src_tensor.element_size())
+        torch.cuda._sleep(COPY_SLEEP_CYCLES)
+        return original_offload(self, src_tensor, *args, **kwargs)
+
+    def slow_span(self, storage, start, num_bytes, *args, **kwargs):
+        if count_d2h is not None:
+            count_d2h(num_bytes)
+        torch.cuda._sleep(COPY_SLEEP_CYCLES)
+        return original_span(self, storage, start, num_bytes, *args, **kwargs)
+
+    def slow_reload(self, *args, **kwargs):
+        torch.cuda._sleep(COPY_SLEEP_CYCLES)
+        return original_reload(self, *args, **kwargs)
+
+    def slow_shared_reload(self, *args, **kwargs):
+        torch.cuda._sleep(COPY_SLEEP_CYCLES)
+        return original_shared_reload(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChunkOffloadHandler, "offload", slow_offload)
+    monkeypatch.setattr(ChunkOffloadHandler, "_offload_storage_span", slow_span)
+    monkeypatch.setattr(ChunkOffloadHandler, "reload", slow_reload)
+    monkeypatch.setattr(ChunkOffloadHandler, "_reload_shared_backup", slow_shared_reload)
+
+
 def _run(model, offload, data, pattern):
     """Eager warmup, capture, then graph replay; SGD after every step. Returns per-step results."""
     with pytest.MonkeyPatch.context() as monkeypatch:
@@ -236,8 +279,6 @@ def _run_with_spies(model, offload, data, pattern, monkeypatch):
     original_backward_record = TECudaGraphOffloadingInterface.backward_record
     original_forward_record = TECudaGraphOffloadingInterface.forward_record
     original_inner_capture = TransformerLayer._te_cuda_graph_capture
-    original_offload = ChunkOffloadHandler.offload
-    original_reload = ChunkOffloadHandler.reload
     original_order = TECudaGraphOffloadingInterface.order_after_offload_graphs
 
     def backward_record(tensor):
@@ -252,19 +293,13 @@ def _run_with_spies(model, offload, data, pattern, monkeypatch):
         events["inner_capture"] += 1
         return original_inner_capture(self, *args, **kwargs)
 
-    def slow_counting_offload(self, src_tensor, *args, **kwargs):
+    def count_captured_d2h(num_bytes):
         if capturing[0]:
-            events["captured_d2h"] += src_tensor.numel() * src_tensor.element_size()
+            events["captured_d2h"] += num_bytes
             if torch.cuda.is_current_stream_capturing():
                 events["captured_d2h_streams"].add(torch.cuda.current_stream().cuda_stream)
-        # Runs on the D2H stream (captured into the graph when capturing): delay the copy so
-        # a graph that reuses the source's pool block too early would overwrite it first.
-        torch.cuda._sleep(COPY_SLEEP_CYCLES)
-        return original_offload(self, src_tensor, *args, **kwargs)
 
-    def slow_reload(self, *args, **kwargs):
-        torch.cuda._sleep(COPY_SLEEP_CYCLES)
-        return original_reload(self, *args, **kwargs)
+    _slow_down_copies(monkeypatch, count_captured_d2h)
 
     def counting_order(self):
         if self._offload_graph_forward_recorded and not torch.cuda.is_current_stream_capturing():
@@ -276,8 +311,6 @@ def _run_with_spies(model, offload, data, pattern, monkeypatch):
     )
     monkeypatch.setattr(TECudaGraphOffloadingInterface, "forward_record", forward_record)
     monkeypatch.setattr(TransformerLayer, "_te_cuda_graph_capture", inner_capture)
-    monkeypatch.setattr(ChunkOffloadHandler, "offload", slow_counting_offload)
-    monkeypatch.setattr(ChunkOffloadHandler, "reload", slow_reload)
     monkeypatch.setattr(
         TECudaGraphOffloadingInterface, "order_after_offload_graphs", counting_order
     )
@@ -399,6 +432,9 @@ def _setup(monkeypatch, env):
         monkeypatch.delenv(name, raising=False)
     for name in (*DSV4_OFFLOAD_ENV, *OFFLOAD_ORDERING_FLAGS):
         monkeypatch.delenv(name, raising=False)
+    # Class-level graph schedule info (TECudaGraphHelper sets it); restored after the test.
+    monkeypatch.setattr(PipelineOffloadManager, "_graph_schedule_replays_capture_order", None)
+    monkeypatch.setattr(PipelineOffloadManager, "_graph_schedule_num_microbatches", None)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     _enable_te_cpu_offload_v1(monkeypatch)
@@ -625,3 +661,289 @@ def test_mhc_split_rejects_qkv_linear_offload(offload_modules):
             fine_grained_activation_offloading=True,
             offload_modules=offload_modules,
         )
+
+
+# ---------------------------------------------------------------------------------------------
+# Several microbatches (F..F, B..B): deferred copies of another chunk flushed by a backward
+# graph, and cross-chunk prefetch.
+# ---------------------------------------------------------------------------------------------
+
+TOY_SEQ = 2048
+TOY_HIDDEN = 512
+TOY_EAGER_ITERS = 2
+TOY_GRAPH_ITERS = 3
+
+
+class _ToyOffloadLayer(torch.nn.Module):
+    """One offload group between the TE graph offload edges, placed like the split wrapper's.
+
+    The group saves activations that are freed after its forward (tanh/sigmoid outputs), so
+    their pool blocks are reused by later graphs and a copy that reads them late, or a consumer
+    that reads a reload early, changes the results.
+    """
+
+    def __init__(self, offload):
+        super().__init__()
+        generator = torch.Generator(device="cuda").manual_seed(11)
+        scale = TOY_HIDDEN**-0.5
+        self.w1 = torch.nn.Parameter(
+            torch.randn(TOY_HIDDEN, TOY_HIDDEN, device="cuda", generator=generator) * scale
+        )
+        self.w2 = torch.nn.Parameter(
+            torch.randn(TOY_HIDDEN, TOY_HIDDEN, device="cuda", generator=generator) * scale
+        )
+        self.offload = offload
+
+    def forward(self, hidden_states):
+        from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+        # Edges in TE warmup and capture only, as HyperConnectionHybridLayer._te_cuda_graph_capture.
+        edges = self.offload and is_graph_capturing()
+        interface = TECudaGraphOffloadingInterface.get_instance() if edges else None
+        capture_unit = None
+        if edges:
+            hidden_states = interface.backward_record(hidden_states)
+            capture_unit = interface.forward_capture_begin()
+        region = off_interface(self.offload, hidden_states, "core_attn")
+        with region as region_input:
+            first = torch.tanh(region_input @ self.w1)
+            second = torch.sigmoid(first @ self.w2)
+            output = second * first
+        output = region.group_offload(output, forced_released_tensors=[])
+        if edges:
+            output = interface.backward_start_record(output, capture_unit)
+            interface.forward_record()
+        return output
+
+
+def _toy_data(num_microbatches):
+    generator = torch.Generator(device="cuda").manual_seed(5)
+    num_iters = TOY_EAGER_ITERS + TOY_GRAPH_ITERS
+
+    def make():
+        return [
+            [
+                torch.randn(TOY_SEQ, TOY_HIDDEN, device="cuda", generator=generator)
+                for _ in range(num_microbatches)
+            ]
+            for _ in range(num_iters)
+        ]
+
+    return make(), make()
+
+
+def _run_toy(offload, num_microbatches, inputs, grads):
+    """Eager iterations (warmup + one steady), TE capture with order F..F, B..B, then replays.
+
+    Returns per-iteration outputs and gradients, and capture-time counters.
+    """
+    # Spies are undone after each run, so a later run does not wrap (or count into) them.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        return _run_toy_with_spies(offload, num_microbatches, inputs, grads, monkeypatch)
+
+
+def _run_toy_with_spies(offload, num_microbatches, inputs, grads, monkeypatch):
+    import transformer_engine.pytorch as te
+
+    from megatron.core.transformer.cuda_graphs import _set_capture_end, _set_capture_start
+
+    events = {"captured_d2h": 0, "precise_tags": 0, "backward_d2h_joins": 0}
+    capturing = [False]
+
+    def count_d2h(num_bytes):
+        if capturing[0] and torch.cuda.is_current_stream_capturing():
+            events["captured_d2h"] += num_bytes
+
+    _slow_down_copies(monkeypatch, count_d2h)
+
+    original_flush = PipelineOffloadManager._flush_deferred_offloads
+    original_join = PipelineOffloadManager.join_backward_d2h
+
+    def counting_flush(self, entries, *, join_h2d):
+        original_flush(self, entries, join_h2d=join_h2d)
+        events["precise_tags"] += sum(
+            entry.group._offload_graph_task_id is not None for entry in entries
+        )
+
+    def counting_join(self, stream, event=None):
+        joined = original_join(self, stream, event)
+        events["backward_d2h_joins"] += int(joined)
+        return joined
+
+    monkeypatch.setattr(PipelineOffloadManager, "_flush_deferred_offloads", counting_flush)
+    monkeypatch.setattr(PipelineOffloadManager, "join_backward_d2h", counting_join)
+
+    layer = _ToyOffloadLayer(offload)
+    original_stream = torch.cuda.current_stream()
+    side_stream = torch.cuda.Stream()
+    side_stream.wait_stream(original_stream)
+    torch.cuda.set_stream(side_stream)
+    results = []
+    graphed = None
+
+    def iteration(index):
+        if offload:
+            off_interface.reset()
+        layer.w1.grad = layer.w2.grad = None
+        args = [x.detach().clone().requires_grad_() for x in inputs[index]]
+        outputs = []
+        for microbatch, arg in enumerate(args):
+            if graphed is None:
+                if offload:
+                    # Creates the chunk handler in the warmup iteration; a no-op afterwards.
+                    off_interface.init_chunk_handler(
+                        pp_rank=0,
+                        vp_size=None,
+                        vp_stage=None,
+                        min_offloaded_tensor_size=1,
+                        delta_offload_bytes_across_pp_ranks=0,
+                        activation_offload_fraction=1.0,
+                    )
+                outputs.append(layer(arg))
+            else:
+                kwargs = {}
+                if offload:
+                    interface = TECudaGraphOffloadingInterface.get_instance()
+                    kwargs = dict(
+                        cuda_graph_stream=interface.cuda_graph_stream(),
+                        cuda_graph_event=interface.cuda_graph_event(),
+                    )
+                outputs.append(graphed[microbatch](arg, **kwargs))
+        for output, grad in zip(outputs, grads[index]):
+            output.backward(grad)
+        # No synchronize: the clones are stream-ordered; a sync would hide a race.
+        results.append(
+            dict(
+                outputs=[output.detach().clone() for output in outputs],
+                input_grads=[arg.grad.detach().clone() for arg in args],
+                param_grads={
+                    "w1": layer.w1.grad.detach().clone(),
+                    "w2": layer.w2.grad.detach().clone(),
+                },
+            )
+        )
+        with torch.no_grad():
+            layer.w1.sub_(LR * layer.w1.grad)
+            layer.w2.sub_(LR * layer.w2.grad)
+
+    try:
+        for index in range(TOY_EAGER_ITERS):
+            iteration(index)
+        if offload:
+            off_interface.reset()
+        kwargs = {}
+        if offload:
+            kwargs = dict(
+                pre_warmup_hook=off_interface.disable_offload,
+                post_warmup_hook=off_interface.enable_offload,
+            )
+        sample_args = tuple(
+            (torch.randn(TOY_SEQ, TOY_HIDDEN, device="cuda", requires_grad=True),)
+            for _ in range(num_microbatches)
+        )
+        order = [1] * num_microbatches + [-1] * num_microbatches
+        torch.cuda.synchronize()
+        _set_capture_start()
+        capturing[0] = True
+        try:
+            graphed = te.make_graphed_callables(
+                (layer,),
+                sample_args,
+                num_warmup_iters=1,
+                allow_unused_input=True,
+                _order=order,
+                **kwargs,
+            )
+        finally:
+            capturing[0] = False
+            _set_capture_end()
+        if offload:
+            off_interface.reset()
+        torch.cuda.synchronize()
+        assert len(graphed) == num_microbatches
+        for index in range(TOY_EAGER_ITERS, TOY_EAGER_ITERS + TOY_GRAPH_ITERS):
+            iteration(index)
+        torch.cuda.synchronize()
+    finally:
+        original_stream.wait_stream(side_stream)
+        torch.cuda.set_stream(original_stream)
+    return results, events
+
+
+def _compare_toy(got_results, want_results):
+    mismatches = []
+    for step, (got, want) in enumerate(zip(got_results, want_results)):
+        phase = "eager" if step < TOY_EAGER_ITERS else "graph"
+        pairs = [
+            (f"output[{mb}]", g, w)
+            for mb, (g, w) in enumerate(zip(got["outputs"], want["outputs"]))
+        ]
+        pairs += [
+            (f"input_grad[{mb}]", g, w)
+            for mb, (g, w) in enumerate(zip(got["input_grads"], want["input_grads"]))
+        ]
+        pairs += [
+            (name, got["param_grads"][name], want["param_grads"][name]) for name in ("w1", "w2")
+        ]
+        for name, g, w in pairs:
+            if not torch.equal(g, w):
+                diff = (g.float() - w.float()).abs().max().item()
+                mismatches.append(f"step {step} ({phase}) {name}: max diff {diff}")
+    return mismatches
+
+
+TOY_CASES = [
+    pytest.param({}, id="dsv4"),
+    pytest.param({"DSV4_OFFLOAD_PRECISE_RELOAD": "1"}, id="precise-reload"),
+    pytest.param({"DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH": "1"}, id="cross-chunk-prefetch"),
+    pytest.param({"DSV4_OFFLOAD_SEPARATE_STREAMS": "1"}, id="separate-streams"),
+    pytest.param({flag: "1" for flag in OFFLOAD_ORDERING_FLAGS}, id="all-ordering-flags"),
+]
+
+
+@_apply(requires_gpu_te)
+@pytest.mark.parametrize("num_microbatches", [2, 3])
+@pytest.mark.parametrize("flags", TOY_CASES)
+def test_toy_multi_microbatch_offload_is_bitwise(monkeypatch, flags, num_microbatches):
+    """Offloaded TE graphs captured in F..F, B..B order match the same graphs without offload.
+
+    With DEFER, the last forward graph's copies stay pending until the first backward graph,
+    which (owning another chunk) issues them: with DSV4_OFFLOAD_PRECISE_RELOAD that is the
+    tagged, H2D-unordered flush joined at the backward tail. The first backward chunk's chunk
+    keeps its group on GPU (offload margin), and its graph reloads the next chunk's group:
+    with DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH at its start (with two microbatches the same group it
+    just copied out, a D2H-then-H2D round trip in one graph), otherwise at the end through the
+    marker pre-reload. Copies are slowed down and steps unsynchronized, so a missing wait shows.
+    """
+    env = {**DSV4_OFFLOAD_ENV, **flags}
+    _setup(monkeypatch, env)
+    # The toy captures one graph slot per microbatch and replays each once per iteration in
+    # capture order, which DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH requires (TECudaGraphHelper sets
+    # this for real models).
+    monkeypatch.setattr(PipelineOffloadManager, "_graph_schedule_replays_capture_order", True)
+    monkeypatch.setattr(PipelineOffloadManager, "_graph_schedule_num_microbatches", None)
+    inputs, grads = _toy_data(num_microbatches)
+    try:
+        base_results, base_events = _run_toy(False, num_microbatches, inputs, grads)
+        torch.cuda.empty_cache()
+        off_interface.reset_instance()
+        off_results, off_events = _run_toy(True, num_microbatches, inputs, grads)
+        manager = PipelineOffloadManager.get_instance()
+        interface = TECudaGraphOffloadingInterface.get_instance()
+
+        assert base_events["captured_d2h"] == 0, base_events
+        assert off_events["captured_d2h"] > 0, off_events
+        precise = flags.get("DSV4_OFFLOAD_PRECISE_RELOAD") == "1"
+        cross_chunk = flags.get("DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH") == "1"
+        # A backward graph issued another chunk's deferred copies (tagged only when precise).
+        assert (off_events["precise_tags"] > 0) == precise, off_events
+        # Its tail covered them with the backward D2H event under either switch.
+        assert (off_events["backward_d2h_joins"] > 0) == (precise or cross_chunk), off_events
+        assert interface._offload_graph_backward_d2h_recorded == (precise or cross_chunk)
+        assert manager._cross_chunk_prefetch_baked == cross_chunk
+
+        mismatches = _compare_toy(off_results, base_results)
+        assert not mismatches, "\n".join(mismatches)
+    finally:
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()

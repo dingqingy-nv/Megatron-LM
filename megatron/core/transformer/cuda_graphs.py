@@ -3488,6 +3488,7 @@ class TECudaGraphHelper:
                 parallel_state.get_pipeline_model_parallel_world_size()
             )
 
+        dynamic_slots = False
         # If PP is not enabled, we only need to capture one microbatch.
         if self.pp_group.size() == 1 and not self.config.overlap_moe_expert_parallel_comm:
             assert (
@@ -3495,6 +3496,7 @@ class TECudaGraphHelper:
             ), "If PP is not enabled, there should be only one model chunk."
             self.num_microbatches = 1
         elif self._should_use_dynamic_microbatch_slots():
+            dynamic_slots = True
             probe_num_microbatches = self._get_probe_num_microbatches_for_dynamic_slots()
             from megatron.core.pipeline_parallel.schedules import (
                 get_pp_rank_microbatches as _probe_get_pp,
@@ -3616,6 +3618,20 @@ class TECudaGraphHelper:
                 level=logging.DEBUG,
                 msg=f'Rank {torch.distributed.get_rank()}: '
                 f'ORDER after overlap_moe_expert_parallel_comm {order}',
+            )
+        if self.config.fine_grained_activation_offloading:
+            from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+                PipelineOffloadManager,
+            )
+
+            # DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH pairs graphs of consecutive backward chunks; that
+            # holds only when each slot replays once per iteration in this capture order (one
+            # slot per runtime microbatch, fixed count). Modulo slot reuse or dynamic slots
+            # disable it.
+            runtime_num_microbatches = get_num_microbatches()
+            PipelineOffloadManager.set_graph_schedule_info(
+                not dynamic_slots and self.num_microbatches == runtime_num_microbatches,
+                runtime_num_microbatches,
             )
 
         # Generate sample arguments and keyword arguments for capturing.

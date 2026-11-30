@@ -88,6 +88,12 @@ class TECudaGraphOffloadingInterface:
         # without an offload boundary wait on it (order_after_offload_graphs).
         self._forward_d2h_join_event = torch.cuda.Event(external=True)
         self._offload_graph_forward_recorded = False
+        # DSV4_OFFLOAD_PRECISE_RELOAD / DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: recorded on the D2H
+        # stream at the tail of a backward graph that issued deferred D2H copies (after
+        # _cuda_graph_event, which can then precede them). Also awaited by
+        # order_after_offload_graphs.
+        self._backward_d2h_join_event = torch.cuda.Event(external=True)
+        self._offload_graph_backward_d2h_recorded = False
 
     def cuda_graph_stream(self):
         """Get the CUDA graph stream."""
@@ -134,8 +140,12 @@ class TECudaGraphOffloadingInterface:
         moe_router prefix after a split attention graph) could overwrite a D2H source while
         the copy is still reading it. Offload-bearing graphs replay serially on
         ``cuda_graph_stream``, so waiting on the most recent forward join covers all of them.
-        Backward reload buffers are not covered: they stay live until consumed (the reloads a
-        backward graph needs complete before its compute; reload-ahead buffers outlive it).
+        Deferred D2H copies issued by a backward graph (DSV4_ATTN_OFFLOAD_DEFER) are covered by
+        the backward D2H event when DSV4_OFFLOAD_PRECISE_RELOAD or
+        DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH is on (``join_backward_d2h``): those switches let the
+        backward graph release the caller before such copies end. Backward reload buffers are
+        not covered: they stay live until consumed (the reloads a backward graph needs complete
+        before its compute; reload-ahead buffers outlive it).
         No-op before any offload-bearing graph exists, and never inside a capture.
         """
         if not self._offload_graph_forward_recorded or torch.cuda.is_current_stream_capturing():
@@ -143,6 +153,14 @@ class TECudaGraphOffloadingInterface:
         current_stream = torch.cuda.current_stream()
         if current_stream != self._cuda_graph_stream:
             current_stream.wait_event(self._forward_d2h_join_event)
+            if getattr(self, "_offload_graph_backward_d2h_recorded", False):
+                current_stream.wait_event(self._backward_d2h_join_event)
+
+    def join_backward_d2h(self, stream) -> None:
+        """Backward-graph tail: cover this capture's deferred D2H copies with the backward D2H
+        event and join the D2H stream (no-op unless the manager has such copies pending)."""
+        if self._manager.join_backward_d2h(stream, self._backward_d2h_join_event):
+            self._offload_graph_backward_d2h_recorded = True
 
     @staticmethod
     def backward_record(tensor) -> torch.Tensor:
@@ -226,10 +244,11 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
             # main-stream work while still belonging to the captured graph.
             current_stream.record_event(off_interface.cuda_graph_event())
             current_stream.wait_stream(mgr.h2d_stream)
-            # DSV4_OFFLOAD_PRECISE_RELOAD: deferred D2H copies this capture issued are joined
-            # here instead of through the H2D stream (a no-op otherwise).
+            # DSV4_OFFLOAD_PRECISE_RELOAD / DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: deferred D2H
+            # copies this capture issued are covered by the backward D2H event (awaited by
+            # boundary-less graph replays) and joined here (a no-op otherwise).
             if getattr(mgr, "backward_d2h_join_pending", False):
-                mgr.join_backward_d2h(current_stream)
+                off_interface.join_backward_d2h(current_stream)
 
         # TE warms up and captures every callable with a separate autograd.backward(),
         # so this callback runs before that callable's backward capture context closes.

@@ -243,8 +243,10 @@ def _offload_precise_reload_enabled() -> bool:
     A backward capture that issues deferred D2H copies (DSV4_ATTN_OFFLOAD_DEFER) then no longer
     makes its whole H2D stream wait for them: a reload in that capture waits only for the D2H
     event of the group it reloads, when that group's copy was issued in the same capture, and
-    the capture joins the D2H stream at its tail instead. The capture's own reloads are issued
-    before the other chunks' deferred copies.
+    the capture joins the D2H stream at its tail instead. The deferred copies are still issued
+    before the capture's own reloads (a reload returns its pinned host buffer to the pool, and a
+    copy issued after it in the same capture could be handed that buffer while the reload still
+    reads it).
     """
     return os.environ.get("DSV4_OFFLOAD_PRECISE_RELOAD", "0") == "1"
 
@@ -254,7 +256,9 @@ def _offload_cross_chunk_prefetch_enabled() -> bool:
 
     With DSV4_ATTN_RELOAD_AHEAD >= 1, the backward graph of a chunk's first captured unit (the
     chunk's last attention backward graph) also reloads the last captured unit of the next
-    backward chunk, which that chunk's first attention backward graph consumes.
+    backward chunk, which that chunk's first attention backward graph consumes. Only used when
+    every graph slot replays exactly once per iteration in capture order
+    (``PipelineOffloadManager.set_graph_schedule_info``); otherwise it falls back to off.
     """
     return os.environ.get("DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH", "0") == "1"
 
@@ -764,6 +768,26 @@ class PipelineOffloadManager:
     """
 
     OFFLOAD_MGR = None
+    # Set by the TE graph capture helper (class level: survives reset_instance). True when every
+    # captured graph slot replays exactly once per iteration, in capture order, i.e. one slot per
+    # microbatch; None (unknown) or False disables DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH. The
+    # microbatch count the capture assumed (None: not checked at runtime).
+    _graph_schedule_replays_capture_order = None
+    _graph_schedule_num_microbatches = None
+
+    @classmethod
+    def set_graph_schedule_info(
+        cls, replays_capture_order: bool, num_microbatches: Optional[int] = None
+    ) -> None:
+        """Record whether captured graphs replay once per iteration in capture order.
+
+        DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH bakes a dependency between two different
+        (chunk, microbatch) graphs into the capture: a graph reloads into a buffer that the next
+        backward chunk's first graph reads. That holds only if every replay of the first graph
+        is followed by the same second graph as at capture time.
+        """
+        cls._graph_schedule_replays_capture_order = bool(replays_capture_order)
+        cls._graph_schedule_num_microbatches = num_microbatches
 
     @classmethod
     def get_instance(cls):
@@ -846,9 +870,14 @@ class PipelineOffloadManager:
         if _offload_separate_streams_enabled():
             self._graph_d2h_stream = torch.cuda.Stream()
             self._graph_h2d_stream = torch.cuda.Stream()
-        # DSV4_OFFLOAD_PRECISE_RELOAD: the backward capture underway issued deferred D2H copies
-        # that its tail (TECudaGraphBackwardReloadSyncFunction) must join.
+        # DSV4_OFFLOAD_PRECISE_RELOAD / DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: the backward capture
+        # underway issued deferred D2H copies; its tail (TECudaGraphBackwardReloadSyncFunction)
+        # records the backward D2H event over them and joins the D2H stream.
         self._backward_d2h_join_pending = False
+        # DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: warned that the graph schedule does not allow it;
+        # a capture baked a cross-chunk prefetch (checked against the microbatch count).
+        self._cross_chunk_prefetch_warned = False
+        self._cross_chunk_prefetch_baked = False
         self.reset()
 
         # Keep the hook context object around so each offload scope can enter/exit
@@ -873,21 +902,31 @@ class PipelineOffloadManager:
 
     @property
     def backward_d2h_join_pending(self) -> bool:
-        """DSV4_OFFLOAD_PRECISE_RELOAD: this backward capture must join the D2H stream."""
+        """This backward capture issued deferred D2H copies its tail must cover and join.
+
+        Set only with DSV4_OFFLOAD_PRECISE_RELOAD or DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH.
+        """
         return getattr(self, "_backward_d2h_join_pending", False)
 
-    def join_backward_d2h(self, stream) -> None:
-        """Join the D2H copies issued by this backward capture at its tail (precise reload).
+    def join_backward_d2h(self, stream, event=None) -> bool:
+        """Cover and join the D2H copies issued by this backward capture at its tail.
 
         Called by the backward-graph tail after the graph event and the H2D join, so the
         caller is released before the copies end while the graph itself still ends after them
-        (the next graph on the in-order graph stream, and any reuse of the copied sources'
-        memory, follows the copies, as with the H2D-mediated join it replaces).
+        (the next graph on the in-order graph stream follows the copies). ``event`` (external)
+        is recorded on the D2H stream first: a graph that replays on the caller stream, and may
+        reuse the copied sources' pool memory, waits on it
+        (``TECudaGraphOffloadingInterface.order_after_offload_graphs``). Returns whether
+        anything was joined.
         """
         if not self.backward_d2h_join_pending:
-            return
+            return False
         self._backward_d2h_join_pending = False
-        stream.wait_stream(self.d2h_stream)
+        d2h_stream = self.d2h_stream
+        if event is not None:
+            d2h_stream.record_event(event)
+        stream.wait_stream(d2h_stream)
+        return True
 
     @property
     def cpu_tensor_pool(self):
@@ -925,6 +964,8 @@ class PipelineOffloadManager:
         self._unit_chunks = {}
         self._reload_ahead_graph_task_id = None
         self._backward_d2h_join_pending = False
+        if getattr(self, "_cross_chunk_prefetch_baked", False):
+            self._check_cross_chunk_prefetch_schedule()
         self._inside_context = False
         self._cur_forward_chunk = None
         self._cur_backward_chunk = None
@@ -1149,13 +1190,16 @@ class PipelineOffloadManager:
         keeping every captured forward autograd graph (and its ctx tensors) alive.
         """
         self.d2h_stream.wait_stream(torch.cuda.current_stream())
-        # DSV4_OFFLOAD_PRECISE_RELOAD: in a backward capture, tag each group with the capture
-        # that copies it, so a reload in the same capture waits for that group's copy only.
-        precise_task_id = None
-        if join_h2d and self._precise_reload:
+        # DSV4_OFFLOAD_PRECISE_RELOAD / DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: a backward capture's
+        # tail covers these copies with the backward D2H event and joins the D2H stream. With
+        # precise reload, each group is also tagged with the capture that copies it, so a reload
+        # in the same capture waits for that group's copy only.
+        backward_task_id = None
+        if join_h2d and (self._precise_reload or self._cross_chunk_prefetch):
             graph_task_id = _capturing_graph_task_id()
             if _in_backward_capture(graph_task_id):
-                precise_task_id = graph_task_id
+                backward_task_id = graph_task_id
+        precise_task_id = backward_task_id if self._precise_reload else None
         # Every copy first, then every release: a release must not free a storage that a
         # later entry's copy still reads.
         copies = []
@@ -1176,12 +1220,14 @@ class PipelineOffloadManager:
                 entry.chunk.record_offload_debug_stats(
                     entry.group, stats, entry.released_bytes + released, deferred=True
                 )
-        if precise_task_id is not None:
-            # The backward tail joins the D2H stream (join_backward_d2h); reloads of these
-            # groups in this capture wait on their own D2H events (bulk_reload_group).
+        if backward_task_id is not None:
+            # The backward tail records the backward D2H event and joins the D2H stream
+            # (join_backward_d2h).
             self._backward_d2h_join_pending = True
-        elif join_h2d:
+        if join_h2d and precise_task_id is None:
             self.h2d_stream.wait_stream(self.d2h_stream)
+        # Otherwise (precise reload) reloads of these groups in this capture wait on their own
+        # D2H events (ChunkOffloadHandler._order_captured_reload_after_offload).
 
     def _cancel_deferred_offloads(self, entries, reason: str) -> None:
         """Keep the groups of deferred copies on GPU; they are reloaded as resident slots."""
@@ -1233,25 +1279,14 @@ class PipelineOffloadManager:
         if not _in_backward_capture(graph_task_id):
             return
         chunk = self._unit_chunks.get(capture_unit)
-        held = []
-        if self._precise_reload and self._deferred_offloads:
-            # DSV4_OFFLOAD_PRECISE_RELOAD: cancel this chunk's deferred copies now (its backward
-            # consumes them next), but issue the other chunks' copies only after this graph's
-            # own reloads are enqueued, so those reloads never queue behind them. Holding them
-            # back is safe: the reloads below are this chunk's groups only.
-            own = [entry for entry in self._deferred_offloads if entry.chunk is chunk]
-            held = [entry for entry in self._deferred_offloads if entry.chunk is not chunk]
-            self._deferred_offloads = []
-            self._cancel_deferred_offloads(own, "backward")
-        else:
-            self.resolve_deferred_offloads(chunk)
+        # Deferred copies first, with or without DSV4_OFFLOAD_PRECISE_RELOAD: each reload below
+        # returns its pinned host buffer to the pool without a stream fence, so a copy issued
+        # after it in this capture could be handed that buffer while the reload still reads it.
+        # (Precise reload only drops the H2D stream's wait on these copies.)
+        self.resolve_deferred_offloads(chunk)
         if self._reload_ahead > 0 and chunk is not None:
             self._reload_ahead_graph_task_id = graph_task_id
             chunk.reload_ahead(capture_unit, self._reload_ahead)
-        if held:
-            # Nothing was deferred meanwhile (no forward capture is open in a backward one).
-            self._deferred_offloads = held + self._deferred_offloads
-            self.resolve_deferred_offloads(chunk)
         if self._cross_chunk_prefetch and self._reload_ahead > 0 and chunk is not None:
             self._prefetch_next_backward_chunk(chunk, capture_unit)
 
@@ -1277,9 +1312,25 @@ class PipelineOffloadManager:
         below the prefetched unit (its slots are consumed from the top as usual). Skipped when
         the next chunk has not run (captured) its forward in this pass, or its top slot is not
         a captured slot of its last unit.
+
+        Assumption: unlike reload-ahead within one chunk (same microbatch slot), this bakes a
+        dependency between graphs of two different (chunk, microbatch) slots: the next chunk's
+        graph reads the reload buffers without an event wait. It is correct only if every
+        replay of this graph is followed by the same next graph as at capture time, i.e. each
+        graph slot replays exactly once per iteration in capture order (one slot per
+        microbatch). Without that (``set_graph_schedule_info``) this falls back to off.
         """
         units = chunk._capture_units
         if not units or units[0] != capture_unit:
+            return
+        if not type(self)._graph_schedule_replays_capture_order:
+            if not self._cross_chunk_prefetch_warned:
+                self._cross_chunk_prefetch_warned = True
+                logger.warning(
+                    "DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH=1 needs every TE graph slot to replay "
+                    "exactly once per iteration in capture order (one slot per microbatch); "
+                    "this capture does not guarantee it, so cross-chunk prefetch is off."
+                )
             return
         next_chunk = self._next_backward_chunk(chunk)
         if next_chunk is None or next_chunk is chunk or not next_chunk._capture_units:
@@ -1291,7 +1342,31 @@ class PipelineOffloadManager:
         if self._graph_capture_unit is not None:
             return
         next_chunk._cross_chunk_prefetched = True
+        self._cross_chunk_prefetch_baked = True
         next_chunk.reload_ahead(last_unit, 0)
+
+    def _check_cross_chunk_prefetch_schedule(self) -> None:
+        """Fail if the microbatch count changed after a capture baked a cross-chunk prefetch.
+
+        The captured cross-chunk dependencies pair graph slots by the capture's schedule; with
+        another microbatch count the replay order differs and a graph could read a reload
+        buffer its predecessor never filled.
+        """
+        expected = type(self)._graph_schedule_num_microbatches
+        if expected is None:
+            return
+        try:
+            from megatron.core.num_microbatches_calculator import get_num_microbatches
+
+            current = get_num_microbatches()
+        except Exception:  # pylint: disable=broad-except
+            return
+        if current != expected:
+            raise RuntimeError(
+                "DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: the CUDA graphs were captured for "
+                f"{expected} microbatches but this iteration runs {current}; recapture the "
+                "graphs or disable cross-chunk prefetch."
+            )
 
     def reload_ahead_owns_current_backward(self) -> bool:
         """Whether this backward capture's reloads were issued by the reload-ahead boundary."""
@@ -1931,9 +2006,12 @@ class ChunkOffloadHandler:
             # group in the warmup iteration, before the offload margin keeps it on GPU). The
             # copy reads the host backup on the current stream, so it must wait for the group's
             # D2H copy; otherwise it can read a partly written backup. Under capture the stream
-            # is already ordered behind the D2H stream (on_group_start_backward).
-            if not is_graph_capturing() or self._offload_copied_in_this_capture(group):
+            # is already ordered behind the D2H stream (on_group_start_backward), except for a
+            # copy DSV4_OFFLOAD_PRECISE_RELOAD issued in this capture.
+            if not is_graph_capturing():
                 group.wait_offload_event(torch.cuda.current_stream())
+            else:
+                self._order_captured_reload_after_offload(group, torch.cuda.current_stream())
             tensor = self.reload(tensor)
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
@@ -2294,10 +2372,10 @@ class ChunkOffloadHandler:
             # The offload event is recorded outside the graph; under capture the H2D stream is
             # already ordered behind the capturing stream (on_group_start_backward).
             group_to_reload.wait_offload_event(self.h2d_stream)
-        elif self._offload_copied_in_this_capture(group_to_reload):
-            # DSV4_OFFLOAD_PRECISE_RELOAD: this capture issued the group's deferred copy and no
-            # longer orders the whole H2D stream after the D2H stream; wait for this group only.
-            group_to_reload.wait_offload_event(self.h2d_stream)
+        else:
+            # DSV4_OFFLOAD_PRECISE_RELOAD: a capture that issued the group's deferred copy no
+            # longer orders the whole H2D stream after the D2H stream (no-op otherwise).
+            self._order_captured_reload_after_offload(group_to_reload, self.h2d_stream)
         with torch.cuda.stream(self.h2d_stream):
             for backup, gpu_buffer in shared_buffers.values():
                 self._reload_shared_backup(backup, gpu_buffer, stream=self.h2d_stream)
@@ -2324,6 +2402,25 @@ class ChunkOffloadHandler:
         """
         task_id = getattr(group, "_offload_graph_task_id", None)
         return task_id is not None and task_id == _capturing_graph_task_id()
+
+    def _order_captured_reload_after_offload(self, group, stream) -> None:
+        """Order a captured reload of ``group`` on ``stream`` after its precise-reload D2H copy.
+
+        DSV4_OFFLOAD_PRECISE_RELOAD tags a group with the backward GraphTask whose capture
+        issued its deferred copy. A reload in that GraphTask waits on the group's D2H event,
+        recorded in the same capture. A reload in another GraphTask while a capture still has
+        an unjoined precise copy (e.g. a reentrant checkpoint backward inside the graphed
+        callable) cannot tell whether that copy is this group's, so it waits for the whole D2H
+        stream, as without precise reload. An untagged group, or a copy whose capture already
+        joined its D2H stream at its tail, needs nothing here.
+        """
+        task_id = getattr(group, "_offload_graph_task_id", None)
+        if task_id is None:
+            return
+        if task_id == _capturing_graph_task_id():
+            group.wait_offload_event(stream)
+        elif PipelineOffloadManager.get_instance().backward_d2h_join_pending:
+            stream.wait_stream(self.d2h_stream)
 
     def _group_has_offloaded_tensor(self, group):
         """Return True if the group has tensors currently offloaded to CPU."""
@@ -2535,7 +2632,9 @@ class ChunkOffloadHandler:
                 and next_backward_chunk._offloaded_group_index
                 == next_backward_chunk._max_group_size
                 # DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH already reloaded its last captured unit;
-                # another pre-reload would take the slot after it.
+                # another pre-reload would take the slot after it. The flag is set only by the
+                # capture pass (chunk reset clears it; replay runs no capture hooks), so in
+                # replay iterations this pre-reload behaves as without the switch.
                 and not getattr(next_backward_chunk, "_cross_chunk_prefetched", False)
             ):
                 next_backward_chunk.pre_reload_last_layer()
