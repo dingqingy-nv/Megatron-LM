@@ -18,6 +18,11 @@ from torch.distributed import ProcessGroup
 from megatron.core.activations import situlu
 from megatron.core.transformer.moe.megakernel.backend import MegakernelBackend
 from megatron.core.transformer.moe.megakernel.factory import split_megakernel_backend_config
+from megatron.core.transformer.moe.megakernel.mok.package import (
+    cutemok_api,
+    mok_modules,
+    resolve_mok_backend,
+)
 from megatron.core.transformer.moe.megakernel.mok.route_adapter import routing_map_to_mok_inputs
 from megatron.core.transformer.moe.megakernel.mok.runtime import _MoKAutograd
 from megatron.core.transformer.moe.megakernel.mok.weights import (
@@ -35,8 +40,18 @@ if TYPE_CHECKING:
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 
+def _address_table(tensors) -> torch.Tensor:
+    """CuTe MoK's main-grad storage table: per-expert base addresses, int64 [E_local] on device."""
+    return torch.tensor(
+        [t.data_ptr() for t in tensors], dtype=torch.int64, device=tensors[0].device
+    )
+
+
 class MoKMegakernel(MegakernelBackend):
     """Execute MOK using trainable parameters owned by native MCore modules."""
+
+    # Set per instance for chunk-wise CUDA graphs (see quantized_routed_weights).
+    _refresh_scales_in_every_capture = False
 
     def __init__(
         self,
@@ -47,16 +62,26 @@ class MoKMegakernel(MegakernelBackend):
         num_local_experts: int,
     ) -> None:
         super().__init__()
+        # "cutemok": cuDNN frontend's CuTe MoK, an optimized version of MOK, called through its
+        # public API: https://github.com/NVIDIA/cudnn-frontend/pull/2767
+        # "mok" (deprecated; runs as "cutemok" when available): our MCore-integration version of
+        # MOK: https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
+        backend = getattr(config, "moe_megakernel_backend", None)
+        self._use_cutemok = resolve_mok_backend(backend) == "cutemok"
         try:
-            # This adapter targets our MCore-integration version of MOK rather than the
-            # upstream package API:
-            # https://github.com/QiZhangNV/mixture-of-kittens/tree/qizhang/mcore-integration
-            from mok.functional import MoKConfig
+            if self._use_cutemok:
+                MoKConfig = cutemok_api().CuteMoKConfig
+            else:
+                MoKConfig = mok_modules()[0].MoKConfig
         except ImportError as exc:
             raise ImportError(
-                "moe_megakernel_backend='mok' requires the MCore integration fork of "
-                "mixture-of-kittens; see the MOK installation instructions in "
-                "megatron/core/transformer/moe/README.md"
+                "moe_megakernel_backend='cutemok' requires cuDNN frontend with CuTe MoK "
+                "(cudnn.moe_ep.cutemok, NVIDIA/cudnn-frontend#2767); see the CuTe MoK "
+                "installation instructions in megatron/core/transformer/moe/README.md"
+                if self._use_cutemok
+                else "moe_megakernel_backend='mok' requires cuDNN frontend with CuTe MoK or the "
+                "MCore integration fork of mixture-of-kittens; see the MOK installation "
+                "instructions in megatron/core/transformer/moe/README.md"
             ) from exc
 
         if not config.gradient_accumulation_fusion:
@@ -153,9 +178,18 @@ class MoKMegakernel(MegakernelBackend):
         self.is_first_microbatch = True
         # Cached MOK-consumable views, not weight copies: payloads alias MCore/TE
         # storage. BF16 weights update in place; MXFP8 converted scales refresh
-        # once per optimizer iteration while retaining graph-captured addresses.
+        # once per optimizer iteration (and inside every captured chunk-wise block, see
+        # quantized_routed_weights) while retaining graph-captured addresses.
+        self._refresh_scales_in_every_capture = (
+            getattr(config, "cuda_graph_impl", "none") == "chunk_wise"
+        )
         self._routed_weight_view_cache = None
         self._split_main_grad_descriptor_cache = None
+
+    @property
+    def cutemok(self):
+        """cuDNN frontend's CuTe MoK module for the "cutemok" backend, else None ("mok")."""
+        return cutemok_api() if getattr(self, "_use_cutemok", False) else None
 
     @property
     def routed_fc1_parameters(self) -> tuple[nn.Parameter, ...]:
@@ -194,8 +228,11 @@ class MoKMegakernel(MegakernelBackend):
         if self.native_single_grouped_weights:
             return main_grads, None
 
-        from mok import ops
-
+        make_table = (
+            _address_table
+            if self.cutemok is not None
+            else mok_modules()[1].make_routed_d_weight_storage_table
+        )
         fingerprint = tuple(
             (grad.data_ptr(), grad.dtype, tuple(grad.shape))
             for grad in fc1_main_grads + fc2_main_grads
@@ -204,8 +241,8 @@ class MoKMegakernel(MegakernelBackend):
             self._split_main_grad_descriptor_cache is None
             or self._split_main_grad_descriptor_cache[0] != fingerprint
         ):
-            fc1_table = ops.make_routed_d_weight_storage_table(list(fc1_main_grads))
-            fc2_table = ops.make_routed_d_weight_storage_table(list(fc2_main_grads))
+            fc1_table = make_table(list(fc1_main_grads))
+            fc2_table = make_table(list(fc2_main_grads))
             self._split_main_grad_descriptor_cache = (fingerprint, (fc1_table, fc2_table))
         return main_grads, self._split_main_grad_descriptor_cache[1]
 
@@ -271,9 +308,26 @@ class MoKMegakernel(MegakernelBackend):
         the MOK payload views reference TE storage, not that temporary buffer.
         Scale conversion still needs to run after each optimizer update, in place
         so descriptors keep their addresses. It does not requantize the weights.
+
+        A ``cuda_graph_impl='chunk_wise'`` block graph is captured per microbatch slot,
+        after eager warm-up calls consumed the host flag, and a replay never re-enters
+        this Python code, so the flag cannot drive the refresh there. Instead the scale
+        re-swizzle is recorded into every captured block. It is a device-side ``copy_``
+        from TE's live ``scale_inv`` storage into the cached MOK scale buffers (same
+        addresses the megakernel descriptors reference), so each replay re-reads the
+        scales the last optimizer update produced. Eager execution and full-iteration
+        graphs (which record the whole iteration, first microbatch included) keep the
+        once-per-iteration ``is_first_microbatch`` schedule.
         """
         needs_weight_view_update = self._routed_weight_view_cache is None or (
-            self.use_mxfp8_weights and self.is_first_microbatch
+            self.use_mxfp8_weights
+            and (
+                self.is_first_microbatch
+                or (
+                    self._refresh_scales_in_every_capture
+                    and torch.cuda.is_current_stream_capturing()
+                )
+            )
         )
         if needs_weight_view_update:
             cached_fc1, cached_fc2 = (
@@ -309,12 +363,15 @@ class MoKMegakernel(MegakernelBackend):
                 use_mxfp8=self.use_mxfp8_weights,
                 cached_view=cached_view,
             )
+        # The mok package's call is unchanged; CuTe MoK builds its CuteMoKSplitWeight instead.
+        api_kwargs = {} if self.cutemok is None else {"api": self.cutemok}
         return _native_split_weight_view(
             parameters,
             rows=rows,
             columns=columns,
             use_mxfp8=self.use_mxfp8_weights,
             cached_view=cached_view,
+            **api_kwargs,
         )
 
     # Checkpoint contract: native MCore expert modules own the canonical parameters,
