@@ -636,6 +636,12 @@ class _ParamAndGradBucketGroup:
                 self._post_param_sync()
                 return
         else:
+            if self.dsv4_muonr and self.param_gather_handle is not None:
+                # DSV4_MUONR: the optimizer-time gather of this group is still in flight (a
+                # forward or explicit sync ran before zero_grad_buffer finished it). It is this
+                # iteration's gather: count it as dispatched; finish_param_sync waits on it.
+                self.param_gather_dispatched = True
+                return
             assert self.param_gather_handle is None
 
         async_op = self.ddp_config.overlap_param_gather and not force_sync

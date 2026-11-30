@@ -1601,13 +1601,17 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         change any input of either pass. The dense param gather then runs on the NCCL stream
         while the expert Newton-Schulz kernels run on the compute stream.
         """
+        # getattr: duck-typed constructions (unit tests) may not set the LayerWise sync modes;
+        # they take the default step.
         if not (
             dsv4_muonr_enabled()
-            and self.overlap_param_gather
-            and self.decouple_ddp_layout
-            and not self.use_buffer_param_sync
+            and getattr(self, 'overlap_param_gather', False)
+            and getattr(self, 'decouple_ddp_layout', False)
+            and not getattr(self, 'use_buffer_param_sync', True)
             and not self.config.overlap_param_gather_with_optimizer_step
-            and any(getattr(c, 'dsv4_muonr_groups', None) for c in self.model_chunks)
+            and any(
+                getattr(c, 'dsv4_muonr_groups', None) for c in getattr(self, 'model_chunks', [])
+            )
         ):
             return super()._step()
         if not all(self._dsv4_muonr_splittable(c) for c in self.chained_optimizers):
