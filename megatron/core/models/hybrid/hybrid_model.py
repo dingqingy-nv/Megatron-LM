@@ -10,6 +10,8 @@ from torch import Tensor
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
 from megatron.core.context_parallel import ContextParallelBatch
+from megatron.core.extensions.transformer_engine import TELMHeadColumnParallelLinear
+from megatron.core.fp8_utils import is_mxfp8_output_proj_active
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.common.embeddings.language_model_embedding import LanguageModelEmbedding
@@ -631,8 +633,21 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
 
         # Output. LinearCrossEntropyModule is a ColumnParallelLinear that can also fuse the LM head
         # with the cross-entropy loss (`--cross-entropy-fusion-impl linear`), as in GPTModel.
+        # With fp8_output_proj (MXFP8 recipe) the LM head is TE's MXFP8 projection instead, as in
+        # GPTModel; it returns logits only, so the fused linear + cross-entropy path is unavailable.
         if post_process or self.mtp_process:
-            self.output_layer = LinearCrossEntropyModule(
+            mxfp8_lm_head = is_mxfp8_output_proj_active(config)
+            if mxfp8_lm_head and config.cross_entropy_loss_fusion and (
+                config.cross_entropy_fusion_impl == "linear"
+            ):
+                raise ValueError(
+                    "fp8_output_proj (MXFP8 LM head) cannot be combined with "
+                    "cross_entropy_fusion_impl='linear'; use 'te' or 'native'."
+                )
+            output_layer_cls = (
+                TELMHeadColumnParallelLinear if mxfp8_lm_head else LinearCrossEntropyModule
+            )
+            self.output_layer = output_layer_cls(
                 config.hidden_size,
                 self.vocab_size,
                 config=config,
