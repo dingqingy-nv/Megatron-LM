@@ -226,6 +226,10 @@ class TECudaGraphBackwardReloadSyncFunction(torch.autograd.Function):
             # main-stream work while still belonging to the captured graph.
             current_stream.record_event(off_interface.cuda_graph_event())
             current_stream.wait_stream(mgr.h2d_stream)
+            # DSV4_OFFLOAD_PRECISE_RELOAD: deferred D2H copies this capture issued are joined
+            # here instead of through the H2D stream (a no-op otherwise).
+            if getattr(mgr, "backward_d2h_join_pending", False):
+                mgr.join_backward_d2h(current_stream)
 
         # TE warms up and captures every callable with a separate autograd.backward(),
         # so this callback runs before that callable's backward capture context closes.

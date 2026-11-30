@@ -60,12 +60,60 @@ DSV4_OFFLOAD_ENV = {
     "DSV4_ATTN_OFFLOAD_DEFER": "1",
     "DSV4_ATTN_RELOAD_AHEAD": "1",
 }
+# Copy-ordering switches, each off by default (megatron fine_grained_activation_offload).
+OFFLOAD_ORDERING_FLAGS = (
+    "DSV4_OFFLOAD_PRECISE_RELOAD",
+    "DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH",
+    "DSV4_OFFLOAD_SEPARATE_STREAMS",
+)
+
+
+def _with_flags(*flags):
+    return {**DSV4_OFFLOAD_ENV, **{flag: "1" for flag in flags}}
+
+
 CASES = [
     pytest.param("*-*-", [CudaGraphModule.attn], {}, id="dense-attn"),
     # MoE layers stay eager between the split attention graphs (the DSV4 production scope).
     pytest.param("*E*E", [CudaGraphModule.attn], {}, id="moe-attn"),
     pytest.param(
         "*E*E", [CudaGraphModule.attn], DSV4_OFFLOAD_ENV, id="moe-attn-v2-defer-reload-ahead"
+    ),
+    # Copy-ordering switches on top of the DSV4 V2/defer/ahead case, one at a time and together.
+    # With PP=1 and one microbatch the deferred copies all belong to the backward chunk and there
+    # is no next backward chunk, so precise reload and cross-chunk prefetch are checked here for
+    # not perturbing results; their multi-chunk paths are covered by the CPU tests in
+    # tests/unit_tests/pipeline_parallel/test_offload_copy_ordering_flags.py and the cluster run.
+    pytest.param(
+        "*E*E",
+        [CudaGraphModule.attn],
+        _with_flags("DSV4_OFFLOAD_PRECISE_RELOAD"),
+        id="moe-attn-dsv4-precise-reload",
+    ),
+    pytest.param(
+        "*E*E",
+        [CudaGraphModule.attn],
+        _with_flags("DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH"),
+        id="moe-attn-dsv4-cross-chunk-prefetch",
+    ),
+    pytest.param(
+        "*E*E",
+        [CudaGraphModule.attn],
+        _with_flags("DSV4_OFFLOAD_SEPARATE_STREAMS"),
+        id="moe-attn-dsv4-separate-streams",
+    ),
+    pytest.param(
+        "*E*E",
+        [CudaGraphModule.attn],
+        _with_flags(*OFFLOAD_ORDERING_FLAGS),
+        id="moe-attn-dsv4-all-ordering-flags",
+    ),
+    # Separate streams without the DSV4 switches (plain captured offload + eager MoE offload).
+    pytest.param(
+        "*E*E",
+        [CudaGraphModule.attn],
+        {"DSV4_OFFLOAD_SEPARATE_STREAMS": "1"},
+        id="moe-attn-separate-streams",
     ),
     # This tiny alltoall MoE does not get a moe_router prefix graph from TECudaGraphHelper
     # (job 186287: "the moe_router prefix was not captured"), so the boundary-less ordering
@@ -180,6 +228,8 @@ def _run_with_spies(model, offload, data, pattern, monkeypatch):
         "inner_capture": 0,
         "captured_d2h": 0,
         "ordered_boundaryless_replay": 0,
+        # Streams the D2H copies ran on while capturing (DSV4_OFFLOAD_SEPARATE_STREAMS).
+        "captured_d2h_streams": set(),
     }
     capturing = [False]
 
@@ -205,6 +255,8 @@ def _run_with_spies(model, offload, data, pattern, monkeypatch):
     def slow_counting_offload(self, src_tensor, *args, **kwargs):
         if capturing[0]:
             events["captured_d2h"] += src_tensor.numel() * src_tensor.element_size()
+            if torch.cuda.is_current_stream_capturing():
+                events["captured_d2h_streams"].add(torch.cuda.current_stream().cuda_stream)
         # Runs on the D2H stream (captured into the graph when capturing): delay the copy so
         # a graph that reuses the source's pool block too early would overwrite it first.
         torch.cuda._sleep(COPY_SLEEP_CYCLES)
@@ -345,7 +397,7 @@ def _setup(monkeypatch, env):
 
     for name in ("NVTE_FUSED_ATTN", "NVTE_FLASH_ATTN", "NVTE_UNFUSED_ATTN"):
         monkeypatch.delenv(name, raising=False)
-    for name in DSV4_OFFLOAD_ENV:
+    for name in (*DSV4_OFFLOAD_ENV, *OFFLOAD_ORDERING_FLAGS):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -458,6 +510,18 @@ def test_hybrid_mhc_split_attention_offload_is_bitwise(
             assert summary.get(module, 0) > 0, summary
         assert off_events["captured_d2h"] > 0, off_events
         assert base_events["captured_d2h"] == 0, base_events
+        # DSV4_OFFLOAD_SEPARATE_STREAMS: captured copies ran on the captured-copy D2H stream,
+        # never on the eager one; otherwise on the eager D2H stream.
+        manager = PipelineOffloadManager.get_instance()
+        eager_d2h = manager._d2h_stream.cuda_stream
+        if env.get("DSV4_OFFLOAD_SEPARATE_STREAMS") == "1":
+            assert manager._graph_d2h_stream is not None
+            assert off_events["captured_d2h_streams"] == {
+                manager._graph_d2h_stream.cuda_stream
+            }, off_events
+        else:
+            assert manager._graph_d2h_stream is None
+            assert off_events["captured_d2h_streams"] <= {eager_d2h}, off_events
 
         # The wrapper planted the edges for every captured attention graph, and the inner
         # TransformerLayer never ran its own capture (no nested events).
