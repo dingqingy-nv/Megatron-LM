@@ -506,6 +506,7 @@ class MoELayer(TEPartialCaptureMoEMixin, BaseMoELayer):
                 routed_experts=self.experts,
                 shared_experts=self.shared_experts if self.megakernel_fuses_shared_expert else None,
                 num_local_experts=self.num_local_experts,
+                pg_collection=pg_collection,
             )
 
         # Inference-optimized mode setup

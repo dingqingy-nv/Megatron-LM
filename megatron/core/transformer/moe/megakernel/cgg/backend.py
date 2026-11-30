@@ -60,6 +60,115 @@ _DRIVER = None
 _SEPLACE_LOGGED = False
 
 
+# NCCL environment variables that override every communicator's own CTA config (NCCL reads them over ncclConfig_t).
+_NCCL_CTA_ENV = (
+    "NCCL_MAX_CTAS",
+    "NCCL_MIN_CTAS",
+    "NCCL_MAX_NCHANNELS",
+    "NCCL_MIN_NCHANNELS",
+    "NCCL_MIN_P2P_NCHANNELS",
+    "NCCL_CGA_CLUSTER_SIZE",
+)
+
+
+def nccl_cta_caps(group: ProcessGroup | None) -> tuple[int, int | None, int | None]:
+    """(ranks, max_ctas, cga_cluster_size) of a process group's NCCL communicators, as created.
+
+    ``max_ctas`` / ``cga_cluster_size`` are None when the group leaves them to NCCL's default (ncclConfig_t
+    NCCL_CONFIG_UNDEF_INT). Every communicator the group creates, pairwise P2P ones included, uses these options.
+    A missing group, or one without an NCCL backend (gloo), launches no GPU kernels: ranks 0.
+    """
+    if group is None:
+        return 0, None, None
+    try:
+        backend = group._get_backend(torch.device("cuda"))
+    except RuntimeError:
+        return 0, None, None
+    if not isinstance(backend, torch.distributed.ProcessGroupNCCL):
+        return 0, None, None
+    config = backend.options.config
+    as_set = lambda value: int(value) if value is not None and int(value) > 0 else None
+    return group.size(), as_set(config.max_ctas), as_set(config.cga_cluster_size)
+
+
+def resident_communicators(config: "TransformerConfig", pg_collection) -> list:
+    """Communicators whose NCCL kernels can stay resident on this GPU during a CGG call, waiting on another rank.
+
+    Rows (name, group, kernels): ``kernels`` = how many of its kernels can be resident at once (one per NCCL
+    stream). Why only under pipeline parallelism: CGG's forward dispatch is a cooperative grid (an in-kernel grid
+    barrier), so all its blocks must be resident together. A foreign kernel already holding SMs only delays it if
+    the foreign kernel finishes on its own; it deadlocks it if the foreign kernel waits on a rank that is itself
+    waiting on this rank's MoE. Under PP1 every rank runs the same schedule in lockstep, so the data-parallel
+    collectives posted before a call complete without it. Under PP > 1:
+    - the pipeline P2P: a posted receive waits for a neighbour stage that may sit in its own MoE, behind its EP
+      peers. Unbatched P2P (overlap_p2p_comm, batch_p2p_comm off) runs one pairwise communicator per peer, each on
+      its own NCCL stream: two resident kernels with distinct previous and next stages, one with two stages or
+      batched P2P (one coalesced group);
+    - the data-parallel collectives overlapped with compute (DDP / distributed optimizer gradient reduce-scatter and
+      parameter all-gather, dense and expert, plus the inter-instance all-reduce): their peers sit in the same stage
+      but can be held by their own pipeline waits;
+    - the GTP weight-gather prefetch (dense and expert), for the same reason.
+    Under PP1 the list is empty.
+    """
+    pp_size = config.pipeline_model_parallel_size or 1
+    if pp_size <= 1 or pg_collection is None:
+        return []
+    group = lambda *names: next(
+        (g for g in (getattr(pg_collection, n, None) for n in names) if g is not None), None
+    )
+    pp_kernels = 1 if (pp_size == 2 or config.batch_p2p_comm) else 2
+    rows = [
+        ("pp", group("pp"), pp_kernels),
+        ("dense data-parallel", group("intra_dp_cp", "dp_cp"), 1),
+        ("expert data-parallel", group("intra_expt_dp", "expt_dp"), 1),
+        ("inter-instance optimizer", group("inter_dist_opt"), 1),
+        ("dense GTP", group("gtp_remat"), 1),
+        ("expert GTP", group("expt_gtp_remat"), 1),
+    ]
+    seen, unique = set(), []
+    for name, g, kernels in rows:
+        if g is not None and id(g) not in seen:
+            seen.add(id(g))
+            unique.append((name, g, kernels))
+    return unique
+
+
+def comm_reserved_sms(communicators, env=None) -> tuple[int, list[str]]:
+    """SMs CGG must leave free for foreign NCCL kernels resident during a call: the sum of their CTA caps.
+
+    ``communicators``: rows (name, ranks, kernels, max_ctas, cga_cluster_size). A communicator with more than one
+    rank counts ``kernels x max_ctas``. It must be capped (max_ctas set) with cga_cluster_size 1: NCCL's default CTA
+    count is sized for bandwidth (tens of CTAs), and a late multi-CTA cluster may not fit in the reserved SMs.
+    Fewer CTAs per collective (e.g. NCCL symmetric kernels on registered buffers) lower the caps and the reserve.
+    Raises if a co-resident communicator is uncapped or the NCCL environment overrides per-communicator caps.
+    """
+    env = os.environ if env is None else env
+    overrides = [f"{name}={env[name]}" for name in _NCCL_CTA_ENV if env.get(name)]
+    if overrides:
+        raise ValueError(
+            f"CGG comm reserve: {', '.join(overrides)} override every communicator's own CTA caps; unset them and "
+            "cap the co-resident communicators per group (nccl_communicator_config_path: max_ctas, "
+            "cga_cluster_size 1)"
+        )
+    total, parts, problems = 0, [], []
+    for name, ranks, kernels, max_ctas, cga in communicators:
+        if ranks <= 1 or kernels <= 0:
+            continue
+        if max_ctas is None:
+            problems.append(f"{name} ({ranks} ranks) has no max_ctas")
+        elif cga != 1:
+            problems.append(f"{name} ({ranks} ranks) has cga_cluster_size {cga or 'default'}, needs 1")
+        else:
+            total += kernels * max_ctas
+            parts.append(f"{name} {kernels}x{max_ctas}")
+    if problems:
+        raise ValueError(
+            "CGG comm reserve: NCCL kernels of these communicators can be resident during a CGG call and must be "
+            f"capped (nccl_communicator_config_path: max_ctas, cga_cluster_size 1): {'; '.join(problems)}"
+        )
+    return total, parts
+
+
 def _te_attr(param: nn.Parameter, name: str) -> torch.Tensor:
     """A TE MXFP8 storage attribute (rowwise_data, _rowwise_scale_inv, ...) of ``param``."""
     from megatron.core.transformer.moe.megakernel.mok.weights import _parameter_storage_attr
@@ -317,6 +426,7 @@ class CGGMegakernel(MegakernelBackend):
         routed_experts: nn.Module,
         shared_experts: nn.Module | None,
         num_local_experts: int,
+        pg_collection=None,
     ) -> None:
         super().__init__()
         if shared_experts is not None:
@@ -354,10 +464,14 @@ class CGGMegakernel(MegakernelBackend):
         option = lambda key, env, default: options.get(key, os.environ.get(env, default))
         self.dispatch_sms = int(option("cgg_dispatch_sms", "CGG_DISPATCH_SMS", 56))
         self.combine_sms = int(option("cgg_combine_sms", "CGG_COMBINE_SMS", 48))
-        # SMs CGG leaves free beside its dispatch windows for a foreign kernel resident during a call (a pipeline P2P
-        # posted before the compute, a data-parallel collective); see CggMoE's reserved_sms.  The communicators whose
-        # kernels can be resident must be capped (NCCL max_ctas, cga_cluster_size 1) to at most this many CTAs.
-        self.reserved_sms = int(option("cgg_reserved_sms", "CGG_RESERVED_SMS", 0))
+        # SMs CGG leaves free beside its dispatch windows for foreign NCCL kernels resident during a call (a pipeline
+        # P2P posted before the compute, a data-parallel collective); see CggMoE's reserved_sms. 'auto' (default):
+        # the sum of the CTA caps of the communicators that can be resident (resident_communicators), read from the
+        # process groups when the driver is built; 0 under PP1. An integer is checked against that need.
+        reserve = str(option("cgg_reserved_sms", "CGG_RESERVED_SMS", "auto")).strip().lower()
+        self.reserved_sms_option = reserve
+        self.reserved_sms = None if reserve == "auto" else int(reserve)
+        self._pg_collection = pg_collection
         # Per-direction pairs (cgg_smsplit); each falls back to the one pair above (unset = unchanged).
         d, c = self.dispatch_sms, self.combine_sms
         self.fwd_dispatch_sms = int(option("cgg_fwd_dispatch_sms", "CGG_FWD_DISPATCH_SMS", d))
@@ -496,6 +610,24 @@ class CGGMegakernel(MegakernelBackend):
                     f"CGG under pipeline parallelism needs {inflight} routing slots per layer: a CGG hook with "
                     "CggMoE(inflight=) (hook branch cgg-pp-slots)"
                 )
+            # The comm reserve, from the communicators' own NCCL caps (the groups exist by the first call).
+            comms = [
+                (name, *nccl_cta_caps(g), kernels)
+                for name, g, kernels in resident_communicators(self._config, self._pg_collection)
+            ]
+            need, parts = comm_reserved_sms(
+                [(name, ranks, kernels, max_ctas, cga) for name, ranks, max_ctas, cga, kernels in comms]
+            )
+            if self.reserved_sms is None:
+                self.reserved_sms = need
+            elif self.reserved_sms < need:
+                raise ValueError(
+                    f"cgg_reserved_sms={self.reserved_sms} is below the {need} SMs the co-resident communicators "
+                    f"can hold ({', '.join(parts)}); use 'auto' or at least {need}"
+                )
+            self.reserve_detail = (
+                f"{self.reserved_sms} ({self.reserved_sms_option}; {' + '.join(parts) or 'no co-resident comm'})"
+            )
             if self.reserved_sms and "reserved_sms" not in cgg_layer.CggMoE.__init__.__code__.co_varnames:
                 raise RuntimeError(
                     f"cgg_reserved_sms={self.reserved_sms} needs a CGG hook with CggMoE(reserved_sms=) "
@@ -542,7 +674,7 @@ class CGGMegakernel(MegakernelBackend):
                     f"backward {getattr(_DRIVER, 'bwd_d', _DRIVER.d)}:"
                     f"{getattr(_DRIVER, 'bwd_c', _DRIVER.c)} "
                     f"(nccl-ep {getattr(_DRIVER, 'nccl_ep_pairs', None)}), "
-                    f"reserved {getattr(_DRIVER, 'reserved_sms', 0)}, "
+                    f"reserved {getattr(_DRIVER, 'reserved_sms', 0)} = {self.reserve_detail}, "
                     f"base {_DRIVER.base_d} x {_DRIVER.cluster_size}",
                     flush=True,
                 )

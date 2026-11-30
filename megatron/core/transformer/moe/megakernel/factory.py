@@ -57,6 +57,7 @@ def build_megakernel_backend(
     routed_experts: nn.Module,
     shared_experts: nn.Module | None,
     num_local_experts: int,
+    pg_collection=None,
 ) -> MegakernelBackend:
     """Build the configured megakernel backend.
 
@@ -83,6 +84,7 @@ def build_megakernel_backend(
             routed_experts=routed_experts,
             shared_experts=shared_experts,
             num_local_experts=num_local_experts,
+            pg_collection=pg_collection,
         )
     raise ValueError(f"Unsupported MoE megakernel backend: {backend!r}")
 
