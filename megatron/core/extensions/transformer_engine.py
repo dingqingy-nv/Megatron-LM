@@ -2308,6 +2308,13 @@ class TELMHeadColumnParallelLinear(TEColumnParallelLinear):
         # [vocab, hidden] add whose result is discarded. TE versions that read this attribute
         # return a ZeroTensor dummy, which costs nothing to add; older versions ignore it.
         self.weight.zero_tensor_dummy_wgrad = True
+        # With MTP the main and MTP heads call this layer once each per microbatch, both adding
+        # into the same main_grad. is_first_microbatch=True goes to the first call of a step
+        # (the main head), whose backward runs after the MTP head's: TE would then write that
+        # wgrad over main_grad and drop the MTP head's gradient of the first microbatch. Mark
+        # the layer repeated so TE always accumulates, as for MTP's repeated layers.
+        if config.mtp_num_layers:
+            self.is_repeated_layer = True
 
         self.input_size = input_size
         self.output_size = output_size

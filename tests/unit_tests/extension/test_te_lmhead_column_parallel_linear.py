@@ -270,3 +270,104 @@ class TestTELMHeadColumnParallelLinearFp4Forward:
         assert torch.equal(out, ref_out)
         assert torch.equal(dx, ref_dx)
         assert torch.equal(dw, ref_dw)
+
+
+@pytest.mark.internal
+@pytest.mark.skipif(
+    not _IS_BLACKWELL, reason="MXFP8 output projection requires Blackwell (SM >= 10)"
+)
+class TestTELMHeadSharedByMTP:
+    """With MTP the main and MTP heads call the LM head twice per microbatch on one weight.
+
+    Both calls must add their weight gradient into main_grad (gradient_accumulation_fusion).
+    is_first_microbatch=True on the step's first call would make TE overwrite main_grad in that
+    call's backward, which runs after the MTP call's backward and drops the MTP gradient.
+    """
+
+    hidden, vocab, tokens = 128, 256, 64
+
+    def setup_method(self, method):
+        Utils.initialize_model_parallel(1, 1)
+        model_parallel_cuda_manual_seed(123)
+
+    def teardown_method(self, method):
+        Utils.destroy_model_parallel()
+
+    def _head(self, mtp_num_layers):
+        config = _lm_head_config(
+            fp8="e4m3",
+            fp8_recipe="mxfp8",
+            gradient_accumulation_fusion=True,
+            mtp_num_layers=mtp_num_layers,
+        )
+        head = TELMHeadColumnParallelLinear(
+            self.hidden, self.vocab, config=config, init_method=torch.nn.init.normal_, bias=False
+        )
+        head.weight.main_grad = torch.zeros(
+            head.weight.shape, dtype=torch.float32, device=head.weight.device
+        )
+        head.weight.grad_added_to_main_grad = False
+        return head
+
+    def _inputs(self, microbatches):
+        torch.manual_seed(0)
+        shape_x, shape_g = (self.tokens, 1, self.hidden), (self.tokens, 1, self.vocab)
+        return [
+            [
+                (
+                    torch.randn(shape_x, dtype=torch.bfloat16, device="cuda"),
+                    torch.randn(shape_g, dtype=torch.bfloat16, device="cuda"),
+                )
+                for _ in range(2)  # main head, MTP head
+            ]
+            for _ in range(microbatches)
+        ]
+
+    def _run_step(self, head, inputs):
+        """One step: per microbatch, main head then MTP head forward, one backward for both."""
+        head.weight.main_grad.zero_()
+        head.is_first_microbatch = True  # as at the start of every quantized step
+        for calls in inputs:
+            outputs, grads = [], []
+            for x, g in calls:
+                out, _ = head(x.clone().requires_grad_(True))
+                outputs.append(out)
+                grads.append(g)
+            torch.autograd.backward(outputs, grads)
+        return head.weight.main_grad.clone()
+
+    def _reference(self, head, inputs):
+        """Sum of each call's weight gradient, every call accumulating into a zeroed buffer."""
+        total = torch.zeros_like(head.weight.main_grad)
+        was_repeated = getattr(head, "is_repeated_layer", False)
+        head.is_repeated_layer = True
+        for calls in inputs:
+            for x, g in calls:
+                head.weight.main_grad.zero_()
+                out, _ = head(x.clone().requires_grad_(True))
+                out.backward(g)
+                total += head.weight.main_grad
+        head.is_repeated_layer = was_repeated
+        return total
+
+    def test_mtp_marks_lm_head_repeated(self):
+        assert self._head(mtp_num_layers=1).is_repeated_layer is True
+        assert not getattr(self._head(mtp_num_layers=None), "is_repeated_layer", False)
+
+    def test_both_heads_accumulate_into_main_grad(self):
+        head = self._head(mtp_num_layers=1)
+        inputs = self._inputs(microbatches=2)
+        got = self._run_step(head, inputs)
+        ref = self._reference(head, inputs)
+        # Missing one call's gradient would differ by a whole [vocab, hidden] GEMM.
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-3)
+
+    def test_unmarked_head_drops_the_mtp_gradient(self):
+        """Control: without the repeated-layer mark the first microbatch's MTP gradient is lost."""
+        head = self._head(mtp_num_layers=1)
+        head.is_repeated_layer = False
+        inputs = self._inputs(microbatches=2)
+        got = self._run_step(head, inputs)
+        ref = self._reference(head, inputs)
+        mtp_first = self._reference(head, [inputs[0][1:]])
+        torch.testing.assert_close(got, ref - mtp_first, rtol=1e-4, atol=1e-3)
