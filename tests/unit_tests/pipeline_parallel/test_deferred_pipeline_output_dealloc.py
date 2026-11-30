@@ -302,11 +302,13 @@ class _Chunk(torch.nn.Module):
 
 
 class _TrackedWork:
-    def __init__(self, work):
+    def __init__(self, work, events, index):
         self.work, self.num_waits = work, 0
+        self.events, self.index = events, index
 
     def wait(self):
         self.num_waits += 1
+        self.events.append(("wait", self.index))
         return self.work.wait()
 
 
@@ -345,18 +347,21 @@ def _run_real_interleaved_schedule(monkeypatch, *, defer, warmup_flush):
 
         return output, loss_func
 
-    sent, works = [], []
+    sent, works, events = [], [], []
     real_send = P2PCommunicator.send_forward_recv_forward
 
     def tracking_send(self, output_tensor, recv_prev, tensor_shape, overlap_p2p_comm=False):
+        events.append(("fsr",))
         result = real_send(self, output_tensor, recv_prev, tensor_shape, overlap_p2p_comm)
         if output_tensor is not None:
             sent.append(output_tensor)
         if overlap_p2p_comm:
             recv, handles = result
             if handles and "send_next" in handles:
-                handles["send_next"] = _TrackedWork(handles["send_next"])
-                works.append(handles["send_next"])
+                work = _TrackedWork(handles["send_next"], events, len(works))
+                handles["send_next"] = work
+                works.append(work)
+                events.append(("send", work.index))
             return recv, handles
         return result
 
@@ -376,6 +381,20 @@ def _run_real_interleaved_schedule(monkeypatch, *, defer, warmup_flush):
     assert sent, "the schedule should send forward outputs"
     assert all(t.numel() == 1 for t in sent), [tuple(t.shape) for t in sent]
     assert all(w.num_waits == 1 for w in works), [w.num_waits for w in works]
+
+    # Check that the flag actually moves each send wait. A forward send call ("fsr") is
+    # issued for every forward pass of a non-first virtual stage, sending or not.
+    assert works, "the schedule should issue overlapped forward sends"
+    for work in works:
+        send_idx = events.index(("send", work.index))
+        wait_idx = events.index(("wait", work.index))
+        later_fsr = [i for i, e in enumerate(events) if e[0] == "fsr" and i > send_idx]
+        if not defer:
+            # Today's behaviour: waited on before the next forward send call.
+            assert not later_fsr or wait_idx < later_fsr[0], (work.index, events)
+        elif later_fsr:
+            # Deferred: waited on only after the next forward send call was issued.
+            assert wait_idx > later_fsr[0], (work.index, events)
     grads = [p.grad.detach().clone() for c in chunks for p in c.parameters()]
     return [d["loss"] for d in losses], grads
 

@@ -97,6 +97,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "cuda_graph_warmup_steps": 3,
     "deallocate_pipeline_outputs": True,
     "defer_embedding_wgrad_compute": False,
+    "defer_pipeline_output_deallocation": False,
     "delay_wgrad_compute": False,
     "dense_grouped_gemm": False,
     "use_grouped_gemm_for_dense_mlp": False,

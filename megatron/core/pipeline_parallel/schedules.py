@@ -222,15 +222,14 @@ def _deallocate_sent_output_tensor(out):
     Each tensor is also recorded on the current stream, so the caching allocator does not
     hand its storage to the allocating stream before that wait. In the combined 1F1B path,
     the wait runs on the communication stream. Recording on the allocating stream does
-    nothing. Under CUDA graph capture, the recording is skipped and the wait alone orders
-    the release.
+    nothing. record_stream is also valid during CUDA graph capture: the allocator defers
+    the free of a block used by another stream until capture ends.
     """
     if out is None:
         return
-    if not torch.cuda.is_available() or not torch.cuda.is_current_stream_capturing():
-        for tensor in _iter_output_tensors(out):
-            if tensor.is_cuda:
-                tensor.record_stream(torch.cuda.current_stream())
+    for tensor in _iter_output_tensors(out):
+        if tensor.is_cuda:
+            tensor.record_stream(torch.cuda.current_stream())
     deallocate_output_tensor(out, True)
 
 

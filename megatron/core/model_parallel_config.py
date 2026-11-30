@@ -872,6 +872,17 @@ class ModelParallelConfig:
         if self.microbatch_group_size_per_vp_stage is None:
             self.microbatch_group_size_per_vp_stage = self.pipeline_model_parallel_size
 
+        if self.defer_pipeline_output_deallocation and (
+            not self.overlap_p2p_comm or self.virtual_pipeline_model_parallel_size is None
+        ):
+            # Not an error: deallocate_pipeline_outputs and the schedule are chosen later.
+            warnings.warn(
+                "defer_pipeline_output_deallocation only takes effect in the interleaved "
+                "pipeline schedule (virtual_pipeline_model_parallel_size set) with "
+                "overlap_p2p_comm=True and deallocate_pipeline_outputs=True; it is ignored "
+                "with this configuration."
+            )
+
         if self.overlap_p2p_comm_warmup_flush:
             if not self.overlap_p2p_comm or self.batch_p2p_comm:
                 raise ValueError(
