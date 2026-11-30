@@ -201,6 +201,39 @@ def deallocate_output_tensor(out, deallocate_pipeline_outputs=False):
     out.data = torch.empty((1,), device=out.device, dtype=out.dtype)
 
 
+def _iter_output_tensors(out):
+    """Yield the tensors of an output in any format deallocate_output_tensor accepts."""
+    if out is None:
+        return
+    if isinstance(out, dict):
+        for value in out.values():
+            yield from _iter_output_tensors(value)
+    elif isinstance(out, list):
+        for item in out:
+            yield from _iter_output_tensors(item)
+    else:
+        yield out
+
+
+def _deallocate_sent_output_tensor(out):
+    """Pseudo-free a sent forward output after its send handle was waited on.
+
+    The caller must already have waited on the output's send handle on the current stream.
+    Each tensor is also recorded on the current stream, so the caching allocator does not
+    hand its storage to the allocating stream before that wait. In the combined 1F1B path,
+    the wait runs on the communication stream. Recording on the allocating stream does
+    nothing. Under CUDA graph capture, the recording is skipped and the wait alone orders
+    the release.
+    """
+    if out is None:
+        return
+    if not torch.cuda.is_available() or not torch.cuda.is_current_stream_capturing():
+        for tensor in _iter_output_tensors(out):
+            if tensor.is_cuda:
+                tensor.record_stream(torch.cuda.current_stream())
+    deallocate_output_tensor(out, True)
+
+
 def custom_backward(output, grad_output):
     '''Directly call C++ autograd engine.
 
@@ -1726,6 +1759,14 @@ def forward_backward_pipelining_with_interleaving(
     send_next_wait_handle = None
     send_prev_wait_handle = None
     recv_next_wait_handles = []
+    # With defer_pipeline_output_deallocation, the schedule does not wait on a forward send
+    # right after issuing it. It frees the sent output after the wait on that send, which
+    # comes before the next forward send. There is only one send_next_wait_handle, so at
+    # most one output is pending at a time.
+    defer_output_dealloc = config.deallocate_pipeline_outputs and getattr(
+        config, "defer_pipeline_output_deallocation", False
+    )
+    pending_output_dealloc = None
 
     for k in range(num_warmup_microbatches):
         cur_model_chunk_id = get_model_chunk_id(k, forward=True)
@@ -1832,19 +1873,26 @@ def forward_backward_pipelining_with_interleaving(
                 )
             if send_next_wait_handle is not None:
                 send_next_wait_handle.wait()
+            if defer_output_dealloc:
+                # The wait above covers the previous output's send.
+                _deallocate_sent_output_tensor(pending_output_dealloc)
+                pending_output_dealloc = None
             if fwd_wait_handles is not None:
                 send_next_wait_handle = (
                     fwd_wait_handles.pop("send_next") if "send_next" in fwd_wait_handles else None
                 )
                 if "recv_prev" in fwd_wait_handles:
                     recv_prev_wait_handles.append(fwd_wait_handles.pop("recv_prev"))
-            # isend() copies asynchronously; wait until the copy is done before
-            # freeing the source buffer, otherwise the next PP stage gets corrupted data.
-            if send_next_wait_handle is not None and config.deallocate_pipeline_outputs:
-                send_next_wait_handle.wait()
-                send_next_wait_handle = None
+            if defer_output_dealloc:
+                pending_output_dealloc = output_tensor
+            else:
+                # isend() copies asynchronously; wait until the copy is done before
+                # freeing the source buffer, otherwise the next PP stage gets corrupted data.
+                if send_next_wait_handle is not None and config.deallocate_pipeline_outputs:
+                    send_next_wait_handle.wait()
+                    send_next_wait_handle = None
 
-            deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
+                deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
             if recv_prev:
                 input_tensors[next_forward_model_chunk_id].append(
                     fwd_recv_buffer[k % fwd_recv_buffer_size]
@@ -1907,6 +1955,7 @@ def forward_backward_pipelining_with_interleaving(
 
             # Sync forward recv
             def pp_pre_forward(vp_stage=None):
+                nonlocal pending_output_dealloc
                 if vp_stage is None:
                     vp_stage = get_model_chunk_id(forward_k, forward=True)
                 if not (_is_vp_first_stage(vp_stage=vp_stage) and is_pp_first_stage(pp_group)):
@@ -1922,7 +1971,13 @@ def forward_backward_pipelining_with_interleaving(
                             recv_prev_wait_handle = recv_prev_wait_handles.pop(0)
                             recv_prev_wait_handle.wait()
 
-                deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
+                if defer_output_dealloc:
+                    # Its send may still be in flight. pp_post_forward frees it after the
+                    # wait on that send.
+                    assert pending_output_dealloc is None or pending_output_dealloc is output_tensor
+                    pending_output_dealloc = output_tensor
+                else:
+                    deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
 
             # Async forward send / receive
             def pp_post_forward(output_tensor, vp_stage=None):
@@ -1930,6 +1985,7 @@ def forward_backward_pipelining_with_interleaving(
                 nonlocal fwd_recv_buffer
                 nonlocal fwd_wait_handles
                 nonlocal recv_prev_wait_handles
+                nonlocal pending_output_dealloc
                 if vp_stage is None:
                     vp_stage = get_model_chunk_id(forward_k, forward=True)
                 # Last virtual stage no activation tensor to send.
@@ -1957,6 +2013,10 @@ def forward_backward_pipelining_with_interleaving(
                 )
                 if send_next_wait_handle is not None:
                     send_next_wait_handle.wait()
+                if defer_output_dealloc:
+                    # The wait above covers the previous output's send.
+                    _deallocate_sent_output_tensor(pending_output_dealloc)
+                    pending_output_dealloc = None
                 if fwd_wait_handles is not None:
                     send_next_wait_handle = (
                         fwd_wait_handles.pop("send_next")
@@ -1967,7 +2027,12 @@ def forward_backward_pipelining_with_interleaving(
                         recv_prev_wait_handles.append(fwd_wait_handles.pop("recv_prev"))
                 # isend() copies asynchronously; wait until the copy is done before
                 # freeing the source buffer, otherwise the next PP stage gets corrupted data.
-                if send_next_wait_handle is not None and config.deallocate_pipeline_outputs:
+                # With defer_output_dealloc, the next forward frees this output instead.
+                if (
+                    send_next_wait_handle is not None
+                    and config.deallocate_pipeline_outputs
+                    and not defer_output_dealloc
+                ):
                     send_next_wait_handle.wait()
                     send_next_wait_handle = None
                 # assert fwd_wait_handles is not None
@@ -2105,6 +2170,15 @@ def forward_backward_pipelining_with_interleaving(
             if recv_next:
                 output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
 
+    if defer_output_dealloc:
+        # No more forward sends: wait on the last one before output_tensor is freed below.
+        # The pending output is either nothing or output_tensor itself (all forwards in
+        # warmup), and it must be freed before its backward in cooldown.
+        assert pending_output_dealloc is None or pending_output_dealloc is output_tensor
+        pending_output_dealloc = None
+        if send_next_wait_handle is not None:
+            send_next_wait_handle.wait()
+            send_next_wait_handle = None
     deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
     nvtx_range_pop(suffix="steady")
 

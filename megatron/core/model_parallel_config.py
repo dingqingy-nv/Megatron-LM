@@ -569,6 +569,17 @@ class ModelParallelConfig:
        Helps with saving memory, does nothing when pipeline parallel is not used.
     """
 
+    defer_pipeline_output_deallocation: bool = False
+    """Only affects the interleaved schedule with overlap_p2p_comm=True and
+       deallocate_pipeline_outputs=True. By default the schedule waits on each forward send
+       right after issuing it, so it can pseudo-free the sent output at once. That wait puts
+       the compute stream behind the send, and the send completes only when the next stage
+       posts its receive. When True, the schedule skips that wait. It frees each sent output
+       one forward pass later, right after the wait on its send that already comes before
+       the next forward send. Memory reuse still waits for the send to complete. At most one
+       extra sent output stays allocated per pipeline rank.
+    """
+
     defer_embedding_wgrad_compute: bool = False
     """If true, defers the embedding WGRAD GEMMs while pipeline flush is
        taking place enabling us to hide pipeline flush latency. Defaults to False.
