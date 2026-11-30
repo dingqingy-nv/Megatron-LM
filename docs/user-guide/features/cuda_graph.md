@@ -151,8 +151,10 @@ sequences are supported with the ordinary TE graph packing configuration: a
 fixed padding via `pad_packed_seq_alignment=max`. The split forwards the packed sequence
 tensors and padding mask on every replay; eager MLP/MoE still receives the original metadata.
 
-The split does not support cross-attention or fine-grained offloading of `qkv_linear`,
-`core_attn`, and `attn_proj`. Hybrid wrappers must not combine attention and MLP in the same
+The split does not support cross-attention. Fine-grained offloading of `qkv_linear`,
+`core_attn`, and `attn_proj` is supported for `HybridModel`, whose mHC wrapper places the
+offload stream synchronization at the graph boundary, and rejected for GPT
+`HyperConnectionTransformerLayer`, whose split capture omits it. Hybrid wrappers must not combine attention and MLP in the same
 inner layer. Graph capacities and the attention backend's existing THD/CP constraints still apply.
 
 **DSA compact-indexer workspace.** With CUDA graphs the fused compact DSA indexer (`--dsa-kernel-backend cudnn`,

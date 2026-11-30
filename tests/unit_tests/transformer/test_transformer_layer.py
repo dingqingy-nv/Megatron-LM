@@ -1230,31 +1230,36 @@ class TestMHCWithCudaGraphDevFeatures:
         ],
     )
     @pytest.mark.parametrize("graph_modules", [["attn"], [CudaGraphModule.attn]])
-    def test_mhc_split_config_rejects_attention_scope_offloading(
+    def test_mhc_split_gpt_layer_rejects_attention_scope_offloading(
         self, offload_modules, graph_modules
     ):
-        """Opting into the split rejects offloading a captured attention module.
+        """The GPT split layer rejects offloading a captured attention module.
 
         This shape is not one the split inherited -- before the split existed it
         went through the parent capture, which does plant the edges -- so the
         rejection blocks nothing that used to run and fails closed on a race
         whose only symptom is corrupted activations.
 
-        The split replaces ``_te_cuda_graph_capture`` instead of extending it, so
-        it never plants the parent's two offload synchronization edges. Both
-        cuda_graph_modules spellings are exercised so the gate keeps comparing
-        normalized module forms rather than whatever spelling the caller used.
+        HyperConnectionTransformerLayer's split replaces ``_te_cuda_graph_capture``
+        instead of extending it, so it never plants the parent's two offload
+        synchronization edges. The config itself validates: HybridStack's split
+        wrapper plants the edges, and the config cannot tell the two apart
+        (``is_hybrid_model`` is set after validation), so the GPT layer owns the
+        rejection. Both cuda_graph_modules spellings are exercised so the gate keeps
+        comparing normalized module forms rather than whatever spelling the caller used.
         """
+        split_config = dict(
+            cuda_graph_impl="transformer_engine",
+            cuda_graph_modules=graph_modules,
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            mhc_recompute_attn_cuda_graph_split=True,
+            fine_grained_activation_offloading=True,
+            offload_modules=offload_modules,
+        )
+        _make_mhc_config(**split_config)
         with pytest.raises(ValueError, match="incompatible with offload_modules"):
-            _make_mhc_config(
-                cuda_graph_impl="transformer_engine",
-                cuda_graph_modules=graph_modules,
-                recompute_granularity="selective",
-                recompute_modules=["mhc"],
-                mhc_recompute_attn_cuda_graph_split=True,
-                fine_grained_activation_offloading=True,
-                offload_modules=offload_modules,
-            )
+            self._create_mhc_layer(**split_config)
 
     @pytest.mark.parametrize(
         "extra_config",

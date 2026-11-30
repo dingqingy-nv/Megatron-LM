@@ -505,6 +505,18 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
         # stream dependency belongs to the graph being captured.
         offload_in_graph = self.offload_module_in_cuda_graph
         off_interface = self.get_offload_interface()
+        if self._uses_mhc_recompute_attn_cuda_graph_split() and offload_in_graph != bool(
+            getattr(self.inner_layer, 'offload_module_in_cuda_graph', False)
+        ):
+            # Split replay takes its TE arguments from the inner layer
+            # (_get_te_cuda_graph_replay_args), which hands TE the offload stream/event iff
+            # the inner flag is set. The edges planted below follow this wrapper's flag, so
+            # the two must agree or replay would join streams the capture never recorded.
+            raise RuntimeError(
+                "Hybrid mHC attention split: wrapper and inner layer disagree on "
+                "offload_module_in_cuda_graph "
+                f"({offload_in_graph} vs {not offload_in_graph})."
+            )
         capture_unit = None
         if offload_in_graph:
             assert off_interface is not None, (

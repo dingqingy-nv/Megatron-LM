@@ -5832,32 +5832,14 @@ class TransformerConfig(ModelParallelConfig):
                     "mhc_recompute_attn_cuda_graph_split to capture the whole attention "
                     "range instead."
                 )
-            if self.fine_grained_activation_offloading:
-                # HyperConnectionTransformerLayer._te_cuda_graph_capture replaces
-                # TransformerLayer's implementation for the split rather than extending
-                # it, so it never plants the offload synchronization edges the full-layer
-                # capture plants -- backward_record() on the graph input and
-                # forward_record() after capture. _set_offload_modules turns on
-                # offload_module_in_cuda_graph for exactly these modules without
-                # consulting the split predicate, so replay still hands TE the offload
-                # stream and event while capture planted no edges, and the copies race
-                # the captured attention. The failure is silent activation corruption,
-                # so fail closed. Without the split the override falls through to the
-                # parent, which does plant them -- hence this lives under the switch.
-                # (The replay half of the same gap is fixed rather than rejected: see
-                # _replay_mhc_attention_consumer.)
-                attn_scope_offload = {"qkv_linear", "core_attn", "attn_proj"} & set(
-                    self.offload_modules or []
-                )
-                if attn_scope_offload:
-                    raise ValueError(
-                        f"mhc_recompute_attn_cuda_graph_split is incompatible with "
-                        f"offload_modules {sorted(attn_scope_offload)}: the split capture "
-                        f"path omits the offload stream synchronization the full-layer "
-                        f"capture path performs, so the offload copies can race the "
-                        f"captured attention. Drop {sorted(attn_scope_offload)} from "
-                        f"offload_modules, or clear mhc_recompute_attn_cuda_graph_split."
-                    )
+            # Attention-scope offloading (qkv_linear/core_attn/attn_proj) under the split is
+            # validated by the layer that owns the capture, not here: is_hybrid_model is set
+            # by HybridModel only after this validation, so a config check cannot tell the two
+            # split implementations apart. HyperConnectionHybridLayer (HybridStack) plants the
+            # offload synchronization edges at its graph boundary before dispatching to the
+            # split body, so it supports these modules. HyperConnectionTransformerLayer (GPT)
+            # replaces the parent capture for the split without planting them and rejects them
+            # in register_te_cuda_graph.
 
         graph_captures_attention = cuda_graph_captures_attention(self)
 

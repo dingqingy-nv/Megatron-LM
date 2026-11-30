@@ -193,9 +193,11 @@ class HyperConnectionTransformerLayer(
         weight-gradient compute, MoE without EP overlap and an unfused input
         layernorm on exactly that basis, which left the feature reachable by
         almost nothing. Those are left to the guards that already own them --
-        the split's own constraints, attention-scope offloading included, live
-        with ``mhc_recompute_attn_cuda_graph_split`` in TransformerConfig and
-        apply only when that switch is set, and delayed wgrad in particular is
+        the split's own constraints live with ``mhc_recompute_attn_cuda_graph_split``
+        in TransformerConfig and apply only when that switch is set (attention-scope
+        offloading is the exception: it is rejected by
+        ``_reject_split_attention_offload``, since only this GPT split lacks the
+        offload edges), and delayed wgrad in particular is
         *supported*: the capture-order bookkeeping extends a sample's liveness
         window across its wgrad entry.
 
@@ -229,6 +231,55 @@ class HyperConnectionTransformerLayer(
                 "cross-attention: its context output exceeds the split's graph "
                 "output arity."
             )
+
+    def _split_attention_offload_modules(self) -> list:
+        """Attention-scope offload modules this layer would run inside the split graph."""
+        if not (
+            self.config.fine_grained_activation_offloading
+            and self._uses_mhc_recompute_attn_cuda_graph_split()
+            and not isinstance(self.self_attention, IdentityOp)
+        ):
+            return []
+        return [
+            name
+            for name, enabled in (
+                ("attn_proj", getattr(self, "offload_attn_proj", False)),
+                ("core_attn", getattr(self, "offload_core_attn", False)),
+                ("qkv_linear", getattr(self, "offload_qkv_linear", False)),
+            )
+            if enabled
+        ]
+
+    def _reject_split_attention_offload(self) -> None:
+        """Fail closed on attention-scope offloading inside this layer's split capture.
+
+        The split ``_te_cuda_graph_capture`` below replaces the parent capture instead of
+        extending it, so it never plants the offload synchronization edges the parent
+        plants -- ``backward_record()`` on the graph input and ``forward_record()`` after
+        capture -- while replay still hands TE the offload stream and event
+        (``offload_module_in_cuda_graph``). The offload copies could then race the captured
+        attention, corrupting activations silently. HybridStack's split is not affected:
+        ``HyperConnectionHybridLayer._te_cuda_graph_capture`` plants these edges at the
+        wrapper boundary before dispatching to its split body.
+        """
+        attn_scope_offload = self._split_attention_offload_modules()
+        if attn_scope_offload:
+            raise ValueError(
+                f"mhc_recompute_attn_cuda_graph_split is incompatible with offload_modules "
+                f"{sorted(attn_scope_offload)} for {type(self).__name__}: its split capture "
+                f"path omits the offload stream synchronization the full-layer capture path "
+                f"performs, so the offload copies can race the captured attention. Drop "
+                f"{sorted(attn_scope_offload)} from offload_modules, clear "
+                f"mhc_recompute_attn_cuda_graph_split, or use HybridModel, whose mHC split "
+                f"plants the offload edges."
+            )
+
+    def register_te_cuda_graph(self):
+        """Reject split attention offloading before the parent advertises its graph boundary."""
+        # TransformerLayer has built its branches and offload flags by now; the parent
+        # register would set offload_module_in_cuda_graph for exactly these modules.
+        self._reject_split_attention_offload()
+        return super().register_te_cuda_graph()
 
     def __call__(self, *args, **kwargs):
         # Remove the context from kwargs because CUDA graphs cannot accept its live manager.
@@ -447,6 +498,8 @@ class HyperConnectionTransformerLayer(
         if not self._uses_mhc_recompute_attn_cuda_graph_split():
             return super()._te_cuda_graph_capture(*args, **kwargs)
 
+        # Construction already rejects this; re-check at the capture that lacks the edges.
+        self._reject_split_attention_offload()
         self._reconstruct_packed_graph_inputs(kwargs)
         return self._forward_mhc_attention_cuda_graph_consumer(*args, **kwargs)
 
