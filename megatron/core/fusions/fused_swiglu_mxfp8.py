@@ -127,27 +127,32 @@ if HAVE_CUTE_DSL:
             )
         )
 
-    def _le10_mask(w):
-        """(lo <= 10, hi <= 10) of a bf16 pair as fp32 1.0 / 0.0 (NaN -> 0): setp.le.bf16x2."""
+    def _le10_mask(w, inclusive=True):
+        """(lo <= 10, hi <= 10) of a bf16 pair as fp32 1.0 / 0.0 (NaN -> 0): setp.le.bf16x2.
+        inclusive=False uses < (setp.lt), matching a PyTorch whose scalar clamp has strict
+        boundary subgradients (see fused_bias_swiglu._clamp_includes_boundaries)."""
+        op = "le" if inclusive else "lt"
         r = _asm(
             _T.i64(),
             [Int32(w)],
             "{\n\t.reg .pred p, q;\n\t.reg .b32 a, b, c;\n\tmov.b32 c, 1092632864;\n\t"
-            "setp.le.bf16x2 p|q, $1, c;\n\t"
+            f"setp.{op}.bf16x2 p|q, $1, c;\n\t"
             "selp.b32 a, 0f3F800000, 0f00000000, p;\n\tselp.b32 b, 0f3F800000, 0f00000000, q;\n\t"
             "mov.b64 $0, {a, b};\n\t}",
             "=l,r",
         )
         return Int64(r)
 
-    def _abs_le10_mask(w):
-        """(|lo| <= 10, |hi| <= 10) as fp32 1.0 / 0.0 (NaN -> 0), as the Inductor backward."""
+    def _abs_le10_mask(w, inclusive=True):
+        """(|lo| <= 10, |hi| <= 10) as fp32 1.0 / 0.0 (NaN -> 0), as the Inductor backward;
+        inclusive=False uses < (see _le10_mask)."""
+        op = "le" if inclusive else "lt"
         r = _asm(
             _T.i64(),
             [Int32(w)],
             "{\n\t.reg .pred p, q;\n\t.reg .b32 a, b, x, c;\n\tmov.b32 c, 1092632864;\n\t"
             "and.b32 x, $1, 2147450879;\n\t"
-            "setp.le.bf16x2 p|q, x, c;\n\t"
+            f"setp.{op}.bf16x2 p|q, x, c;\n\t"
             "selp.b32 a, 0f3F800000, 0f00000000, p;\n\tselp.b32 b, 0f3F800000, 0f00000000, q;\n\t"
             "mov.b64 $0, {a, b};\n\t}",
             "=l,r",
@@ -365,9 +370,10 @@ if HAVE_CUTE_DSL:
         gCS[cbase + lt * 32] = cutlass.Uint8(my_codes & 255)
         gCS[cbase + lt * 32 + 16] = cutlass.Uint8((my_codes >> 8) & 255)
 
-    def _build(T_, I_, backward, store_dbg, quant_only):
+    def _build(T_, I_, backward, store_dbg, quant_only, inclusive=True):
         """fwd: Y [T, 2I] -> MXFP8 of clamped_swiglu(Y) [T, I].
-        bwd: G [T, I], Y [T, 2I] -> MXFP8 of clamped_swiglu_back(G, Y) [T, 2I].
+        bwd: G [T, I], Y [T, 2I] -> MXFP8 of clamped_swiglu_back(G, Y) [T, 2I]; inclusive picks the
+        clamp-boundary subgradient (<= vs <) of the installed PyTorch's clamped_swiglu_back.
         quant_only (unit tests, fwd only): quantize the gate half Y[:, :I] as given."""
         NW = _num_warps(I_)
         NTH = 32 * NW
@@ -422,10 +428,10 @@ if HAVE_CUTE_DSL:
                         S = _pk(_sigmoid(alo), _sigmoid(ahi))
                         # gate grad: ((g s) (1 + a (1 - s))) b mask1, the Inductor order
                         t3 = _mul2(_mul2(S, G), _sig_term2(S, A))
-                        d1 = _mul2(_mul2(t3, _unpk_bf16(_clip10(y2))), _le10_mask(y1))
+                        d1 = _mul2(_mul2(t3, _unpk_bf16(_clip10(y2))), _le10_mask(y1, inclusive))
                         # linear grad: (silu(a) g) mask2
                         SL = _pk(_silu(alo), _silu(ahi))
-                        d2 = _mul2(_mul2(SL, G), _abs_le10_mask(y2))
+                        d2 = _mul2(_mul2(SL, G), _abs_le10_mask(y2, inclusive))
                         rD[(i, m)] = _bf16x2_of(d1)
                         rD2[(i, m)] = _bf16x2_of(d2)
                 _quant_store(rD, t0, tb, c, lt, lc, K_, T_, gRow, gCol, gRS, gCS, gOut, store_dbg)
@@ -485,10 +491,17 @@ def _launch(y, g, out_mx, out_bf16, backward, quant_only=False):
         _ptr(cutlass.Int32, out),
         cutlass.torch.current_stream(),
     )
-    key = (tokens, inter, backward, out_bf16 is not None, quant_only, _MIN_BLOCKS)
+    # The backward's clamp-boundary subgradient follows the reference clamped_swiglu_back, which
+    # follows the installed PyTorch (inclusive <= or strict <).
+    from megatron.core.fusions.fused_bias_swiglu import _clamp_includes_boundaries
+
+    inclusive = bool(_clamp_includes_boundaries()) if backward else True
+    key = (tokens, inter, backward, out_bf16 is not None, quant_only, _MIN_BLOCKS, inclusive)
     fn = _KERNEL_CACHE.get(key)
     if fn is None:
-        fn = cute.compile(_build(tokens, inter, backward, out_bf16 is not None, quant_only), *args)
+        fn = cute.compile(
+            _build(tokens, inter, backward, out_bf16 is not None, quant_only, inclusive), *args
+        )
         _KERNEL_CACHE[key] = fn
     fn(*args)
     return out_mx
