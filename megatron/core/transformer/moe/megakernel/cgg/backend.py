@@ -4,7 +4,8 @@
 A measurement hook, not the proper integration. MCore owns routing, parameters, DDP, the optimizer and the
 checkpoint format. CGG's driver (``cgg_layer.CggMoE`` from the EPCompOverlap ``cgg-quick-hook`` branch on
 PYTHONPATH) runs dispatch, the routed experts and combine, and reduce-adds the routed weight gradients into
-FP32 ``main_grad`` (H1). The shared expert is MCore's native module, which MoELayer builds and runs
+``main_grad`` (H1): wgrad mode 'accumulate' for an FP32 main_grad, 'accumulate_bf16' for a BF16 one
+(grad_reduce_in_fp32=False; the FP32 dW tile rounds to BF16 and adds into main_grad in BF16). The shared expert is MCore's native module, which MoELayer builds and runs
 (``shared_experts_compute``, so its recompute, TP/GTP sharding and hooks are the native ones). MoELayer hands
 the backend that call as ``shared_expert_fn`` so the backend chooses where it runs: after the routed forward,
 or with DSV4_SEPLACE=1 inside the forward combine window.
@@ -536,8 +537,10 @@ class CGGMegakernel(MegakernelBackend):
         self._gtp_leaders = None
         # The driver's wgrad mode (cgg_layer.WGRAD_MODES): 'accumulate' reduce-adds into main_grad (or, under expert
         # GTP with cgg_egtp_wgrad_overwrite=0, into zeroed scratch); 'overwrite' stores each backward's dW over
-        # expert GTP's per-call scratch, so it needs no zeroing.
+        # expert GTP's per-call scratch, so it needs no zeroing. Without expert GTP the mode follows main_grad's dtype
+        # at the first forward (_resolve_direct_wgrad_mode): 'accumulate' (FP32) or 'accumulate_bf16' (BF16).
         self.wgrad_mode = "accumulate"
+        self._wgrad_mode_resolved = False
         if self.egtp:
             self._gtp_leaders = (
                 _gtp_group_leader(fc1, num_local_experts, "fc1"),
@@ -586,9 +589,28 @@ class CGGMegakernel(MegakernelBackend):
     def autograd_routed_parameters(self) -> tuple[nn.Parameter, ...]:
         return self.routed_fc1_parameters + self.routed_fc2_parameters
 
+    def _resolve_direct_wgrad_mode(self) -> None:
+        """Without expert GTP the driver reduce-adds dW straight into main_grad, so main_grad's dtype picks the wgrad
+        mode: 'accumulate' (FP32 main_grad, H1) or 'accumulate_bf16' (BF16 main_grad, grad_reduce_in_fp32=False).
+        Resolved once, at the first forward that sees main_grad (DDP assigns it before training)."""
+        if self.egtp or self._wgrad_mode_resolved:
+            return
+        grads = [getattr(p, "main_grad", None) for p in self.autograd_routed_parameters]
+        if not grads or any(g is None for g in grads):
+            return
+        dtypes = {g.dtype for g in grads}
+        if dtypes == {torch.float32}:
+            self.wgrad_mode = "accumulate"
+        elif dtypes == {torch.bfloat16}:
+            self.wgrad_mode = "accumulate_bf16"
+        else:
+            raise RuntimeError(f"CGG: routed main_grad dtypes {sorted(map(str, dtypes))}: one of FP32 or BF16")
+        self._wgrad_mode_resolved = True
+
     def driver(self, tokens: int):
         """The process's CGG driver, built at the first forward (collective over the EP group)."""
         global _DRIVER
+        self._resolve_direct_wgrad_mode()
         if _DRIVER is None:
             _load_cgg_from_hook_root()
             try:
@@ -601,8 +623,9 @@ class CGGMegakernel(MegakernelBackend):
             if self.wgrad_mode != "accumulate" and self.wgrad_mode not in getattr(cgg_layer, "WGRAD_MODES", ()):
                 raise RuntimeError(
                     f"CGG wgrad mode {self.wgrad_mode!r} needs a CGG hook with that CggMoE(wgrad_modes=) mode (hook "
-                    "branch cgg-egtp-lean); for an older hook set CGG_EGTP_WGRAD_OVERWRITE=0 and "
-                    "CGG_EGTP_WGRAD_RS_BF16=0"
+                    "branch cgg-egtp-lean; 'accumulate_bf16', a BF16 main_grad: hook branch cgg-bf16-accum); for an "
+                    "older hook set CGG_EGTP_WGRAD_OVERWRITE=0 and CGG_EGTP_WGRAD_RS_BF16=0, or use an FP32 "
+                    "main_grad (grad_reduce_in_fp32=True)"
                 )
             inflight = self._inflight()
             if inflight > 1 and "inflight" not in getattr(cgg_layer.CggMoE.__init__, "__code__").co_varnames:
@@ -1165,10 +1188,13 @@ class _CGGAutograd(torch.autograd.Function):
             mode = {} if module.wgrad_mode == "accumulate" else {"mode": module.wgrad_mode}
             _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads, **mode, **on_slot)
         else:
+            # Straight into main_grad: 'accumulate' (FP32) or 'accumulate_bf16' (BF16), as resolved at the forward.
+            mode = {} if module.wgrad_mode == "accumulate" else {"mode": module.wgrad_mode}
             _DRIVER.set_main_grads(
                 module.layer_index,
                 [_main_grad_buffer(p) for p in module.routed_fc1_parameters],
                 [_main_grad_buffer(p) for p in module.routed_fc2_parameters],
+                **mode,
                 **on_slot,
             )
         grad_output = grad_output.contiguous()
