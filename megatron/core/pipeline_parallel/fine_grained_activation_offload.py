@@ -1853,6 +1853,11 @@ class ChunkOffloadHandler:
     Manages tensor groups, coordinates asynchronous GPU-CPU transfers, and handles synchronization.
     """
 
+    # DSV4 environment switches (set per chunk in __init__); class defaults keep handlers built
+    # without __init__ (unit-test stand-ins) on the default path.
+    _attn_offload_v2 = False
+    _debug_level = 0
+
     # Minimum fraction of the underlying storage bytes a non-contiguous view must
     # cover before offloading the storage instead of gathering the view: the
     # storage path trades D2H/H2D bytes on the copy engines for skipping the
