@@ -26,6 +26,24 @@ element, zeros for an expert without rows) instead of reduce-adding into zeroed 
 CGG_EGTP_WGRAD_OVERWRITE=0: the zeroed scratch, bitwise the same gradients). Opt-in cgg_egtp_wgrad_rs_bf16 /
 CGG_EGTP_WGRAD_RS_BF16=1 (numerics change): the dW rounds once to BF16 in the wgrad epilogue (BF16 scratch) and GTP
 reduce-scatters it in BF16 with the plain reduce-scatter instead of the FP32-accumulating one.
+
+Chunk-wise CUDA graphs (``cuda_graph_impl='chunk_wise'``, Megatron-LM PR #5258; prototype, gap/chunk-cg): each
+pipeline model chunk's decoder block is captured once per microbatch slot, CGG's forward and backward inside it. The
+driver's calls capture as they are (cgg_layer's "CUDA graph capture" contract, hook branch cgg-chunk-cg); this backend
+keeps the host side of that contract:
+- the driver is built, and every routing slot's main_grad tables are bound, by an eager step before the capture
+  (``cuda_graph_warmup_steps >= 1``; a table bind inside a capture raises in the driver);
+- routing slots: a captured forward bakes the slot it took and its backward graph the same one. TE captures in the
+  pipeline schedule's own order (``_order``), so replay liveness equals capture liveness; every slot must be free
+  again when a step starts (checked before the first replay of each step);
+- the MXFP8 weight copies (FC1 rowwise, FC2 columnwise^T, every SF atom) follow the optimizer: a replay runs none of
+  ``forward()``, so ``chunk_graph_pre_replay`` refreshes them eagerly before the first replay of each step, after
+  the block's manual DDP pre-hooks (cgg_chunk_refresh / CGG_CHUNK_REFRESH=replay, default), or the refresh is
+  recorded into every captured forward as MoK does (=capture: about 0.13 ms of copies per layer-microbatch);
+- TE's eager warm-up inside the capture routine feeds constant sample inputs, so every token takes the same route
+  and overflows CGG's receive capacity (the sync-free dispatch traps): those calls route balanced instead
+  (expert = (token * top_k + k) mod experts), their outputs are discarded;
+- expert GTP is refused (as PR #5258 refuses GTP rematerialization).
 """
 
 from __future__ import annotations
@@ -445,7 +463,12 @@ class CGGMegakernel(MegakernelBackend):
         if config.moe_shared_expert_gate:
             raise ValueError("CGG hook does not support the shared-expert gate")
         if config.cuda_graph_impl == "full_iteration":
-            raise ValueError("The CGG hook cannot be CUDA-graph captured (host-side nccl-ep calls per call)")
+            raise ValueError(
+                "The CGG hook is not wired for full-iteration CUDA graphs (its eager per-step weight refresh and "
+                "routing-slot handling are chunk-graph only); use cuda_graph_impl='chunk_wise'"
+            )
+        # Chunk-wise CUDA graphs: CGG runs inside the captured block graphs (module docstring).
+        self.chunk_graphs = config.cuda_graph_impl == "chunk_wise"
         from megatron.core import fp8_utils
 
         if fp8_utils.te_post_all_gather_processing is None:
@@ -534,6 +557,22 @@ class CGGMegakernel(MegakernelBackend):
                 stacklevel=2,
             )
         self._gtp_leaders = None
+        if self.chunk_graphs:
+            if self.egtp:
+                raise ValueError(
+                    "CGG with cuda_graph_impl='chunk_wise': expert GTP is not capturable (its gathers and "
+                    "reduce-scatters report from Python; PR #5258 refuses GTP rematerialization too)"
+                )
+            if (config.cuda_graph_warmup_steps or 0) < 1:
+                raise ValueError(
+                    "CGG with cuda_graph_impl='chunk_wise' needs cuda_graph_warmup_steps >= 1: an eager step builds "
+                    "the driver (nccl-ep group, handles, JIT) and binds every routing slot's main_grad tables "
+                    "before the capture"
+                )
+        self.chunk_refresh = str(option("cgg_chunk_refresh", "CGG_CHUNK_REFRESH", "replay")).lower()
+        if self.chunk_refresh not in ("replay", "capture"):
+            raise ValueError(f"cgg_chunk_refresh must be 'replay' or 'capture', got {self.chunk_refresh!r}")
+        self._balanced_routes = None
         # The driver's wgrad mode (cgg_layer.WGRAD_MODES): 'accumulate' reduce-adds into main_grad (or, under expert
         # GTP with cgg_egtp_wgrad_overwrite=0, into zeroed scratch); 'overwrite' stores each backward's dW over
         # expert GTP's per-call scratch, so it needs no zeroing.
@@ -589,6 +628,11 @@ class CGGMegakernel(MegakernelBackend):
     def driver(self, tokens: int):
         """The process's CGG driver, built at the first forward (collective over the EP group)."""
         global _DRIVER
+        if _DRIVER is None and self.chunk_graphs and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "CGG driver would be built inside a CUDA graph capture: run an eager step first "
+                "(cuda_graph_warmup_steps >= 1)"
+            )
         if _DRIVER is None:
             _load_cgg_from_hook_root()
             try:
@@ -603,6 +647,11 @@ class CGGMegakernel(MegakernelBackend):
                     f"CGG wgrad mode {self.wgrad_mode!r} needs a CGG hook with that CggMoE(wgrad_modes=) mode (hook "
                     "branch cgg-egtp-lean); for an older hook set CGG_EGTP_WGRAD_OVERWRITE=0 and "
                     "CGG_EGTP_WGRAD_RS_BF16=0"
+                )
+            if self.chunk_graphs and not hasattr(cgg_layer, "_refuse_in_capture"):
+                raise RuntimeError(
+                    "CGG with cuda_graph_impl='chunk_wise' needs a CGG hook with the CUDA graph capture contract "
+                    "(hook branch cgg-chunk-cg: capture-checked table writes)"
                 )
             inflight = self._inflight()
             if inflight > 1 and "inflight" not in getattr(cgg_layer.CggMoE.__init__, "__code__").co_varnames:
@@ -765,13 +814,16 @@ class CGGMegakernel(MegakernelBackend):
         self._free_slots.sort()
 
     @torch.no_grad()
-    def refresh_weights(self, driver) -> None:
+    def refresh_weights(self, driver, force: bool = False) -> None:
         """Once per optimizer iteration, exact (no requantization). FC1 forward and dGLU read copies of TE's bytes:
         FC1 rowwise (along H) and FC2 columnwise transposed (along H). FC2 forward and FC1 dgrad read TE's FC2
         rowwise and FC1 columnwise codes in place through the driver's per-expert address tables (set_codes, which
         rewrites them only when an address moves). Every orientation's scales are swizzled into the driver's SF
-        atoms."""
-        if not self.is_first_microbatch:
+        atoms.
+
+        ``force`` (chunk_wise with cgg_chunk_refresh='capture'): refresh regardless of the flag, recorded into the
+        captured forward."""
+        if not (self.is_first_microbatch or force):
             return
         from megatron.core.transformer.moe.megakernel.mok.weights import (
             _require_compact_mxfp8_scales,
@@ -789,7 +841,12 @@ class CGGMegakernel(MegakernelBackend):
         weights.set_codes(fc2_rowwise, fc1_columnwise)
         self.is_first_microbatch = False
         # Twice: at the first refresh and again after an optimizer step (stale columnwise data shows only then).
-        if os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1" and getattr(self, "_weights_checked", 0) < 2:
+        # Host reads: never inside a capture.
+        if (
+            os.environ.get("CGG_HOOK_CHECK_WEIGHTS") == "1"
+            and getattr(self, "_weights_checked", 0) < 2
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             self._check_weights(weights)
             self._weights_checked = getattr(self, "_weights_checked", 0) + 1
 
@@ -830,6 +887,43 @@ class CGGMegakernel(MegakernelBackend):
             ([_te_attr(w2, "_columnwise_scale_inv").view(h // 32, i) for w2 in fc2_weights], weights.fc2_t_atoms),
         ], transposed=True)
         return fc1_columnwise
+
+    # ---- chunk-wise CUDA graphs ----
+
+    def chunk_graph_pre_replay(self) -> None:
+        """Before each replay of the block graph holding this layer (TECudaGraphMixin, after the block's manual
+        DDP pre-hooks): on the step's first replay, refresh the weight copies eagerly (a replay runs none of
+        forward()), and check that every routing slot is free (each captured forward's backward was captured, so no
+        slot is held across steps). A no-op outside chunk_wise."""
+        if not (self.chunk_graphs and self.is_first_microbatch) or _DRIVER is None:
+            return
+        inflight = getattr(_DRIVER, "inflight", 1)
+        if len(self._free_slots) != inflight:
+            raise RuntimeError(
+                f"CGG layer {self.layer_index}: {inflight - len(self._free_slots)} routing slot(s) still held at the "
+                "start of a step: a captured forward without its captured backward"
+            )
+        if self.chunk_refresh == "replay":
+            self.refresh_weights(_DRIVER)
+        else:
+            self.is_first_microbatch = False  # the refresh is recorded in every captured forward
+
+    def _balanced_route(self, top_experts: torch.Tensor) -> torch.Tensor:
+        """A route of the same shape and dtype with every expert equally loaded: token t's k-th choice is expert
+        (t * top_k + k) mod experts (distinct per token while top_k <= experts)."""
+        cached = self._balanced_routes
+        if (
+            cached is None
+            or cached.shape != top_experts.shape
+            or cached.dtype != top_experts.dtype
+            or cached.device != top_experts.device
+        ):
+            tokens, topk = top_experts.shape
+            cached = (
+                torch.arange(tokens * topk, device=top_experts.device, dtype=torch.int64) % self.num_experts
+            ).view(tokens, topk).to(top_experts.dtype)
+            self._balanced_routes = cached
+        return cached
 
     # ---- expert GTP ----
 
@@ -1062,8 +1156,20 @@ class CGGMegakernel(MegakernelBackend):
         routing_map = routing_map.reshape(x.shape[0], -1)
         router_weights, top_experts = routing_map_to_mok_inputs(probs, routing_map, self.topk)
         driver = self.driver(x.shape[0])
+        capturing = self.chunk_graphs and torch.cuda.is_current_stream_capturing()
+        if self.chunk_graphs and not capturing:
+            from megatron.core.transformer.cuda_graphs import is_graph_capturing
+
+            if is_graph_capturing():
+                # TE's eager warm-up of a block (constant sample inputs): route balanced (module docstring).
+                top_experts = self._balanced_route(top_experts)
         if self.egtp:
             self.refresh_weights_egtp_forward(driver)
+        elif capturing:
+            # The capture records the refresh only with cgg_chunk_refresh='capture'; with 'replay' the step's first
+            # replay refreshes eagerly (chunk_graph_pre_replay).
+            if self.chunk_refresh == "capture":
+                self.refresh_weights(driver, force=True)
         else:
             self.refresh_weights(driver)
         # A forward that autograd will differentiate holds a routing slot until its backward (the driver's handle and
@@ -1165,12 +1271,15 @@ class _CGGAutograd(torch.autograd.Function):
             mode = {} if module.wgrad_mode == "accumulate" else {"mode": module.wgrad_mode}
             _DRIVER.update_main_grads(module.layer_index, fc1_wgrads, fc2_wgrads, **mode, **on_slot)
         else:
-            _DRIVER.set_main_grads(
-                module.layer_index,
-                [_main_grad_buffer(p) for p in module.routed_fc1_parameters],
-                [_main_grad_buffer(p) for p in module.routed_fc2_parameters],
-                **on_slot,
-            )
+            fc1_grads = [_main_grad_buffer(p) for p in module.routed_fc1_parameters]
+            fc2_grads = [_main_grad_buffer(p) for p in module.routed_fc2_parameters]
+            if module.chunk_graphs and not torch.cuda.is_current_stream_capturing():
+                # Bind every routing slot's tables eagerly: a capture may not write them (the driver raises).
+                for other in range(getattr(_DRIVER, "inflight", 1)):
+                    _DRIVER.set_main_grads(
+                        module.layer_index, fc1_grads, fc2_grads, **({"slot": other} if other else {})
+                    )
+            _DRIVER.set_main_grads(module.layer_index, fc1_grads, fc2_grads, **on_slot)
         grad_output = grad_output.contiguous()
         d_x = torch.empty_like(grad_output)
         d_router_weights = torch.empty(

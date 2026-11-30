@@ -778,6 +778,10 @@ class TECudaGraphMixin:
 
         for hook, hook_args in self.te_cuda_graph_manual_hooks:
             hook(*hook_args)
+        # Eager work a replay would otherwise skip, after the parameter pre-hooks above (a MoE megakernel's
+        # per-step weight refresh under chunk-wise graphs: CGGMegakernel.chunk_graph_pre_replay).
+        for pre_replay in self._te_cuda_graph_pre_replay_fns():
+            pre_replay()
         # GTP prefetches can read weights owned by other modules (the next graphed layer's first
         # weight); the manual hooks above only publish this callable's own modules.
         gtp_params = getattr(self, "_te_cuda_graph_gtp_params_to_ensure_ready", ())
@@ -788,6 +792,18 @@ class TECudaGraphMixin:
         if gtp_plan and torch.is_grad_enabled():
             _register_gtp_grad_ready_after_replay(outputs, gtp_plan)
         return outputs
+
+    def _te_cuda_graph_pre_replay_fns(self):
+        """``chunk_graph_pre_replay`` of the modules under this callable, collected once."""
+        fns = getattr(self, "_te_cuda_graph_pre_replay_cache", None)
+        if fns is None:
+            fns = tuple(
+                module.chunk_graph_pre_replay
+                for module in self.modules()
+                if callable(getattr(module, "chunk_graph_pre_replay", None))
+            )
+            self._te_cuda_graph_pre_replay_cache = fns
+        return fns
 
     def _get_te_cuda_graph_replay_args(self, hidden_states: torch.Tensor, *args, **kwargs):
         """Validate the module's tensor inputs and add TE execution metadata."""
