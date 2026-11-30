@@ -340,6 +340,162 @@ def p2p_push(
     )
 
 
+@triton.jit
+def _p2p_push2_kernel(
+    src0,
+    out0,
+    my0,
+    send0,
+    recv0,
+    has_send0,
+    has_recv0,
+    zero_out0,
+    src1,
+    out1,
+    my1,
+    send1,
+    recv1,
+    has_send1,
+    has_recv1,
+    zero_out1,
+    n_words,
+    chunk,
+    flag_off_words,
+    BLOCK: tl.constexpr,
+):
+    """Two independent ``_p2p_push_kernel`` transfers (own buffers and flags) in one launch.
+
+    Block b moves chunk b of both directions: both send phases first (each waits only on
+    the ack of the previous call), then both receive phases, so one direction's flag round
+    trip overlaps the other's and the launch count halves. The per-direction protocol is
+    exactly the single-direction kernel's.
+    """
+    b = tl.program_id(0)
+    nb = tl.num_programs(0)
+    tid = get_flat_tid()
+    lane = tl.arange(0, 2)
+    lane0 = (lane == 0).to(tl.int32)
+    flags0 = (my0 + flag_off_words).to(tl.pointer_type(tl.int32))
+    flags1 = (my1 + flag_off_words).to(tl.pointer_type(tl.int32))
+    start = b * chunk
+    offs = tl.arange(0, BLOCK)
+
+    # Send phases (direction 0, then 1).
+    if has_send0 != 0:
+        peer_flags0 = (send0 + flag_off_words).to(tl.pointer_type(tl.int32))
+        if tid < 2:
+            _wait(flags0 + nb + b + lane * 0, lane0, "ack0")
+        sync_threads()
+        for off in range(0, chunk, BLOCK):
+            idx = start + off + offs
+            m = idx < n_words
+            v = tl.load(src0 + idx, mask=m)
+            tl.store(send0 + idx, v, mask=m)
+        sync_threads()
+        if tid < 2:
+            _signal(peer_flags0 + b + lane * 0, lane0, "data0")
+    if has_send1 != 0:
+        peer_flags1 = (send1 + flag_off_words).to(tl.pointer_type(tl.int32))
+        if tid < 2:
+            _wait(flags1 + nb + b + lane * 0, lane0, "ack1")
+        sync_threads()
+        for off in range(0, chunk, BLOCK):
+            idx = start + off + offs
+            m = idx < n_words
+            v = tl.load(src1 + idx, mask=m)
+            tl.store(send1 + idx, v, mask=m)
+        sync_threads()
+        if tid < 2:
+            _signal(peer_flags1 + b + lane * 0, lane0, "data1")
+
+    # Receive phases.
+    if has_recv0 != 0:
+        src_flags0 = (recv0 + flag_off_words).to(tl.pointer_type(tl.int32))
+        if tid < 2:
+            _wait(flags0 + b + lane * 0, lane0, "rdata0")
+        sync_threads()
+        for off in range(0, chunk, BLOCK):
+            idx = start + off + offs
+            m = idx < n_words
+            v = tl.load(my0 + idx, mask=m, cache_modifier=".cv")
+            tl.store(out0 + idx, v, mask=m)
+        sync_threads()
+        if tid < 2:
+            _signal(src_flags0 + nb + b + lane * 0, lane0, "rack0")
+    elif zero_out0 != 0:
+        for off in range(0, chunk, BLOCK):
+            idx = start + off + offs
+            m = idx < n_words
+            tl.store(out0 + idx, tl.zeros([BLOCK], dtype=tl.int64), mask=m)
+    if has_recv1 != 0:
+        src_flags1 = (recv1 + flag_off_words).to(tl.pointer_type(tl.int32))
+        if tid < 2:
+            _wait(flags1 + b + lane * 0, lane0, "rdata1")
+        sync_threads()
+        for off in range(0, chunk, BLOCK):
+            idx = start + off + offs
+            m = idx < n_words
+            v = tl.load(my1 + idx, mask=m, cache_modifier=".cv")
+            tl.store(out1 + idx, v, mask=m)
+        sync_threads()
+        if tid < 2:
+            _signal(src_flags1 + nb + b + lane * 0, lane0, "rack1")
+    elif zero_out1 != 0:
+        for off in range(0, chunk, BLOCK):
+            idx = start + off + offs
+            m = idx < n_words
+            tl.store(out1 + idx, tl.zeros([BLOCK], dtype=tl.int64), mask=m)
+
+
+def _p2p_state(ref: torch.Tensor, group, send_to: int, recv_from: int, purpose: str):
+    nbytes = ref.numel() * ref.element_size()
+    assert nbytes % 8 == 0, nbytes
+    n_words = nbytes // 8
+    block = P2P_BLOCK
+    nb = P2P_BLOCKS if P2P_BLOCKS > 0 else -(-n_words // block)
+    chunk = -(-n_words // nb)
+    chunk = -(-chunk // block) * block
+    key = (group.group_name, purpose, n_words, nb)
+    st = _P2P_BUFFERS.get(key)
+    if st is None:
+        st = _P2PBuffer(group, n_words, nb, send_to, recv_from)
+        _P2P_BUFFERS[key] = st
+    assert (st.has_send == 1) == (send_to >= 0) and (st.has_recv == 1) == (recv_from >= 0)
+    return st, n_words, nb, chunk
+
+
+def p2p_push2(dir0: Tuple, dir1: Tuple, group):
+    """Two :func:`p2p_push` transfers of equal byte size in one kernel launch.
+
+    Each direction is ``(send, out, send_to, recv_from, purpose, zero_out)`` with the
+    :func:`p2p_push` meaning (group-local ranks, -1 for none) and its own symmetric buffer
+    and flags (keyed on ``purpose``), so the protocol per direction is unchanged. Used by
+    the DSV4_ZZ head/tail boundary exchange (head chain r -> r+1 and tail chain r -> r-1).
+    """
+    states = []
+    for send, out, send_to, recv_from, purpose, _ in (dir0, dir1):
+        ref = send if send is not None else out
+        states.append(_p2p_state(ref, group, send_to, recv_from, purpose))
+    (st0, n0, nb0, chunk0), (st1, n1, nb1, chunk1) = states
+    if (n0, nb0, chunk0) != (n1, nb1, chunk1) or st0.flag_off_words != st1.flag_off_words:
+        raise ValueError("p2p_push2 needs equal byte sizes in both directions")
+    args = []
+    for (send, out, _, _, _, zero_out), st in ((dir0, st0), (dir1, st1)):
+        args += [
+            send.view(-1).view(torch.int64) if send is not None else st.buf,
+            out.view(-1).view(torch.int64) if out is not None else st.buf,
+            st.buf,
+            st.send_buf,
+            st.recv_buf,
+            st.has_send,
+            st.has_recv,
+            1 if zero_out else 0,
+        ]
+    _p2p_push2_kernel[(nb0,)](
+        *args, n0, chunk0, st0.flag_off_words, BLOCK=P2P_BLOCK, num_warps=P2P_WARPS
+    )
+
+
 def boundary_forward(tensor: torch.Tensor, d_window: int, group) -> torch.Tensor:
     """Symmetric-memory form of the forward boundary exchange: rows ``tensor[-d_window:]`` go
     to rank r+1; rank r receives rank r-1's rows (zeros on rank 0)."""

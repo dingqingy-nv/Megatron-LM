@@ -29,10 +29,12 @@ from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     cp_utils,
     indexer_qpath_kernels,
+    headtail_layout,
     thd_layout_kernels,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.aligned_hca import (
     aligned_hca_cp_rank,
+    aligned_hca_headtail_desc,
 )
 from megatron.core.transformer.experimental_attention_variant.csa_utils.fused_compressor import (
     maybe_compress_thd_fused,
@@ -1370,18 +1372,19 @@ class Compressor(MegatronModule):
         if pre_compacted_hidden is not None:
             x = pre_compacted_hidden
         elif self._cp_requires_single_projection():
-            x, *_ = cp_utils.prepare_cp_compressor_input(
-                x,
-                boundary_hidden,
-                cu_seqlens,
-                layout.global_start,
-                layout.cp_size,
-                self.compress_ratio,
+            x = headtail_layout.prepare_cp_compressor_hidden(
+                x, boundary_hidden, cu_seqlens, layout, self.compress_ratio
             )
         else:
             if boundary_hidden.shape[0] < layout.boundary_rows:
                 raise ValueError("CP boundary is shorter than the compressor halo.")
-            boundary = boundary_hidden[-layout.boundary_rows :]
+            if layout.headtail is not None:
+                # DSV4_ZZ: [bA | bB] boundary; project both segments' halos together.
+                boundary = headtail_layout.compressor_halo(
+                    boundary_hidden, layout.boundary_rows // 2
+                )
+            else:
+                boundary = boundary_hidden[-layout.boundary_rows :]
             projections = []
             with get_fp8_disabled_context(self.config):
                 for linear in linears:
@@ -2070,6 +2073,7 @@ class _OutputInverseRope:
         sbhd_batch_size: Optional[int] = None,
         thd_cp_global_start: Optional[int] = None,
         thd_cp_rows: Optional[int] = None,
+        thd_cp_position_ids: Optional[torch.Tensor] = None,
     ):
         if attn.rotary_pos_emb is None:
             raise ValueError(
@@ -2083,9 +2087,11 @@ class _OutputInverseRope:
         self.cu_seqlens_q = cu_seqlens_q
         self.max_seqlen = rope_seqlen if packed_seq else None
         self.thd_cp_global_start = thd_cp_global_start
+        # DSV4_ZZ head/tail CP: explicit row positions replace the contiguous global start.
+        self.thd_cp_position_ids = thd_cp_position_ids
 
-        position_ids = None
-        if thd_cp_global_start is not None:
+        position_ids = thd_cp_position_ids
+        if position_ids is None and thd_cp_global_start is not None:
             position_ids = cp_utils.thd_cp_position_ids(
                 cu_seqlens_q, thd_cp_global_start, thd_cp_rows
             )
@@ -2118,7 +2124,7 @@ class _OutputInverseRope:
         Args:
             x: ``(sq, b, np, head_dim)`` for sbhd, ``(rows, np, head_dim)`` for thd.
         """
-        if self.thd_cp_global_start is not None:
+        if self.thd_cp_global_start is not None or self.thd_cp_position_ids is not None:
             if self.fused_params is not None:
                 return cp_utils.apply_thd_cp_local_rope_fused(
                     x,
@@ -2129,6 +2135,7 @@ class _OutputInverseRope:
                     self.cu_seqlens_q,
                     self.thd_cp_global_start,
                     inverse=True,
+                    position_ids=self.thd_cp_position_ids,
                 )
             return cp_utils.apply_thd_cp_local_rope_unfused(
                 x,
@@ -2139,6 +2146,7 @@ class _OutputInverseRope:
                 self.thd_cp_global_start,
                 self.config,
                 inverse=True,
+                position_ids=self.thd_cp_position_ids,
             )
 
         if self.fused_params is not None:
@@ -3006,7 +3014,7 @@ class CompressedSparseAttention(MegatronModule):
         qkv_format = packed_seq_params.qkv_format if packed_seq_params is not None else None
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("CompressedSparseAttention with CP requires qkv_format='thd'.")
-        if cp_size > 1 and packed_seq_params.cp_partition_mode != "contiguous":
+        if cp_size > 1 and packed_seq_params.cp_partition_mode not in ("contiguous", "headtail"):
             raise ValueError(
                 "CompressedSparseAttention requires cp_partition_mode='contiguous'. "
                 "CP partition conversion must be handled before entering CSA."
@@ -3585,15 +3593,21 @@ class CompressedSparseAttention(MegatronModule):
         nvtx_range_push("dsv4_cpd1_hca_kv_compressor")
         # Same row maps, optional single-projection compaction and compressor call as the
         # default HCA path in _forward_thd_cp (Steps 3 and 5).
-        compressor_layout = thd_layout_kernels.build_cp_compressor_layout(
-            cu_seqlens, global_start, l_local, cp_size, ratio
-        )
+        if headtail_layout.is_headtail(packed_seq_params):
+            # DSV4_ZZ: both segments' row maps in one layout (virtual CP 2N slices).
+            compressor_layout = headtail_layout.build_cp_compressor_layout_headtail(
+                cu_seqlens, headtail_layout.make_layout(cp_group, l_local), ratio
+            )
+        else:
+            compressor_layout = thd_layout_kernels.build_cp_compressor_layout(
+                cu_seqlens, global_start, l_local, cp_size, ratio
+            )
         cu_seqlens_compressed = compressor_layout.cu_seqlens_compressed
         seq_to_rank_row = compressor_layout.seq_to_rank_row
         hidden_compact = None
         if self.compressor._cp_requires_single_projection():
-            hidden_compact, *_ = cp_utils.prepare_cp_compressor_input(
-                x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio
+            hidden_compact = headtail_layout.prepare_cp_compressor_hidden(
+                x, boundary_hidden, cu_seqlens, compressor_layout, ratio
             )
         compressed_kv_local, _ = self.compressor._forward_thd_cp(
             x,
@@ -3704,6 +3718,15 @@ class CompressedSparseAttention(MegatronModule):
 
         # ---- Step 2: local CP rows, local KV, and boundary tensors ------------
         global_start = cp_rank * l_local
+        # DSV4_ZZ head/tail CP: rank r holds chunks r and 2N-1-r; every per-row step below
+        # runs once per segment as a virtual contiguous CP-2N slice (headtail_layout).
+        zz_layout = zz_q_pos = None
+        if headtail_layout.is_headtail(packed_seq_params):
+            zz_layout = headtail_layout.make_layout(cp_group, l_local)
+            # Reuses the hybrid attention's positions for this microbatch (one launch).
+            zz_q_pos, _ = headtail_layout.cached_positions(
+                packed_seq_params, cu_seqlens, zz_layout, None
+            )
         # Self-attention only on this path, so the q cu_seqlens double as the kv
         # ones and keep the CP row-to-position mapping self-consistent.
         out_rope = _OutputInverseRope(
@@ -3712,8 +3735,9 @@ class CompressedSparseAttention(MegatronModule):
             rope_seqlen=max_seqlen_q,
             packed_seq=True,
             cu_seqlens_q=cu_seqlens,
-            thd_cp_global_start=global_start,
+            thd_cp_global_start=None if zz_layout is not None else global_start,
             thd_cp_rows=l_local,
+            thd_cp_position_ids=zz_q_pos,
         )
         kv_local = key.squeeze(-2).squeeze(1)
         if boundary_hidden is None or boundary_kv is None:
@@ -3764,17 +3788,24 @@ class CompressedSparseAttention(MegatronModule):
             # Keep high-dimensional hidden states in their original storage.
             # Both compressors project first, then compact their narrow KV/gate
             # with these maps. Pooling, RoPE and gathered row ownership are unchanged.
-            compressor_layout = thd_layout_kernels.build_cp_compressor_layout(
-                cu_seqlens, global_start, l_local, cp_size, ratio
-            )
+            if zz_layout is not None:
+                # DSV4_ZZ: both segments' row maps in one layout (virtual CP 2N slices);
+                # seq_to_rank_row addresses the physical [pA | pB] rank-major rows.
+                compressor_layout = headtail_layout.build_cp_compressor_layout_headtail(
+                    cu_seqlens, zz_layout, ratio
+                )
+            else:
+                compressor_layout = thd_layout_kernels.build_cp_compressor_layout(
+                    cu_seqlens, global_start, l_local, cp_size, ratio
+                )
             cu_seqlens_compressed = compressor_layout.cu_seqlens_compressed
             seq_to_rank_row = compressor_layout.seq_to_rank_row
             hidden_compact = None
             if self.compressor._cp_requires_single_projection() or (
                 indexer is not None and indexer.compressor._cp_requires_single_projection()
             ):
-                hidden_compact, *_ = cp_utils.prepare_cp_compressor_input(
-                    x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio
+                hidden_compact = headtail_layout.prepare_cp_compressor_hidden(
+                    x, boundary_hidden, cu_seqlens, compressor_layout, ratio
                 )
 
             if indexer is not None:
@@ -3909,6 +3940,7 @@ class CompressedSparseAttention(MegatronModule):
                                 rotary_pos_sin,
                                 cu_seqlens,
                                 global_start,
+                                positions=zz_q_pos,
                             )
                         else:
                             q_indexer_cp = cp_utils.apply_thd_cp_local_rope_fused(
@@ -3919,6 +3951,7 @@ class CompressedSparseAttention(MegatronModule):
                                 indexer.qk_pos_emb_head_dim,
                                 cu_seqlens,
                                 global_start,
+                                position_ids=zz_q_pos,
                             )
                             q_indexer_cp = rotate_activation(q_indexer_cp)
                     else:
@@ -3934,6 +3967,7 @@ class CompressedSparseAttention(MegatronModule):
                             cu_seqlens,
                             global_start,
                             self.config,
+                            position_ids=zz_q_pos,
                         )
                         q_indexer_cp = rotate_activation(q_indexer_cp)
                 weights_indexer_cp, _ = indexer.linear_weights_proj(indexer_x)
@@ -3994,7 +4028,29 @@ class CompressedSparseAttention(MegatronModule):
                 seq_major_k_rows = seq_to_rank_row.shape[0]
                 # Each top-k entry is still a logical compressed id within that
                 # query's sequence (on both the balanced and the reference path).
-                if use_balance:
+                if zz_layout is not None:
+                    # DSV4_ZZ: one contiguous top-k call per segment (head rows at
+                    # virtual start vA*C, tail rows at vB*C); no A2A.
+                    compressed_topk, indexer_layout, compact_indexer_predict, k_indexer_seq_major = (
+                        headtail_layout.compute_indexer_topk_headtail(
+                            self,
+                            zz_layout,
+                            q_indexer_cp,
+                            weights_indexer_cp,
+                            k_indexer_rank_major,
+                            seq_to_rank_row,
+                            cu_seqlens,
+                            cu_seqlens_compressed,
+                            ratio,
+                            max_seqlen_q,
+                            return_softmax_if_fused=(
+                                training_with_grad
+                                and sparse_indexer_loss
+                                and indexer_loss_coeff > 0
+                            ),
+                        )
+                    )
+                elif use_balance:
                     k_indexer_seq_major = torch.index_select(
                         k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
                     )
@@ -4169,24 +4225,50 @@ class CompressedSparseAttention(MegatronModule):
         # addresses the rank-major compressed buffers without kv_full_thd's
         # compressed base, while topk_idxs addresses final rows in kv_full_thd.
         # The same row scan also emits the CUDA-graph padding mask when needed.
-        topk_idxs, topk_length, indexer_topk_rank_major, q_padding_mask = (
-            thd_layout_kernels.build_attention_indices(
-                cu_seqlens,
-                global_start,
-                l_local,
-                d_window,
-                self.window_size,
-                ratio,
-                compressed_width,
-                compressed_topk,
-                cu_seqlens_compressed=cu_seqlens_compressed,
-                seq_to_rank_row=seq_to_rank_row,
-                for_indexer_loss=use_indexer_loss,
-                compressed_rows=compressed_kv_rank_major.shape[0],
-                cu_seqlens_unpadded=cu_seqlens_q_unpadded,
-                output_alignment=(get_flash_mla_topk_alignment() if self.use_fused_kernels else 1),
+        if zz_layout is not None:
+            # DSV4_ZZ: kv_full_thd is [bA | bB | segA | segB | compressed]; d_window
+            # (= boundary_hidden rows) is 2d here, so d_window + l_local is still the
+            # compressed base used below.
+            topk_idxs, topk_length, indexer_topk_rank_major, q_padding_mask = (
+                headtail_layout.build_attention_indices_headtail(
+                    cu_seqlens,
+                    zz_layout,
+                    d_window // 2,
+                    self.window_size,
+                    ratio,
+                    compressed_width,
+                    compressed_topk,
+                    cu_seqlens_compressed=cu_seqlens_compressed,
+                    seq_to_rank_row=seq_to_rank_row,
+                    for_indexer_loss=use_indexer_loss,
+                    compressed_rows=compressed_kv_rank_major.shape[0],
+                    cu_seqlens_unpadded=cu_seqlens_q_unpadded,
+                    output_alignment=(
+                        get_flash_mla_topk_alignment() if self.use_fused_kernels else 1
+                    ),
+                )
             )
-        )
+        else:
+            topk_idxs, topk_length, indexer_topk_rank_major, q_padding_mask = (
+                thd_layout_kernels.build_attention_indices(
+                    cu_seqlens,
+                    global_start,
+                    l_local,
+                    d_window,
+                    self.window_size,
+                    ratio,
+                    compressed_width,
+                    compressed_topk,
+                    cu_seqlens_compressed=cu_seqlens_compressed,
+                    seq_to_rank_row=seq_to_rank_row,
+                    for_indexer_loss=use_indexer_loss,
+                    compressed_rows=compressed_kv_rank_major.shape[0],
+                    cu_seqlens_unpadded=cu_seqlens_q_unpadded,
+                    output_alignment=(
+                        get_flash_mla_topk_alignment() if self.use_fused_kernels else 1
+                    ),
+                )
+            )
         # Only the fused Functions can rotate in place; see :meth:`forward`.
         fused_out_rope = out_rope.fused_params if self.use_fused_kernels else None
 
@@ -4276,7 +4358,30 @@ class CompressedSparseAttention(MegatronModule):
         # ---- Step 7b: sparse attention path ----------------------------------
         if self.use_fused_kernels:
             hca_cp_rank = None
-            if self.config.hca_aligned_backward and indexer is None and torch.is_grad_enabled():
+            hca_cp_size = cp_size
+            if (
+                self.config.hca_aligned_backward
+                and indexer is None
+                and torch.is_grad_enabled()
+                and zz_layout is not None
+            ):
+                # DSV4_ZZ: two aligned calls (virtual ranks r and 2N-1-r of CP 2N).
+                # A None descriptor on an HCA layer is reported by aligned_hca (one
+                # [DSV4_ZZ] FALLBACK line per reason and layer, counted; raises under
+                # DSV4_ZZ_STRICT=1) instead of silently running the generic backward.
+                hca_cp_rank = aligned_hca_headtail_desc(
+                    query,
+                    kv_full_thd,
+                    packed_seq_params,
+                    cp_group,
+                    window_size=self.window_size,
+                    compress_ratio=ratio,
+                    boundary_rows=d_window,
+                    layer_number=self.layer_number,
+                )
+                if hca_cp_rank is not None:
+                    hca_cp_size = 2 * cp_size
+            elif self.config.hca_aligned_backward and indexer is None and torch.is_grad_enabled():
                 hca_cp_rank = aligned_hca_cp_rank(
                     query,
                     kv_full_thd,
@@ -4299,7 +4404,7 @@ class CompressedSparseAttention(MegatronModule):
                 deterministic=self.config.deterministic_mode,
                 cuda_graph=self.config.cuda_graph_impl != "none",
                 hca_cp_rank=hca_cp_rank,
-                hca_cp_size=cp_size,
+                hca_cp_size=hca_cp_size,
             )
         else:
             output = unfused_compressed_sparse_attn(

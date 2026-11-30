@@ -43,7 +43,10 @@ from megatron.core.transformer.experimental_attention_variant.csa import (
     _build_csa_submodule,
     dsv4_gtp_remat_kwargs,
 )
-from megatron.core.transformer.experimental_attention_variant.csa_utils import cp_utils
+from megatron.core.transformer.experimental_attention_variant.csa_utils import (
+    cp_utils,
+    headtail_layout,
+)
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module
@@ -650,12 +653,22 @@ class DSv4HybridAttention(Attention):
         if cp_size > 1 and qkv_format != 'thd':
             raise ValueError("DSv4 Hybrid with CP requires qkv_format='thd'.")
         use_thd_cp = cp_size > 1 and qkv_format == 'thd'
-        if use_thd_cp and packed_seq_params.cp_partition_mode != "contiguous":
+        if use_thd_cp and packed_seq_params.cp_partition_mode not in ("contiguous", "headtail"):
             raise ValueError("DSv4 THD CP requires a contiguous CP partition.")
         self.pg_collection.cp = cp_group
+        _zz_dump = headtail_layout.debug_dump_wanted(self.layer_number)
+        _zz_dump_in = hidden_states if _zz_dump else None
 
         boundary_hidden = None
-        if use_thd_cp:
+        if use_thd_cp and headtail_layout.is_headtail(packed_seq_params):
+            # DSV4_ZZ head/tail layout: two boundaries [bA | bB] from ranks r-1 and r+1.
+            boundary_hidden, hidden_states = headtail_layout.exchange_boundary_hidden_headtail(
+                hidden_states,
+                self._dsv4_compress_ratio,
+                self.config.csa_window_size,
+                self.pg_collection.cp,
+            )
+        elif use_thd_cp:
             # Later consumers use the returned alias of hidden_states, so the boundary
             # gradient goes into the tail rows of their summed gradient in place.
             boundary_hidden, hidden_states = cp_utils.exchange_cp_boundary_hidden(
@@ -742,10 +755,19 @@ class DSv4HybridAttention(Attention):
         # =================
         # Output. [sq, b, h]
         # =================
+        _zz_dump_core = core_attn_out.detach().float().cpu() if _zz_dump else None
         attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
         with attn_proj_manager as core_attn_out:
             output, bias = self.linear_proj(core_attn_out)
         output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
+        if _zz_dump:
+            # DSV4_ZZ_DUMP_DIR (debug only): model-level virtual-CP oracle of the review.
+            headtail_layout.debug_dump(
+                self.layer_number,
+                dict(hidden_in=_zz_dump_in, core_attn_out=_zz_dump_core, output=output),
+                packed_seq_params,
+                cp_group,
+            )
 
         self.pg_collection.cp = _orig_cp_group
         return output, bias
@@ -998,6 +1020,26 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
             cu_seqlens_q = cu_seqlens_kv = None
             rope_max_seqlen_q = rope_max_seqlen_kv = None
 
+        # DSV4_ZZ head/tail CP: explicit per-row positions replace ``cp_rank * rows``.
+        # Deterministic from cu_seqlens, so the mla_up_proj recompute sees equal values.
+        # One launch per microbatch in eager (cached on packed_seq_params and reused by
+        # every layer and by CSA); one launch per attention graph under CUDA graphs.
+        zz_q_pos = zz_kv_pos = None
+        if (
+            packed_seq
+            and headtail_layout.is_headtail(packed_seq_params)
+            and self.pg_collection.cp.size() > 1
+        ):
+            zz_layout = headtail_layout.make_layout(
+                self.pg_collection.cp, hidden_states.shape[0]
+            )
+            zz_q_pos, zz_kv_pos = headtail_layout.cached_positions(
+                packed_seq_params,
+                cu_seqlens_q,
+                zz_layout,
+                0 if boundary_hidden is None else boundary_hidden.shape[0] // 2,
+            )
+
         # =========================================
         # QKV down projection and layernorm
         # =========================================
@@ -1099,6 +1141,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         self.num_attention_heads_per_partition,
                         self.config.qk_pos_emb_head_dim,
                     ),
+                    positions=zz_q_pos,
                 )
             else:
                 # q: [num_tokens, n, q_head_dim]
@@ -1134,6 +1177,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                             self.config.qk_pos_emb_head_dim,
                             cu_seqlens_q,
                             global_start,
+                            position_ids=zz_q_pos,
                         )
                     kv = kv.unsqueeze(-2)
                     kv = cp_utils.apply_thd_cp_local_rope_fused(
@@ -1144,6 +1188,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         self.config.qk_pos_emb_head_dim,
                         cu_seqlens_q,
                         global_start - boundary_rows,
+                        position_ids=zz_kv_pos,
                     )
                     if boundary_kv_compressed is not None:
                         boundary_kv = kv[:boundary_rows]
@@ -1186,6 +1231,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         cu_seqlens_q,
                         global_start,
                         self.config,
+                        position_ids=zz_q_pos,
                     )
                     kv = cp_utils.apply_thd_cp_local_rope_unfused(
                         kv.unsqueeze(-2),
@@ -1195,6 +1241,7 @@ class DSv4HybridSelfAttention(DSv4HybridAttention):
                         cu_seqlens_kv,
                         global_start - boundary_rows,
                         self.config,
+                        position_ids=zz_kv_pos,
                     )
                     if boundary_kv_compressed is not None:
                         boundary_kv = kv[:boundary_rows]

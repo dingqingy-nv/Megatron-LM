@@ -71,7 +71,12 @@ from . import (
     thd_indexer_kernels,
     thd_layout_kernels,
 )
-from .aligned_hca import aligned_hca_backward, aligned_hca_backward_rotated_delta
+from .aligned_hca import (
+    HeadTailHCADesc,
+    aligned_hca_backward,
+    aligned_hca_backward_headtail,
+    aligned_hca_backward_rotated_delta,
+)
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
 # ---------------------------------------------------------------------------
@@ -2004,6 +2009,34 @@ class CSASparseAttnFunc(torch.autograd.Function):
             kv = torch.cat((boundary_kv, local_kv, compressed_kv), dim=0)
         else:
             q, kv, attn_sink, topk_idxs, out, lse = ctx.saved_tensors
+
+        if isinstance(ctx.hca_cp_rank, HeadTailHCADesc):
+            # DSV4_ZZ head/tail: one stock aligned HCA call per segment (virtual ranks
+            # r and 2N-1-r of CP 2N); see aligned_hca_backward_headtail.
+            out_rot = dO_rot = None
+            if ctx.out_rope is not None and os.environ.get("DSV4_X10", "0") == "1":
+                dO_rot = dO.contiguous()
+                dO_unrot = torch.empty_like(dO_rot)
+                ctx.out_rope.undo(dO_rot, out=dO_unrot)
+                out_rot, dO = out, dO_unrot
+                out_plain = out
+            else:
+                out_plain, dO = undo_output_rope_for_backward(ctx.out_rope, out, dO)
+            result = aligned_hca_backward_headtail(
+                q,
+                kv,
+                out_plain,
+                dO,
+                lse,
+                attn_sink,
+                desc=ctx.hca_cp_rank,
+                softmax_scale=ctx.softmax_scale,
+                out_rot=out_rot,
+                dout_rot=dO_rot,
+            )
+            dq, dkv, d_sink = result["dq"], result["dkv"], result["d_sink"]
+            gradients = (dq, dkv, d_sink) + (None,) * 10
+            return gradients[: ctx.num_forward_inputs]
 
         if (
             ctx.hca_cp_rank is not None
