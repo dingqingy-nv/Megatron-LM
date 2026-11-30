@@ -143,6 +143,19 @@ class HyperConnectionHybridLayer(TECudaGraphMixin, GraphableMegatronModule):
                 "Hybrid mHC attention CUDA Graph split requires an attention-only "
                 "TransformerLayer with IdentityOp cross-attention and MLP."
             )
+        if self._uses_mhc_recompute_attn_cuda_graph_split() and getattr(
+            layer, 'offload_qkv_linear', False
+        ):
+            # Under the split the attention input is the static graph input that the eager mHC
+            # aggregate writes and the eager BDA and mHC recompute read back. qkv_linear offload
+            # would copy that persistent buffer (no memory saved) or, for MLA, free it with
+            # forced_released_tensors=[hidden_states] inside the capture. core_attn and
+            # attn_proj only offload graph-internal activations.
+            raise ValueError(
+                "Hybrid mHC attention CUDA Graph split does not support offload_modules "
+                "'qkv_linear': its input is the eager-written static graph input. Offload "
+                "'core_attn'/'attn_proj' only, or clear mhc_recompute_attn_cuda_graph_split."
+            )
         self._offload_module_in_cuda_graph_cached: Optional[bool] = None
         self.hyper_connection = HyperConnectionModule(config=config, layer_number=self.layer_number)
         # This wrapper is the TE graph callable, so it owns the captured offload event

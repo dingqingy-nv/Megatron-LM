@@ -2054,6 +2054,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         cg_index = microbatch_idx % len(self.te_cuda_graphs)
         if not hasattr(self.te_cuda_graphs[cg_index], 'backward_dw'):
             return
+        get_offload_interface = getattr(self, 'get_offload_interface', None)
+        off_interface = get_offload_interface() if get_offload_interface is not None else None
+        if off_interface is not None and not getattr(self, 'offload_module_in_cuda_graph', False):
+            # Replays on the caller stream; see order_after_offload_graphs.
+            off_interface.order_after_offload_graphs()
         self.te_cuda_graphs[cg_index].backward_dw()
 
     def offload_scope_in_cuda_graph(self, *, require_concrete_modules: bool = False) -> bool:

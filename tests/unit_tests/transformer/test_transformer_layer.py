@@ -1257,6 +1257,11 @@ class TestMHCWithCudaGraphDevFeatures:
             fine_grained_activation_offloading=True,
             offload_modules=offload_modules,
         )
+        if "qkv_linear" in offload_modules:
+            # Rejected for both splits at config time: its input is the static graph input.
+            with pytest.raises(ValueError, match="does not support offload_modules 'qkv_linear'"):
+                _make_mhc_config(**split_config)
+            return
         _make_mhc_config(**split_config)
         with pytest.raises(ValueError, match="incompatible with offload_modules"):
             self._create_mhc_layer(**split_config)

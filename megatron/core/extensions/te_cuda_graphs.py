@@ -83,6 +83,11 @@ class TECudaGraphOffloadingInterface:
         # the same D2H/H2D work with the same synchronization primitives.
         self._cuda_graph_stream = torch.cuda.Stream()
         self._cuda_graph_event = torch.cuda.Event(external=True)
+        # Recorded inside every offload-bearing forward graph AFTER its D2H join (see
+        # forward_record), unlike _cuda_graph_event, which precedes the join. Graph replays
+        # without an offload boundary wait on it (order_after_offload_graphs).
+        self._forward_d2h_join_event = torch.cuda.Event(external=True)
+        self._offload_graph_forward_recorded = False
 
     def cuda_graph_stream(self):
         """Get the CUDA graph stream."""
@@ -113,7 +118,31 @@ class TECudaGraphOffloadingInterface:
         mgr = self._manager
         torch.cuda.current_stream().record_event(self._cuda_graph_event)
         torch.cuda.current_stream().wait_stream(mgr.d2h_stream)
+        torch.cuda.current_stream().record_event(self._forward_d2h_join_event)
+        self._offload_graph_forward_recorded = True
         mgr.end_graph_forward_capture()
+
+    def order_after_offload_graphs(self) -> None:
+        """Order the caller stream after the D2H tail of every replayed offload-bearing graph.
+
+        All TE callables share one private memory pool. An offload-bearing graph releases its
+        D2H source tensors during capture (record_stream on the D2H stream, or a forced
+        ``resize_(0)``), so a graph captured later can be handed the same addresses. On replay
+        the offload-bearing graph runs on ``cuda_graph_stream`` and releases the caller at
+        ``cuda_graph_event``, before its D2H join, while a graph without an offload boundary
+        replays on the caller stream. Without this wait such a graph (e.g. a HybridStack
+        moe_router prefix after a split attention graph) could overwrite a D2H source while
+        the copy is still reading it. Offload-bearing graphs replay serially on
+        ``cuda_graph_stream``, so waiting on the most recent forward join covers all of them.
+        Backward reload buffers are not covered: they stay live until consumed (the reloads a
+        backward graph needs complete before its compute; reload-ahead buffers outlive it).
+        No-op before any offload-bearing graph exists, and never inside a capture.
+        """
+        if not self._offload_graph_forward_recorded or torch.cuda.is_current_stream_capturing():
+            return
+        current_stream = torch.cuda.current_stream()
+        if current_stream != self._cuda_graph_stream:
+            current_stream.wait_event(self._forward_d2h_join_event)
 
     @staticmethod
     def backward_record(tensor) -> torch.Tensor:
@@ -231,6 +260,50 @@ class TECudaGraphBackwardStartReloadFunction(torch.autograd.Function):
             ctx.capture_unit
         )
         return (None, *grads)
+
+
+class TECudaGraphOrderAfterOffloadFunction(torch.autograd.Function):
+    """Identity whose backward orders a boundary-less graph's backward after offload D2H tails.
+
+    Applied to the outputs of a replayed TE graph that carries no offload boundary, so its
+    backward runs before that graph's backward replay (see
+    ``TECudaGraphOffloadingInterface.order_after_offload_graphs``). Runs only in eager
+    autograd around replay, never inside a capture.
+    """
+
+    @staticmethod
+    def forward(ctx, *tensors):
+        """Identity."""
+        return tensors if len(tensors) > 1 else tensors[0]
+
+    @staticmethod
+    def backward(ctx, *grads):
+        """Wait for in-flight offload D2H tails before the graph's backward replays."""
+        TECudaGraphOffloadingInterface.get_instance().order_after_offload_graphs()
+        return grads if len(grads) > 1 else grads[0]
+
+
+def _order_boundaryless_backward_after_offload(off_interface, outputs):
+    """Route a boundary-less graph's outputs through the backward offload-ordering identity.
+
+    The forward half (waiting before the replay itself) is the caller's
+    ``off_interface.order_after_offload_graphs()``.
+    """
+    if not off_interface._offload_graph_forward_recorded or not torch.is_grad_enabled():
+        return outputs
+    single = isinstance(outputs, torch.Tensor)
+    flat = [outputs] if single else list(outputs)
+    grad_idx = [
+        i for i, out in enumerate(flat) if isinstance(out, torch.Tensor) and out.requires_grad
+    ]
+    if not grad_idx:
+        return outputs
+    ordered = TECudaGraphOrderAfterOffloadFunction.apply(*(flat[i] for i in grad_idx))
+    if isinstance(ordered, torch.Tensor):
+        ordered = (ordered,)
+    for i, out in zip(grad_idx, ordered):
+        flat[i] = out
+    return flat[0] if single else type(outputs)(flat)
 
 
 def _te_cuda_graph_uses_gtp(config) -> bool:
@@ -581,6 +654,10 @@ class TECudaGraphMixin:
         cg_index = self._te_cuda_graph_index(microbatch_idx)
         if not hasattr(self.te_cuda_graphs[cg_index], 'backward_dw'):
             return
+        off_interface = self.get_offload_interface()
+        if off_interface is not None and not getattr(self, 'offload_module_in_cuda_graph', False):
+            # Replays on the caller stream, like a boundary-less forward/backward graph.
+            off_interface.order_after_offload_graphs()
         self.te_cuda_graphs[cg_index].backward_dw()
 
     def get_layer_static_inputs(self, seq_length, micro_batch_size):
@@ -774,10 +851,21 @@ class TECudaGraphMixin:
         gtp_params = getattr(self, "_te_cuda_graph_gtp_params_to_ensure_ready", ())
         if gtp_params:
             ensure_params_ready(gtp_params)
+        # A graph without an offload boundary replays on the caller stream; order it (and its
+        # backward) after the D2H tails of offload-bearing graphs that share the memory pool.
+        boundaryless_off_interface = (
+            self.get_offload_interface() if 'cuda_graph_stream' not in cudagraph_kwargs else None
+        )
+        if boundaryless_off_interface is not None:
+            boundaryless_off_interface.order_after_offload_graphs()
         outputs = self.te_cuda_graphs[cg_index](*cudagraph_args, **cudagraph_kwargs)
         gtp_plan = getattr(self, "_te_cuda_graph_gtp_finalize_plan", ())
         if gtp_plan and torch.is_grad_enabled():
             _register_gtp_grad_ready_after_replay(outputs, gtp_plan)
+        if boundaryless_off_interface is not None:
+            outputs = _order_boundaryless_backward_after_offload(
+                boundaryless_off_interface, outputs
+            )
         return outputs
 
     def _get_te_cuda_graph_replay_args(self, hidden_states: torch.Tensor, *args, **kwargs):

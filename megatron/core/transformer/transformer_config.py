@@ -5832,14 +5832,29 @@ class TransformerConfig(ModelParallelConfig):
                     "mhc_recompute_attn_cuda_graph_split to capture the whole attention "
                     "range instead."
                 )
-            # Attention-scope offloading (qkv_linear/core_attn/attn_proj) under the split is
-            # validated by the layer that owns the capture, not here: is_hybrid_model is set
-            # by HybridModel only after this validation, so a config check cannot tell the two
-            # split implementations apart. HyperConnectionHybridLayer (HybridStack) plants the
-            # offload synchronization edges at its graph boundary before dispatching to the
-            # split body, so it supports these modules. HyperConnectionTransformerLayer (GPT)
-            # replaces the parent capture for the split without planting them and rejects them
-            # in register_te_cuda_graph.
+            # qkv_linear offload is rejected for both split implementations: its input is the
+            # static graph input that the eager mHC aggregate writes and the eager BDA / mHC
+            # recompute read back, so offloading it copies a persistent buffer (no saving) and,
+            # for MLA (forced_released_tensors=[hidden_states]), frees a buffer the graph has
+            # baked in.
+            if self.fine_grained_activation_offloading and "qkv_linear" in (
+                self.offload_modules or []
+            ):
+                raise ValueError(
+                    "mhc_recompute_attn_cuda_graph_split does not support offload_modules "
+                    "'qkv_linear': under the split its input is the eager-written static graph "
+                    "input. Offload 'core_attn'/'attn_proj' only, or clear "
+                    "mhc_recompute_attn_cuda_graph_split."
+                )
+            # core_attn/attn_proj offloading under the split is validated by the layer that
+            # owns the capture, not here: is_hybrid_model is set by HybridModel only after this
+            # validation, so a config check cannot tell the two split implementations apart.
+            # HyperConnectionHybridLayer (HybridStack) plants the offload synchronization edges
+            # at its graph boundary before dispatching to the split body, and graphs without an
+            # offload boundary (e.g. moe_router prefixes) replay ordered after the offload D2H
+            # tails (TECudaGraphOffloadingInterface.order_after_offload_graphs).
+            # HyperConnectionTransformerLayer (GPT) replaces the parent capture for the split
+            # without planting the edges and rejects them in register_te_cuda_graph.
 
         graph_captures_attention = cuda_graph_captures_attention(self)
 
