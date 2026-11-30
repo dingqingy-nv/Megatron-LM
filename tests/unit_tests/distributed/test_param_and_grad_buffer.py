@@ -1349,3 +1349,64 @@ def test_ub_pool_hook_reaches_dense_and_expert_buffers(grad_buffer_offload):
         assert _in_pool(dense_buffer.param_data, dense_buffer.param_nccl_mem_pool)
 
     Utils.destroy_model_parallel()
+
+
+class _BF16ModelWithFP32Param(torch.nn.Module):
+    """BF16 linears beside an FP32 parameter: with grad_reduce_in_fp32=False the grads live in a
+    BF16 and an FP32 buffer (grad dtype = param dtype)."""
+
+    def __init__(self, dim: int = 64, num_layers: int = 3):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(
+            [torch.nn.Linear(dim, dim, bias=False) for _ in range(num_layers)]
+        ).bfloat16()
+        self.fp32_scale = torch.nn.Parameter(torch.ones(dim, dtype=torch.float32))
+
+
+@pytest.mark.parametrize("use_distributed_optimizer", [False, True])
+@pytest.mark.parametrize("overlap_grad_reduce", [False, True])
+def test_grad_sync_mixed_grad_dtypes_in_one_bucket_group(
+    use_distributed_optimizer: bool, overlap_grad_reduce: bool
+):
+    """A bucket group merging BF16 and FP32 grad buckets (disable_bucketing, as for non-first
+    pipeline stages / VPP chunks) reduces both: a coalesced collective takes one dtype, so the
+    group coalesces per grad dtype."""
+    Utils.initialize_model_parallel()
+    from megatron.core.distributed.param_and_grad_buffer import shard_buffer
+
+    ddp_config = DistributedDataParallelConfig(
+        grad_reduce_in_fp32=False,
+        use_distributed_optimizer=use_distributed_optimizer,
+        overlap_grad_reduce=overlap_grad_reduce,
+        average_in_collective=False,
+    )
+    model = DistributedDataParallel(
+        TransformerConfig(num_attention_heads=1, num_layers=1),
+        ddp_config=ddp_config,
+        module=_BF16ModelWithFP32Param().cuda(),
+        disable_bucketing=True,
+    )
+    assert sorted(str(b.grad_dtype) for b in model.buffers) == ["torch.bfloat16", "torch.float32"]
+    assert len(model.bucket_groups) == 1
+    assert {b.grad_data.dtype for b in model.bucket_groups[0].buckets} == {
+        torch.bfloat16,
+        torch.float32,
+    }
+    for buffer in model.buffers:
+        buffer.grad_data.fill_(1.0)
+    model.finish_grad_sync()
+    dp_size = parallel_state.get_data_parallel_world_size()
+    dp_rank = parallel_state.get_data_parallel_rank()
+    for buffer in model.buffers:
+        # Each rank scales its 1.0 by 1/DP before the sum (average_in_collective=False).
+        reduced = (
+            shard_buffer(buffer.grad_data, dp_size)[dp_rank]
+            if use_distributed_optimizer
+            else buffer.grad_data
+        )
+        assert torch.allclose(reduced.float(), torch.ones_like(reduced, dtype=torch.float32)), (
+            buffer.grad_dtype,
+            reduced.float().min().item(),
+            reduced.float().max().item(),
+        )
+    Utils.destroy_model_parallel()
