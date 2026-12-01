@@ -251,6 +251,14 @@ class P2PCommunicator:
             and dist.get_backend(pp_group) != 'ucc'
         ):
             if pp_bwd_group is None:
+                # Migration fallback: callers that build the communicator themselves (e.g.
+                # Megatron-Bridge's train loop passes only pp_group) get the global backward
+                # group, if initialize_model_parallel created it; the rank check below still
+                # rejects a group over different ranks.
+                from megatron.core import parallel_state
+
+                pp_bwd_group = parallel_state.get_pipeline_model_parallel_bwd_p2p_group()
+            if pp_bwd_group is None:
                 raise ValueError(
                     "pipeline_p2p_split_direction_comm needs the backward-direction P2P group "
                     "(pg_collection.pp_bwd_p2p): initialize_model_parallel("
