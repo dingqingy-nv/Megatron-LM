@@ -934,6 +934,11 @@ class PipelineOffloadManager:
 
     def __init__(self):
         """Initialize the manager with queues and dedicated CUDA streams."""
+        # DSV4_OFFLOAD_HOST_TIMING=1: wrap the hook methods with host timers (before the
+        # saved-tensor hooks below bind them); a no-op otherwise.
+        from megatron.core.pipeline_parallel import offload_host_timing
+
+        offload_host_timing.install(ChunkOffloadHandler, PipelineOffloadManager)
         # Queue to store chunk handlers for backward pass
         self._queue = deque()
         # Cache chunk handlers for each virtual pipeline stage
@@ -1115,6 +1120,9 @@ class PipelineOffloadManager:
 
     def reset(self, process_group: Optional[torch.distributed.ProcessGroup] = None):
         """Reset manager state for a new training iteration."""
+        from megatron.core.pipeline_parallel import offload_host_timing
+
+        offload_host_timing.on_reset(_rank_or_zero())
         # A reset that starts after warmup ends a steady (post-warmup) pass.
         steady_pass_done = not self._is_warmup
         if steady_pass_done and not self._debug_summary_logged and _offload_debug_level() > 0:
