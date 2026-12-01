@@ -632,7 +632,7 @@ def test_async_sends_pp4_per_peer_stream_ordering(monkeypatch, warmup_flush):
 
 
 def test_p2p_ops_split_directions_groups(monkeypatch):
-    """pipeline_p2p_split_direction_comm: gradients go on the default group for PP>2."""
+    """pipeline_p2p_split_direction_comm: gradients go on the backward P2P group for PP>2."""
     from megatron.core.pipeline_parallel import p2p_communication as p2p
 
     calls = []
@@ -647,13 +647,14 @@ def test_p2p_ops_split_directions_groups(monkeypatch):
         lambda tensor, src, group: calls.append(("irecv", src, group)) or object(),
     )
     monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "nccl")
-    # The default group (None without init_process_group); distinct from the fake PP group.
+    # The default group (None without init_process_group): the two-stage parity scheme's group.
     world = torch.distributed.group.WORLD
     t = torch.zeros(1)
 
     def run(rank, size, split):
         calls.clear()
         group = _FakeGroup(rank, size)
+        bwd_group = _FakeGroup(rank, size) if split else None
         reqs = p2p._p2p_ops(
             tensor_send_prev=t,
             tensor_recv_prev=t,
@@ -662,30 +663,127 @@ def test_p2p_ops_split_directions_groups(monkeypatch):
             group=group,
             prev_pipeline_rank=100,
             next_pipeline_rank=200,
-            split_directions=split,
+            bwd_group=bwd_group,
         )
         assert set(reqs) == {"send_next", "recv_prev", "send_prev", "recv_next"}
         by_op = {(op, peer): g for op, peer, g in calls}
-        return group, by_op, [c[:2] for c in calls]
+        return group, bwd_group, by_op, [c[:2] for c in calls]
 
     for rank in (0, 1, 2, 3):
-        group, by_op, order = run(rank, 4, split=False)
+        group, _, by_op, default_order = run(rank, 4, split=False)
         assert all(g is group for g in by_op.values())
-        _, _, default_order = group, by_op, order
-        group, by_op, order = run(rank, 4, split=True)
-        # Same issue order; forward direction on the pipeline group, backward on WORLD.
+        group, bwd_group, by_op, order = run(rank, 4, split=True)
+        # Same issue order; forward direction on the pipeline group, backward on the dedicated
+        # backward group (never the default group, whose communicator lacks the pp NCCL caps).
         assert order == default_order
         assert by_op[("isend", 200)] is group and by_op[("irecv", 100)] is group
-        assert by_op[("isend", 100)] is world and by_op[("irecv", 200)] is world
+        assert by_op[("isend", 100)] is bwd_group and by_op[("irecv", 200)] is bwd_group
+        assert all(g is not world for g in by_op.values())
 
     # Two stages keep the existing parity scheme whatever the flag.
     for rank in (0, 1):
-        _, by_op_default, order_default = run(rank, 2, split=False)
-        _, by_op_split, order_split = run(rank, 2, split=True)
+        _, _, by_op_default, order_default = run(rank, 2, split=False)
+        _, _, by_op_split, order_split = run(rank, 2, split=True)
         assert order_split == order_default
         assert {k: g is world for k, g in by_op_split.items()} == {
             k: g is world for k, g in by_op_default.items()
         }
+
+
+class _RankedGroup(_FakeGroup):
+    """A fake pipeline group over explicit global ranks."""
+
+    def __init__(self, ranks, rank):
+        super().__init__(rank, len(ranks))
+        self.ranks = list(ranks)
+
+
+def _p2p_communicator(
+    monkeypatch,
+    *,
+    pp_rank=1,
+    ranks=(10, 11, 12, 13),
+    split,
+    bwd_ranks=None,
+    batch_p2p_comm=False,
+    backend="nccl",
+):
+    from megatron.core.pipeline_parallel import p2p_communication as p2p
+
+    monkeypatch.setattr(p2p.dist, "get_global_rank", lambda g, r: g.ranks[r])
+    monkeypatch.setattr(p2p.dist, "get_process_group_ranks", lambda g: list(g.ranks))
+    monkeypatch.setattr(p2p.dist, "get_backend", lambda group=None: backend)
+    pp = _RankedGroup(ranks, pp_rank)
+    bwd = None if bwd_ranks is None else _RankedGroup(bwd_ranks, pp_rank)
+    config = SimpleNamespace(
+        pipeline_p2p_split_direction_comm=split,
+        batch_p2p_comm=batch_p2p_comm,
+        use_ring_exchange_p2p=False,
+        virtual_pipeline_model_parallel_size=None,
+    )
+    return p2p.P2PCommunicator(pp, config, pp_bwd_group=bwd), pp, bwd
+
+
+def test_p2p_communicator_selects_group_per_direction(monkeypatch):
+    """Flag on, PP=4: forward ops on pg_collection.pp, backward ops on pg_collection.pp_bwd_p2p."""
+    from megatron.core.pipeline_parallel import p2p_communication as p2p
+
+    comm, pp, bwd = _p2p_communicator(monkeypatch, split=True, bwd_ranks=(10, 11, 12, 13))
+    assert comm.pp_bwd_group is bwd
+    assert (comm.prev_rank, comm.next_rank) == (10, 12)
+    seen = []
+    monkeypatch.setattr(
+        p2p.torch.distributed,
+        "isend",
+        lambda tensor, dst, group: seen.append(("isend", dst, group)) or object(),
+    )
+    monkeypatch.setattr(
+        p2p.torch.distributed,
+        "irecv",
+        lambda tensor, src, group: seen.append(("irecv", src, group)) or object(),
+    )
+    t = torch.zeros(1)
+    reqs = p2p._p2p_ops(
+        tensor_send_prev=t,
+        tensor_recv_prev=t,
+        tensor_send_next=t,
+        tensor_recv_next=t,
+        group=comm.pp_group,
+        prev_pipeline_rank=comm.prev_rank,
+        next_pipeline_rank=comm.next_rank,
+        bwd_group=comm.pp_bwd_group,
+    )
+    assert set(reqs) == {"send_next", "recv_prev", "send_prev", "recv_next"}
+    groups = {(op, peer): g for op, peer, g in seen}
+    assert groups == {
+        ("isend", 12): pp,  # send_next
+        ("irecv", 10): pp,  # recv_prev
+        ("isend", 10): bwd,  # send_prev
+        ("irecv", 12): bwd,  # recv_next
+    }
+
+
+def test_p2p_communicator_split_needs_matching_bwd_group(monkeypatch):
+    with pytest.raises(ValueError, match="pp_bwd_p2p"):
+        _p2p_communicator(monkeypatch, split=True, bwd_ranks=None)
+    with pytest.raises(ValueError, match="same order"):
+        _p2p_communicator(monkeypatch, split=True, bwd_ranks=(10, 12, 11, 13))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(split=False, bwd_ranks=(10, 11, 12, 13)),  # flag off: the group is ignored
+        dict(split=False, bwd_ranks=None),  # flag off: no group needed
+        dict(split=True, bwd_ranks=None, ranks=(10, 11)),  # two stages: parity scheme
+        dict(split=True, bwd_ranks=None, batch_p2p_comm=True),  # batched P2P
+        dict(split=True, bwd_ranks=None, backend="ucc"),  # UCC pipeline backend
+    ],
+)
+def test_p2p_communicator_no_split(monkeypatch, kwargs):
+    """Wherever the flag does not apply, nothing changes and no backward group is required."""
+    comm, _, _ = _p2p_communicator(monkeypatch, **kwargs)
+    assert comm.pp_bwd_group is None
 
 
 def test_async_send_queue_unit():
@@ -901,8 +999,17 @@ def test_async_send_completion_pp4_matches_default(monkeypatch, warmup_flush, ma
         tensor_model_parallel_size=1,
         pipeline_model_parallel_size=4,
         virtual_pipeline_model_parallel_size=2,
+        create_pipeline_bwd_p2p_group=True,
     )
     try:
+        from megatron.core import parallel_state
+
+        pp = parallel_state.get_pipeline_model_parallel_group()
+        bwd = parallel_state.get_pipeline_model_parallel_bwd_p2p_group()
+        assert bwd is not None and bwd is not pp
+        assert torch.distributed.get_process_group_ranks(
+            bwd
+        ) == torch.distributed.get_process_group_ranks(pp)
         results = {}
         for name, async_send, split in (
             ("off", False, False),

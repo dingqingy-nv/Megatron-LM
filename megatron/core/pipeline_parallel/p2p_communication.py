@@ -69,15 +69,18 @@ def _p2p_ops(
     group: torch.distributed.ProcessGroup,
     prev_pipeline_rank: int,
     next_pipeline_rank: int,
-    split_directions: bool = False,
+    bwd_group: Optional[torch.distributed.ProcessGroup] = None,
 ):
-    if split_directions and group.size() > 2 and torch.distributed.get_backend(group) != 'ucc':
+    """Non-batched P2P. ``bwd_group`` (pipeline_p2p_split_direction_comm, more than two stages):
+    the group over the same ranks that carries the backward direction."""
+    if bwd_group is not None and group.size() > 2 and torch.distributed.get_backend(group) != 'ucc':
         return _p2p_ops_split_directions(
             tensor_send_prev=tensor_send_prev,
             tensor_recv_prev=tensor_recv_prev,
             tensor_send_next=tensor_send_next,
             tensor_recv_next=tensor_recv_next,
             group=group,
+            bwd_group=bwd_group,
             prev_pipeline_rank=prev_pipeline_rank,
             next_pipeline_rank=next_pipeline_rank,
         )
@@ -154,6 +157,7 @@ def _p2p_ops_split_directions(
     tensor_send_next: Optional[torch.Tensor],
     tensor_recv_next: Optional[torch.Tensor],
     group: torch.distributed.ProcessGroup,
+    bwd_group: torch.distributed.ProcessGroup,
     prev_pipeline_rank: int,
     next_pipeline_rank: int,
 ):
@@ -164,16 +168,18 @@ def _p2p_ops_split_directions(
     neighbour and the next receive from it therefore serialize: recv_next waits for an
     earlier send_next, recv_prev for an earlier send_prev. Here the forward direction
     (send_next / recv_prev, activations) stays on the pipeline group and the backward
-    direction (send_prev / recv_next, gradients) uses the default process group, which has
-    its own communicator per rank pair; source and destination are global ranks, so both
-    groups address the same peers. Both ends of every message agree on its group (it depends
-    only on the direction), and each communicator then carries one direction between a pair
-    in the same order on both ends, so no new ordering constraint arises. The issue order
+    direction (send_prev / recv_next, gradients) uses ``bwd_group``: a second group over the
+    same ranks created with the pipeline group's NCCL options
+    (initialize_model_parallel(create_pipeline_bwd_p2p_group=True), pg_collection.pp_bwd_p2p),
+    so its pairwise communicators get the same CTA caps and CGG's comm reserve counts them.
+    It has its own communicator per rank pair; source and destination are global ranks, so
+    both groups address the same peers. Both ends of every message agree on its group (it
+    depends only on the direction), and each communicator then carries one direction between
+    a pair in the same order on both ends, so no new ordering constraint arises. The issue order
     is the same as in _p2p_ops.
     """
     reqs = {}
     fwd_group = group
-    bwd_group = torch.distributed.group.WORLD
 
     def send_next():
         if tensor_send_next is not None:
@@ -224,10 +230,39 @@ class P2PCommunicator:
     tensor exchanges between consecutive stages in the pipeline.
     """
 
-    def __init__(self, pp_group: dist.ProcessGroup, config: ModelParallelConfig):
+    def __init__(
+        self,
+        pp_group: dist.ProcessGroup,
+        config: ModelParallelConfig,
+        pp_bwd_group: Optional[dist.ProcessGroup] = None,
+    ):
+        """``pp_bwd_group``: the backward-direction P2P group (pg_collection.pp_bwd_p2p), needed
+        when config.pipeline_p2p_split_direction_comm is set with non-batched P2P and more than
+        two stages; it must hold the same ranks, in the same order, as ``pp_group``."""
         # Basic attrs
         self.pp_group = pp_group
         self.config = config
+        self.pp_bwd_group = None
+        if (
+            getattr(config, "pipeline_p2p_split_direction_comm", False)
+            and not config.batch_p2p_comm
+            and not config.use_ring_exchange_p2p
+            and pp_group.size() > 2
+            and dist.get_backend(pp_group) != 'ucc'
+        ):
+            if pp_bwd_group is None:
+                raise ValueError(
+                    "pipeline_p2p_split_direction_comm needs the backward-direction P2P group "
+                    "(pg_collection.pp_bwd_p2p): initialize_model_parallel("
+                    "create_pipeline_bwd_p2p_group=True) creates it with the pipeline group's "
+                    "ranks and NCCL options"
+                )
+            if dist.get_process_group_ranks(pp_bwd_group) != dist.get_process_group_ranks(pp_group):
+                raise ValueError(
+                    "pipeline_p2p_split_direction_comm: the backward-direction P2P group must "
+                    "hold the pipeline group's ranks in the same order"
+                )
+            self.pp_bwd_group = pp_bwd_group
 
         world_size = self.pp_group.size()
         curr_rank_in_pg = self.pp_group.rank()
@@ -439,8 +474,8 @@ class P2PCommunicator:
         elif config.batch_p2p_comm:
             assert wait_on_reqs
             p2p_func = _batched_p2p_ops
-        elif getattr(config, "pipeline_p2p_split_direction_comm", False):
-            p2p_func = partial(_p2p_ops, split_directions=True)
+        elif self.pp_bwd_group is not None:
+            p2p_func = partial(_p2p_ops, bwd_group=self.pp_bwd_group)
         else:
             p2p_func = _p2p_ops
 

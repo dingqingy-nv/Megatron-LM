@@ -266,6 +266,7 @@ def test_distributed_initialization_prefers_config_to_args(monkeypatch, run_conf
     assert kwargs["gtp_remat_num_sequence_shards"] == 1
     assert kwargs["sharp_enabled_group"] == "dp_replica"
     assert kwargs["create_gloo_process_groups"] is False
+    assert not kwargs["create_pipeline_bwd_p2p_group"]  # pipeline_p2p_split_direction_comm off
     assert vars(args) == original_args
 
 

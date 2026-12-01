@@ -626,12 +626,16 @@ class ModelParallelConfig:
        ProcessGroupNCCL keeps one communicator and one NCCL stream per pair of neighbouring
        ranks, so a send to a peer and the next receive from the same peer run one after the
        other. When True, messages in the backward direction (send_prev / recv_next, the
-       gradients) use the default process group instead, which has its own communicator and
-       stream per rank pair, the same trick _p2p_ops already uses for two stages. The two
-       directions between neighbours then progress independently, which is what lets
-       async_pipeline_send_completion help in steady state. Costs one extra NCCL
-       communicator per neighbouring pair, created lazily by the first gradient message, and
-       that communicator does not get the pipeline group's NCCL options.
+       gradients) use a second process group over the same ranks (pg_collection.pp_bwd_p2p),
+       which has its own communicator and stream per rank pair. The two directions between
+       neighbours then progress independently, which is what lets
+       async_pipeline_send_completion help in steady state. The group is created by
+       initialize_model_parallel(create_pipeline_bwd_p2p_group=True) (the training loop sets
+       it from this flag) with the pipeline group's NCCL options (the 'pp' entry of
+       nccl_communicator_config_path), so its communicators get the same CTA caps; CGG's
+       automatic comm reserve counts them. Costs one extra NCCL communicator per
+       neighbouring pair, created lazily by the first gradient message. P2PCommunicator
+       raises if the flag applies and the group is missing.
     """
 
     defer_embedding_wgrad_compute: bool = False

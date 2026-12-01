@@ -829,6 +829,7 @@ def _build_default_pg_collection() -> ProcessGroupCollection:
     pg_collection.embd = parallel_state.get_embedding_group(check_initialized=False)
     pg_collection.pos_embd = parallel_state.get_position_embedding_group(check_initialized=False)
     pg_collection.pp = parallel_state.get_pipeline_model_parallel_group()
+    pg_collection.pp_bwd_p2p = parallel_state.get_pipeline_model_parallel_bwd_p2p_group()
     pg_collection.dp_cp = parallel_state.get_data_parallel_group(
         with_context_parallel=True, partial_data_parallel=False
     )
@@ -1310,10 +1311,10 @@ def forward_backward_pipelining_with_interleaving(
 
     config = get_model_config(model[0])
     if p2p_communicator is None and pg_collection is None:
-        p2p_communicator = P2PCommunicator(
-            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
-        )
         pg_collection = _build_default_pg_collection()
+        p2p_communicator = P2PCommunicator(
+            pp_group=pg_collection.pp, config=config, pp_bwd_group=pg_collection.pp_bwd_p2p
+        )
         tp_group = pg_collection.tp
         cp_group = pg_collection.cp
         cp_size = cp_group.size()
@@ -2698,10 +2699,10 @@ def forward_backward_pipelining_without_interleaving(
 
     if p2p_communicator is None and pg_collection is None:
         # Default: single-module with parallel_state groups
-        p2p_communicator = P2PCommunicator(
-            pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
-        )
         pg_collection = _build_default_pg_collection()
+        p2p_communicator = P2PCommunicator(
+            pp_group=pg_collection.pp, config=config, pp_bwd_group=pg_collection.pp_bwd_p2p
+        )
         tp_group = pg_collection.tp
         cp_group = pg_collection.cp
         cp_size = cp_group.size()

@@ -62,6 +62,9 @@ _GTP_WEIGHT_REMAT_GLOBAL_RANKS = None
 _WEIGHT_REPLICA_RANK_SETS = None
 # Inter-layer model parallel group that the current rank belongs to.
 _PIPELINE_MODEL_PARALLEL_GROUP = None
+# Second group over the same pipeline ranks, with the same NCCL options, for the backward
+# direction of non-batched P2P (pipeline_p2p_split_direction_comm). None unless requested.
+_PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP = None
 # Model parallel group (both intra- and pipeline) that the current rank belongs to.
 _MODEL_PARALLEL_GROUP = None
 # Model parallel group (both intra-, pipeline, and expert) that the current rank belongs to.
@@ -680,6 +683,7 @@ def initialize_model_parallel(
     dynamic_context_parallel: bool = False,
     min_dynamic_context_parallel_size: int = 1,
     gtp_remat_num_sequence_shards: int = 1,
+    create_pipeline_bwd_p2p_group: bool = False,
 ) -> None:
     """Initialize model data parallel groups.
 
@@ -826,6 +830,15 @@ def initialize_model_parallel(
             This option is only valid when use_sharp is True.
             By default (None), it is enabled from dp group.
             Available options (choose one): [dp, dp_replica]
+
+        create_pipeline_bwd_p2p_group (bool, default = False):
+            Also create, for every pipeline group with more than two ranks, a second NCCL group
+            over the same ranks with the same NCCL options (the 'pp' entry of
+            nccl_communicator_config_path, so the same max_ctas / cga_cluster_size caps). It
+            carries the backward direction of non-batched P2P when
+            pipeline_p2p_split_direction_comm=True, so the two directions between neighbouring
+            stages use different communicators and NCCL streams. Ignored with the UCC
+            pipeline backend.
 
     Let's say we have a total of 16 GPUs denoted by g0 ... g15 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -1346,10 +1359,14 @@ def initialize_model_parallel(
     # Build the pipeline model-parallel groups and embedding groups
     # (first and last rank in each pipeline model-parallel group).
     global _PIPELINE_MODEL_PARALLEL_GROUP
+    global _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP
     global _PIPELINE_GLOBAL_RANKS
     assert (
         _PIPELINE_MODEL_PARALLEL_GROUP is None
     ), "pipeline model parallel group is already initialized"
+    assert (
+        _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP is None
+    ), "pipeline backward P2P group is already initialized"
     global _EMBEDDING_GROUP
     global _EMBEDDING_GLOBAL_RANKS
     assert _EMBEDDING_GROUP is None, "embedding group is already initialized"
@@ -1436,6 +1453,31 @@ def initialize_model_parallel(
             else:
                 _PIPELINE_MODEL_PARALLEL_GROUP = [_PIPELINE_MODEL_PARALLEL_GROUP, group]
                 _PIPELINE_GLOBAL_RANKS = [_PIPELINE_GLOBAL_RANKS, ranks]
+
+        if (
+            create_pipeline_bwd_p2p_group
+            and len(ranks) > 2
+            and pipeline_model_parallel_comm_backend != "ucc"
+        ):
+            # Same ranks, backend and NCCL options as the pipeline group: its pairwise P2P
+            # communicators get the same CTA caps (CGG's comm reserve counts them).
+            bwd_group = create_group(
+                ranks,
+                timeout=timeout,
+                backend=pipeline_model_parallel_comm_backend,
+                pg_options=get_nccl_options("pp", nccl_comm_cfgs),
+                group_desc="PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP",
+            )
+            if rank in ranks:
+                if _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP is None:
+                    _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP = bwd_group
+                elif isinstance(_PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP, list):
+                    _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP.append(bwd_group)
+                else:
+                    _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP = [
+                        _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP,
+                        bwd_group,
+                    ]
 
         embedding_ranks = get_embedding_ranks(ranks)
         group = create_group(
@@ -1973,6 +2015,16 @@ def get_pipeline_model_parallel_group(check_initialized=True):
             _PIPELINE_MODEL_PARALLEL_GROUP is not None
         ), "pipeline_model parallel group is not initialized"
     return _PIPELINE_MODEL_PARALLEL_GROUP
+
+
+def get_pipeline_model_parallel_bwd_p2p_group():
+    """Get the backward-direction P2P group over the caller's pipeline ranks, or None.
+
+    Created only by initialize_model_parallel(create_pipeline_bwd_p2p_group=True) and only for
+    pipeline groups with more than two ranks. Same ranks and NCCL options as the pipeline group.
+    Compatibility point for ProcessGroupCollection.use_mpu_process_groups (field pp_bwd_p2p).
+    """
+    return _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP
 
 
 def get_data_parallel_group(
@@ -3095,6 +3147,9 @@ def destroy_model_parallel():
 
     global _PIPELINE_MODEL_PARALLEL_GROUP
     _PIPELINE_MODEL_PARALLEL_GROUP = None
+
+    global _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP
+    _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP = None
 
     global _DATA_PARALLEL_GROUP
     _DATA_PARALLEL_GROUP = None

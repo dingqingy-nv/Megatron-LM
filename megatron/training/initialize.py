@@ -511,6 +511,13 @@ def _initialize_distributed(
                 create_gloo_process_groups=cfg.dist.use_gloo_process_groups,
                 high_priority_stream_groups=cfg.dist.high_priority_stream_groups,
                 sharp_enabled_group=cfg.dist.sharp_enabled_group,
+                # One more group over the pipeline ranks, with the 'pp' NCCL options, for the
+                # gradient direction of non-batched P2P (pipeline_p2p_split_direction_comm).
+                create_pipeline_bwd_p2p_group=(
+                    getattr(model_config, "pipeline_p2p_split_direction_comm", False)
+                    and not model_config.batch_p2p_comm
+                    and not model_config.use_ring_exchange_p2p
+                ),
             )
             print_rank_0(
                 f"> initialized tensor model parallel with size "

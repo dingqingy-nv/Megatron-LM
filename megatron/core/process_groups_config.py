@@ -94,6 +94,9 @@ class ProcessGroupCollection:
         # Model Parallelism Groups
         tp: Tensor parallel process group
         pp: Pipeline parallel process group
+        pp_bwd_p2p: Optional second group over the pipeline ranks, with the pipeline group's
+            NCCL options, for the backward direction of non-batched P2P
+            (pipeline_p2p_split_direction_comm); None when not created
         mp: Model parallel group (tensor + pipeline)
         embd: Embedding process group
         pos_embd: Position embedding process group
@@ -142,6 +145,10 @@ class ProcessGroupCollection:
 
     # _PIPELINE_MODEL_PARALLEL_GROUP
     pp: torch.distributed.ProcessGroup = field(init=False)
+
+    # _PIPELINE_MODEL_PARALLEL_BWD_P2P_GROUP: same ranks and NCCL options as ``pp``; carries
+    # send_prev / recv_next when pipeline_p2p_split_direction_comm is set. None otherwise.
+    pp_bwd_p2p: Optional[torch.distributed.ProcessGroup] = field(init=False)
 
     # _MODEL_PARALLEL_GROUP
     mp: torch.distributed.ProcessGroup = field(init=False)
@@ -335,6 +342,7 @@ class ProcessGroupCollection:
             'pp': partial(
                 parallel_state.get_pipeline_model_parallel_group, check_initialized=False
             ),
+            'pp_bwd_p2p': parallel_state.get_pipeline_model_parallel_bwd_p2p_group,
             'mp': partial(parallel_state.get_model_parallel_group, check_initialized=False),
             'cp': partial(parallel_state.get_context_parallel_group, check_initialized=False),
             'dynamic_cp': parallel_state.get_dynamic_data_context_parallel_group_map,

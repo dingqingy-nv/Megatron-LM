@@ -104,7 +104,11 @@ def resident_communicators(config: "TransformerConfig", pg_collection) -> list:
     - the pipeline P2P: a posted receive waits for a neighbour stage that may sit in its own MoE, behind its EP
       peers. Unbatched P2P (overlap_p2p_comm, batch_p2p_comm off) runs one pairwise communicator per peer, each on
       its own NCCL stream: two resident kernels with distinct previous and next stages, one with two stages or
-      batched P2P (one coalesced group);
+      batched P2P (one coalesced group). With pipeline_p2p_split_direction_comm (unbatched, more than two stages)
+      the backward direction (send_prev / recv_next) runs on a second group over the same ranks
+      (pg_collection.pp_bwd_p2p), so each direction has its own pairwise communicator per peer: two resident
+      kernels on each group ("pp" now carries send_next / recv_prev). That group must exist, or this raises;
+      it is created with the pipeline group's NCCL options, and comm_reserved_sms fails if it is uncapped;
     - the data-parallel collectives overlapped with compute (DDP / distributed optimizer gradient reduce-scatter and
       parameter all-gather, dense and expert, plus the inter-instance all-reduce): their peers sit in the same stage
       but can be held by their own pipeline waits;
@@ -118,8 +122,25 @@ def resident_communicators(config: "TransformerConfig", pg_collection) -> list:
         (g for g in (getattr(pg_collection, n, None) for n in names) if g is not None), None
     )
     pp_kernels = 1 if (pp_size == 2 or config.batch_p2p_comm) else 2
+    split_directions = (
+        getattr(config, "pipeline_p2p_split_direction_comm", False)
+        and pp_size > 2
+        and not config.batch_p2p_comm
+        and not getattr(config, "use_ring_exchange_p2p", False)
+        and getattr(config, "pipeline_model_parallel_comm_backend", None) != "ucc"
+    )
+    pp_rows = [("pp", group("pp"), pp_kernels)]
+    if split_directions:
+        bwd = group("pp_bwd_p2p")
+        if bwd is None:
+            raise ValueError(
+                "CGG comm reserve: pipeline_p2p_split_direction_comm runs the backward pipeline direction on "
+                "pg_collection.pp_bwd_p2p, which is missing; create it with "
+                "initialize_model_parallel(create_pipeline_bwd_p2p_group=True)"
+            )
+        pp_rows.append(("pp backward", bwd, 2))
     rows = [
-        ("pp", group("pp"), pp_kernels),
+        *pp_rows,
         ("dense data-parallel", group("intra_dp_cp", "dp_cp"), 1),
         ("expert data-parallel", group("intra_expt_dp", "expt_dp"), 1),
         ("inter-instance optimizer", group("inter_dist_opt"), 1),

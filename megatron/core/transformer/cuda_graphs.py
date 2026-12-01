@@ -2427,7 +2427,9 @@ class TECudaGraphHelper:
         self.pp_group = self.pg_collection.pp
         from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 
-        self.p2p_communicator = P2PCommunicator(pp_group=self.pp_group, config=self.config)
+        self.p2p_communicator = P2PCommunicator(
+            pp_group=self.pp_group, config=self.config, pp_bwd_group=self.pg_collection.pp_bwd_p2p
+        )
         self.num_model_chunks = len(model)
 
         # Number of microbatches to capture. The value will be set in _get_cuda_graph_input_data().
