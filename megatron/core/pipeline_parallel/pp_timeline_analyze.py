@@ -22,12 +22,20 @@ Per stage the report gives:
 
 * busy: the sum of forward and backward spans (``F_start``..``F_end``,
   ``B_start``..``B_end``);
-* idle: every gap before or between passes. A gap is attributed to the last P2P wait
-  recorded inside it (the wait that released the compute stream): ``wait`` is the time from
-  the gap start to that wait point, ``launch`` the rest up to the next pass. A gap without a
-  P2P wait is ``host`` (host/launch bound, or other untimed work). For a waited receive the
-  matching send on the peer stage is shown, with its issue time relative to the gap start
-  (``late``: the producer issued after this stage became ready);
+* idle: every gap before or between passes, split in program order. Each event recorded
+  inside the gap (P2P issues and waits) closes the time since the previous one, and the next
+  pass start closes the last piece. Each piece is split with the closing event's host
+  enqueue time: the part before it is ``host`` (the GPU had nothing queued and waited on the
+  host: launch lag, Python, allocator), the rest is charged to the event: ``wait`` for a P2P
+  wait (stream blocked on the transfer), ``launch`` for the pass start (GPU work after the
+  last wait that is not inside a span), ``untimed`` for other events. Several waits in one
+  gap (in the steady state the previous ``send_next`` wait and then the ``recv_next`` wait)
+  are therefore charged separately. ``host_frac`` is the host-bound fraction of a gap. The
+  gap's ``cause`` is the wait with the largest charged time (``recv_prev#n<-stageK`` for a
+  receive, ``send_next#n->stageK`` for a send). For a receive the matching send on the peer
+  stage is shown, with its issue time relative to the gap start (``late``: the producer
+  issued after this stage became ready). Files without host times (format version 1) charge
+  everything to the events, as if the host were never behind;
 * phases: ``fill`` (until the first backward starts), ``steady``, ``drain`` (after the last
   forward ends);
 * tail: last backward end to step end, split into cooldown leftovers (last backward end to
@@ -37,10 +45,17 @@ Per stage the report gives:
 busy + idle + tail equals the stage's step time.
 
 Critical path: starting from the latest end of a compute pass over all stages, the path
-walks backwards. Before each pass it follows whichever finished later: the previous pass on
-the same stage, or the send that fed the receive this pass waited on, on the peer stage.
-Segments are labeled compute, p2p (send issue to the receiver's wait point), launch, host and
-head/tail. They sum to the global step time (earliest step start to latest step end).
+walks backwards. Before each pass the gap is split as above, and the wait with the largest
+charged time decides the edge: if it is a receive whose matching send was issued after this
+stage's previous pass ended, and its charged time exceeds the gap's host-bound time, the path
+jumps to the sending stage; otherwise it stays on the stage. Segments are labeled compute, p2p (send issue to the receiver's wait point, or the
+charged wait time), launch, host, untimed and head/tail. They sum to the global step time
+(earliest step start to latest step end). p2p time is issue-to-wait on the compute stream,
+not wire time.
+
+Clock skew: stages are aligned by NTP host clocks. Receives released before their send was
+issued are reported as a skew warning with the worst amount; decisions closer than that are
+uncertain. Stages without spans are reported as well.
 
 P2P pairing: the n-th ``send_next`` of stage s pairs with the n-th ``recv_prev`` of stage
 (s+1) mod PP; the n-th ``send_prev`` of stage s with the n-th ``recv_next`` of stage
@@ -57,6 +72,8 @@ from collections import defaultdict
 
 _PAIR = {"recv_prev": ("send_next", -1), "recv_next": ("send_prev", 1)}
 _EPS = 1e-6
+# Causality violations smaller than this are treated as event-record jitter.
+_SKEW_TOL_MS = 0.005
 
 
 def load_iteration(directory, iteration=None):
@@ -110,9 +127,17 @@ class Stage:
         self.info = payload["rank_info"]
         self.stage = self.info.get("pp_rank") or 0
         offset = payload["host_t0_ns"] / 1e6 - origin_ms
-        self.events = sorted(
-            (dict(e, t=e["t_ms"] + offset) for e in payload["events"]), key=lambda e: e["t"]
-        )
+        self.has_host = False
+        events = []
+        for e in payload["events"]:
+            h = e.get("h_ms")
+            if h is not None:
+                self.has_host = True
+            events.append(dict(e, t=e["t_ms"] + offset, h=None if h is None else h + offset))
+        # Stable sort: equal GPU times keep the file (program) order.
+        self.events = sorted(events, key=lambda e: e["t"])
+        for i, e in enumerate(self.events):
+            e["_i"] = i
         self.start = self._first("step_start")
         self.end = self._first("step_end", default=self.events[-1]["t"])
         self.fin_start = self._first("finalize_start")
@@ -131,6 +156,7 @@ class Stage:
                         "mb": s["mb"],
                         "start": s["t"],
                         "end": max(e["t"], s["t"]),
+                        "start_event": s,
                     }
                 )
         self.spans.sort(key=lambda s: s["start"])
@@ -175,7 +201,7 @@ class Stage:
 
 def _producer(stages, stage, wait):
     """The send on the peer stage that fed ``wait`` (a receive), or None."""
-    if wait["kind"] not in _PAIR:
+    if wait is None or wait["kind"] not in _PAIR:
         return None
     send_kind, _ = _PAIR[wait["kind"]]
     peer = stages.get(wait.get("peer"))
@@ -185,6 +211,65 @@ def _producer(stages, stage, wait):
     if issue is None:
         return None
     return peer.stage, issue
+
+
+def _wait_label(e):
+    """``recv_prev#3<-stage0`` for receives, ``send_next#3->stage1`` for sends."""
+    arrow = "<-" if e["kind"].startswith("recv") else "->"
+    return f"{e['kind']}#{e['seq']}{arrow}stage{e.get('peer')}"
+
+
+def _wait_cause(e):
+    if e["kind"].startswith("recv"):
+        return f"wait {e['kind']} (peer stage {e.get('peer')})"
+    return f"wait {e['kind']} (to stage {e.get('peer')})"
+
+
+_SPAN_MARKS = ("F_start", "F_end", "B_start", "B_end")
+
+
+def decompose_gap(st, g0, g1, closer):
+    """Split the idle gap (g0, g1] of a stage into ordered pieces.
+
+    Every event recorded in the gap (P2P issues and waits, other marks) closes the delta
+    since the previous one; the pass start ``closer`` closes the last delta. Each delta is
+    split with the closing event's host enqueue time ``h``: the part before ``h`` is
+    ``host`` (the GPU had nothing queued, it waited on the host), the rest is charged to the
+    event: ``wait`` for a P2P wait, ``launch`` for the pass start, ``untimed`` otherwise
+    (GPU work that is not covered by a span). Without host times nothing is ``host``.
+
+    Returns a list of dicts ``{start, end, cat, event}`` in time order.
+    """
+    # Events after the gap start and before the closing pass start in stream order.
+    inside = [
+        e
+        for e in st.events
+        if g0 < e["t"] and e["_i"] < closer["_i"] and e["name"] not in _SPAN_MARKS
+    ]
+    pieces = []
+    prev = g0
+    for e in inside + [closer]:
+        t = min(max(e["t"], prev), g1) if e is not closer else g1
+        d = t - prev
+        h = e.get("h")
+        host = min(max(h - prev, 0.0), d) if h is not None else 0.0
+        if e is closer:
+            cat = "launch"
+        elif e["name"] == "p2p_wait":
+            cat = "wait"
+        else:
+            cat = "untimed"
+        if host > _EPS:
+            pieces.append({"start": prev, "end": prev + host, "cat": "host", "event": e})
+        if d - host > _EPS:
+            pieces.append({"start": prev + host, "end": t, "cat": cat, "event": e})
+        prev = t
+    return pieces
+
+
+def _dominant_wait(pieces):
+    waits = [p for p in pieces if p["cat"] == "wait"]
+    return max(waits, key=lambda p: p["end"] - p["start"]) if waits else None
 
 
 def analyze_stage(stages, st):
@@ -204,32 +289,51 @@ def analyze_stage(stages, st):
     idle_by_cause = defaultdict(float)
     idle_phase = defaultdict(float)
     for g0, g1, nxt in gaps:
-        inside = [w for w in st.waits if g0 < w["t"] <= g1 + _EPS]
+        pieces = decompose_gap(st, g0, g1, nxt["start_event"])
+        had_wait = any(p["cat"] == "wait" for p in pieces)
         row = {
             "start": g0,
             "end": g1,
             "dur": g1 - g0,
             "phase": st.phase(g0),
             "next": f"{nxt['kind']}(c{nxt['chunk']},m{nxt['mb']})",
+            "wait": 0.0,
+            "host": 0.0,
+            "launch": 0.0,
+            "untimed": 0.0,
+            "waits": [],
         }
-        if inside:
-            w = max(inside, key=lambda e: e["t"])
-            wait_ms = min(max(w["t"] - g0, 0.0), g1 - g0)
-            row.update(
-                cause=f"{w['kind']}#{w['seq']}<-stage{w.get('peer')}",
-                wait=wait_ms,
-                launch=g1 - g0 - wait_ms,
-            )
-            idle_by_cause[f"wait {w['kind']} (peer stage {w.get('peer')})"] += wait_ms
-            idle_by_cause["launch after wait"] += g1 - g0 - wait_ms
-            prod = _producer(stages, st.stage, w)
+        for p in pieces:
+            d = p["end"] - p["start"]
+            if p["cat"] == "wait":
+                row["wait"] += d
+                row["waits"].append({"wait": _wait_label(p["event"]), "ms": d})
+                idle_by_cause[_wait_cause(p["event"])] += d
+            elif p["cat"] == "host":
+                row["host"] += d
+                idle_by_cause["host-bound (GPU waited on host enqueue)"] += d
+            elif p["cat"] == "launch":
+                row["launch"] += d
+                if had_wait:
+                    idle_by_cause["launch after wait"] += d
+                elif st.has_host:
+                    idle_by_cause["untimed GPU work before pass (no P2P wait)"] += d
+                else:
+                    idle_by_cause["host (no P2P wait)"] += d
+            else:
+                row["untimed"] += d
+                idle_by_cause[f"untimed GPU work before {p['event']['name']}"] += d
+        row["host_frac"] = row["host"] / row["dur"] if row["dur"] > 0 else 0.0
+        dom = _dominant_wait(pieces)
+        if dom is not None:
+            row["cause"] = _wait_label(dom["event"])
+            prod = _producer(stages, st.stage, dom["event"])
             if prod is not None:
                 peer_stage, issue = prod
                 row["producer"] = f"stage{peer_stage} issue {issue['t'] - g0:+.3f}ms"
                 row["late"] = issue["t"] - g0
         else:
-            row.update(cause="host", wait=0.0, launch=g1 - g0)
-            idle_by_cause["host (no P2P wait)"] += g1 - g0
+            row["cause"] = "host" if row["host"] >= row["launch"] + row["untimed"] else "untimed"
         idle_phase[row["phase"]] += g1 - g0
         idle_rows.append(row)
     last_end = max((s["end"] for s in st.spans), default=st.start)
@@ -248,6 +352,8 @@ def analyze_stage(stages, st):
         "busy_B": busy["B"],
         "busy": busy["F"] + busy["B"],
         "idle": idle_total,
+        "idle_host_bound": sum(r["host"] for r in idle_rows),
+        "has_host_times": st.has_host,
         "idle_by_cause": dict(idle_by_cause),
         "busy_by_phase": dict(busy_phase),
         "idle_by_phase": dict(idle_phase),
@@ -256,6 +362,15 @@ def analyze_stage(stages, st):
         "gaps": idle_rows,
         "check": (busy["F"] + busy["B"] + idle_total + tail["total"]) - (st.end - st.start),
     }
+
+
+def _piece_label(p, stage):
+    if p["cat"] == "wait":
+        e = p["event"]
+        if e["kind"].startswith("recv"):
+            return f"p2p {e['kind']} (in flight) ->stage{stage}"
+        return f"p2p {e['kind']} (send wait) stage{stage}->stage{e.get('peer')}"
+    return f"{p['cat']} stage{stage}"
 
 
 def critical_path(stages):
@@ -269,7 +384,7 @@ def critical_path(stages):
         return [(g_start, g_end, "head")], {"head": g_end - g_start}, g_end - g_start
 
     t = span["end"]
-    segs.append((t, g_end, f"tail (last pass end on stage{end_stage.stage} to step end)"))
+    segs.append((t, g_end, f"tail (last pass end on stage{end_stage.stage} to global step end)"))
     st = end_stage
     guard = 0
     while span is not None and guard < 100000:
@@ -283,17 +398,25 @@ def critical_path(stages):
                 if prev is None or x["end"] > prev["end"]:
                     prev = x
         prev_end = prev["end"] if prev is not None else st.start
-        inside = [w for w in st.waits if prev_end < w["t"] <= span["start"] + _EPS]
-        w = max(inside, key=lambda e: e["t"]) if inside else None
-        prod = _producer(stages, st.stage, w) if w is not None else None
-        if w is not None:
-            tw = min(w["t"], t)
-            segs.append((tw, t, f"launch stage{st.stage}"))
-            t = tw
-        if prod is not None and prod[1]["t"] > prev_end + _EPS:
+        pieces = []
+        if span["start"] > prev_end + _EPS:
+            pieces = decompose_gap(st, prev_end, span["start"], span["start_event"])
+        # The wait that held the stage longest decides whom this stage waited on.
+        dom = _dominant_wait(pieces)
+        prod = _producer(stages, st.stage, dom["event"]) if dom is not None else None
+        # Follow the producer only if the transfer, not the host, held this stage longer.
+        host_ms = sum(p["end"] - p["start"] for p in pieces if p["cat"] == "host")
+        blocked = dom is not None and dom["end"] - dom["start"] > host_ms
+        if blocked and prod is not None and prod[1]["t"] > prev_end + _EPS:
+            # Local pieces after the dominant wait, then the transfer back to the producer.
+            dom_i = next(i for i, p in enumerate(pieces) if p is dom)
+            for p in reversed(pieces[dom_i + 1 :]):
+                a = min(p["start"], t)
+                segs.append((a, t, _piece_label(p, st.stage)))
+                t = a
             peer_stage, issue = prod
             ti = min(issue["t"], t)
-            segs.append((ti, t, f"p2p {w['kind']} stage{peer_stage}->stage{st.stage}"))
+            segs.append((ti, t, f"p2p {dom['event']['kind']} stage{peer_stage}->stage{st.stage}"))
             t = ti
             st = stages[peer_stage]
             span = st.last_span_ending_by(t)
@@ -306,14 +429,10 @@ def critical_path(stages):
             segs.append((te, t, f"host stage{st.stage}"))
             t = te
             continue
-        if w is not None and prev is not None:
-            tp = min(prev_end, t)
-            segs.append((tp, t, f"p2p {w['kind']} (in flight) ->stage{st.stage}"))
-            t = tp
-        elif prev is not None:
-            tp = min(prev_end, t)
-            segs.append((tp, t, f"host stage{st.stage}"))
-            t = tp
+        for p in reversed(pieces):
+            a = max(min(p["start"], t), prev_end if prev is not None else g_start)
+            segs.append((a, t, _piece_label(p, st.stage)))
+            t = a
         if prev is None:
             t0 = max(min(st.start, t), g_start)
             segs.append((t0, t, f"head stage{st.stage}"))
@@ -325,6 +444,8 @@ def critical_path(stages):
     for a, b, label in segs:
         if label.startswith("p2p"):
             key = "p2p " + label.split(" ")[1]
+            if "(send wait)" in label:
+                key += " (send wait)"
         else:
             key = label.split(" ")[0]
             if key == "compute":
@@ -332,6 +453,27 @@ def critical_path(stages):
         totals[key] += max(b - a, 0.0)
     segs.reverse()
     return segs, dict(totals), g_end - g_start
+
+
+def check_skew(stages):
+    """Causality check of the cross-stage alignment.
+
+    A receive cannot be released before its matching send was issued. Returns
+    ``{"violations": n, "max_ms": worst amount, "pairs": n_checked}``; violations mean the
+    host clocks of the stages are skewed by at least ``max_ms``.
+    """
+    n, worst, pairs = 0, 0.0, 0
+    for st in stages.values():
+        for w in st.waits:
+            prod = _producer(stages, st.stage, w)
+            if prod is None:
+                continue
+            pairs += 1
+            early = prod[1]["t"] - w["t"]
+            if early > _SKEW_TOL_MS:
+                n += 1
+                worst = max(worst, early)
+    return {"violations": n, "max_ms": worst, "pairs": pairs}
 
 
 def per_rank_summary(payloads):
@@ -363,6 +505,25 @@ def analyze(directory, iteration=None, key=None):
     stages = {s: Stage(p, origin) for s, p in chosen.items()}
     per_stage = [analyze_stage(stages, stages[s]) for s in sorted(stages)]
     segs, totals, length = critical_path(stages)
+    warnings = []
+    for st in stages.values():
+        if not st.spans:
+            warnings.append(
+                f"stage {st.stage}: no forward/backward spans recorded (combined 1F1B / EP-overlap"
+                " path is not timed); its idle time is not attributable"
+            )
+        if not st.has_host:
+            warnings.append(
+                f"stage {st.stage}: no host enqueue times (old format); host lag is not separated"
+                " from P2P waits"
+            )
+    skew = check_skew(stages)
+    if skew["violations"]:
+        warnings.append(
+            f"clock skew: {skew['violations']} of {skew['pairs']} receives released before their"
+            f" send was issued (up to {skew['max_ms']:.3f} ms); cross-stage 'late' values and"
+            " critical-path edges are uncertain by about that much"
+        )
     return {
         "iteration": iteration,
         "num_ranks": len(payloads),
@@ -374,12 +535,16 @@ def analyze(directory, iteration=None, key=None):
             "segments": [{"start": a, "end": b, "label": lab} for a, b, lab in segs],
         },
         "per_rank": per_rank_summary(payloads),
+        "skew": skew,
+        "warnings": warnings,
     }
 
 
 def format_report(rep, max_gaps=10):
     """Human-readable text report."""
     out = []
+    for w in rep.get("warnings", []):
+        out.append(f"WARNING: {w}")
     out.append(
         f"iteration {rep['iteration']}: {rep['num_ranks']} rank files, stage ranks "
         f"{rep['stage_ranks']}, global step {rep['step_ms_global']:.3f} ms"
@@ -391,6 +556,7 @@ def format_report(rep, max_gaps=10):
             f"busy {s['busy']:.3f} (F {s['busy_F']:.3f}, B {s['busy_B']:.3f}) + idle "
             f"{s['idle']:.3f} + tail {s['tail']['total']:.3f}   [check {s['check']:+.4f}]"
         )
+        out.append(f"  idle host-bound {s['idle_host_bound']:.3f} ms of {s['idle']:.3f} ms")
         phases = ", ".join(
             f"{ph}: busy {s['busy_by_phase'].get(ph, 0.0):.3f} idle "
             f"{s['idle_by_phase'].get(ph, 0.0):.3f}"
@@ -405,9 +571,12 @@ def format_report(rep, max_gaps=10):
         top = sorted(s["gaps"], key=lambda g: -g["dur"])[:max_gaps]
         for g in top:
             extra = f" producer {g['producer']}" if "producer" in g else ""
+            waits = "; ".join(f"{w['wait']} {w['ms']:.3f}" for w in g["waits"] if w["ms"] > 0)
+            waits = f" [{waits}]" if waits else ""
             out.append(
                 f"  gap {g['dur']:8.3f} ms [{g['phase']}] before {g['next']}: {g['cause']} "
-                f"wait {g['wait']:.3f} launch {g['launch']:.3f}{extra}"
+                f"wait {g['wait']:.3f} host {g['host']:.3f} ({100 * g['host_frac']:.0f}%) "
+                f"launch {g['launch']:.3f} untimed {g['untimed']:.3f}{waits}{extra}"
             )
     out.append("")
     cp = rep["critical_path"]

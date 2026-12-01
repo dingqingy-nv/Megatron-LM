@@ -151,3 +151,99 @@ def test_host_clock_alignment_and_report(timeline_dir, capsys):
     assert pta.main([str(timeline_dir), "--iter", "6"]) == 0
     out = capsys.readouterr().out
     assert "critical path" in out and "stage 1 (rank 1)" in out
+
+
+def _ev_h(name, t, h, **kw):
+    row = _ev(name, t, **kw)
+    row["h_ms"] = h
+    return row
+
+
+@pytest.fixture
+def two_wait_dir(tmp_path):
+    """Stage 1's steady gap holds a send wait (long) followed by a receive wait (short)."""
+    s0 = [_ev("step_start", 0.0)]
+    s0 += _span("F", 0, 0.0, 10.0) + [_ev("p2p_issue", 10.0, "send_next", seq=0, peer=1)]
+    s0 += _span("F", 1, 10.0, 20.0) + [_ev("p2p_issue", 20.0, "send_next", seq=1, peer=1)]
+    s0 += [_ev("step_end", 30.0)]
+    s1 = [_ev("step_start", 0.0), _ev("p2p_issue", 0.0, "recv_prev", seq=0, peer=0)]
+    s1 += [_ev("p2p_wait", 11.0, "recv_prev", seq=0, peer=0)]
+    s1 += _span("F", 0, 12.0, 17.0)
+    s1 += [_ev("p2p_issue", 17.0, "send_next", seq=0, peer=0)]
+    s1 += [_ev("p2p_issue", 17.0, "recv_prev", seq=1, peer=0)]
+    s1 += [_ev("p2p_wait", 28.0, "send_next", seq=0, peer=0)]
+    s1 += [_ev("p2p_wait", 28.01, "recv_prev", seq=1, peer=0)]
+    s1 += _span("F", 1, 28.5, 35.0)
+    s1 += [_ev("step_end", 36.0)]
+    _write(tmp_path, 0, 0, s0)
+    _write(tmp_path, 1, 1, s1)
+    return tmp_path
+
+
+def test_gap_split_across_waits(two_wait_dir):
+    rep = pta.analyze(str(two_wait_dir), 6)
+    st1 = rep["stages"][1]
+    assert abs(st1["check"]) < 1e-9
+    gap = [g for g in st1["gaps"] if g["start"] == pytest.approx(17.0)][0]
+    assert gap["cause"] == "send_next#0->stage0"
+    assert "producer" not in gap  # sends have no producer
+    waits = {w["wait"]: w["ms"] for w in gap["waits"]}
+    assert waits["send_next#0->stage0"] == pytest.approx(11.0)
+    assert waits["recv_prev#1<-stage0"] == pytest.approx(0.01)
+    assert gap["launch"] == pytest.approx(0.49)
+    causes = st1["idle_by_cause"]
+    assert causes["wait send_next (to stage 0)"] == pytest.approx(11.0)
+    assert causes["wait recv_prev (peer stage 0)"] == pytest.approx(11.01)
+
+    cp = rep["critical_path"]
+    assert sum(cp["totals"].values()) == pytest.approx(rep["step_ms_global"])
+    # The long send wait keeps the path on stage 1; no edge to stage 0's send_next#1.
+    assert cp["totals"]["p2p send_next (send wait)"] == pytest.approx(11.0)
+    assert cp["totals"]["p2p recv_prev"] == pytest.approx(1.01)
+    late_edges = [
+        s for s in cp["segments"] if "stage0->stage1" in s["label"] and s["start"] >= 17.0
+    ]
+    assert not late_edges
+
+
+def test_host_bound_gap_not_charged_to_p2p(two_wait_dir):
+    # The host enqueued the send wait's record only at 27.99 ms: the GPU waited on the host.
+    path = two_wait_dir / "rank1_iter6.json"
+    payload = json.loads(path.read_text())
+    for e in payload["events"]:
+        if e["name"] == "p2p_wait" and e["kind"] == "send_next":
+            e["h_ms"] = 27.99
+        else:
+            e["h_ms"] = min(e["t_ms"], 0.0) if e["name"] != "step_start" else 0.0
+    path.write_text(json.dumps(payload))
+    rep = pta.analyze(str(two_wait_dir), 6)
+    st1 = rep["stages"][1]
+    assert abs(st1["check"]) < 1e-9
+    gap = [g for g in st1["gaps"] if g["start"] == pytest.approx(17.0)][0]
+    assert gap["host"] == pytest.approx(10.99)
+    assert gap["wait"] == pytest.approx(0.02)
+    assert gap["host_frac"] > 0.9
+    assert st1["idle_host_bound"] == pytest.approx(10.99)
+    assert st1["idle_by_cause"]["host-bound (GPU waited on host enqueue)"] == pytest.approx(10.99)
+    cp = rep["critical_path"]
+    assert sum(cp["totals"].values()) == pytest.approx(rep["step_ms_global"])
+    assert cp["totals"]["host"] == pytest.approx(10.99)
+    assert "p2p send_next (send wait)" in cp["totals"]
+    assert cp["totals"]["p2p send_next (send wait)"] == pytest.approx(0.01)
+
+
+def test_skew_warning(two_wait_dir):
+    path = two_wait_dir / "rank0_iter6.json"
+    payload = json.loads(path.read_text())
+    payload["host_t0_ns"] += 2_000_000  # stage 0's send_next#0 now issues at 12 > wait at 11
+    path.write_text(json.dumps(payload))
+    rep = pta.analyze(str(two_wait_dir), 6)
+    assert rep["skew"]["violations"] >= 1
+    assert rep["skew"]["max_ms"] == pytest.approx(1.0)
+    assert any("clock skew" in w for w in rep["warnings"])
+
+
+def test_zero_span_warning(tmp_path):
+    _write(tmp_path, 0, 0, [_ev("step_start", 0.0), _ev("step_end", 5.0)])
+    rep = pta.analyze(str(tmp_path), 6)
+    assert any("no forward/backward spans" in w for w in rep["warnings"])

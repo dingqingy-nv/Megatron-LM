@@ -44,6 +44,20 @@ def test_noop_when_env_unset(monkeypatch, pp_rank):
     assert all(w.num_waits == 1 for w in comm.works if w.name.startswith("send_next"))
 
 
+def test_not_recorded_under_capture(monkeypatch, tmp_path):
+    monkeypatch.setenv(pp_timeline.ENV_DIR, str(tmp_path))
+    monkeypatch.setenv(pp_timeline.ENV_STEPS, "1")
+    monkeypatch.setattr(pp_timeline, "_train_calls", 0)
+    monkeypatch.setattr(pp_timeline, "_is_capturing", lambda: True)
+
+    def fail(*args, **kwargs):
+        raise AssertionError("no sync or event while the schedule is being captured")
+
+    monkeypatch.setattr(pp_timeline, "_synchronize", fail)
+    monkeypatch.setattr(pp_timeline, "_new_event", fail)
+    assert pp_timeline.maybe_begin_step(None, None, None, 4, 2, forward_only=False) is None
+
+
 class _FakeEvent:
     clock = [0.0]
 
@@ -90,6 +104,10 @@ def test_records_one_step(monkeypatch, tmp_path, warmup_flush):
     assert all(w.num_waits == 1 for w in comm.works if w.name.startswith("send_next"))
 
     payload = json.loads(files[0].read_text())
+    # Events come from the pre-allocated pool; every row carries its host enqueue time.
+    assert payload["event_pool_fallbacks"] == 0
+    assert payload["event_pool_size"] >= 4 * 2 * 12
+    assert all(e["h_ms"] is not None for e in payload["events"])
     info = payload["rank_info"]
     assert (info["pp_rank"], info["pp_size"], info["vp_size"]) == (1, 2, 2)
     assert info["num_microbatches"] == 4

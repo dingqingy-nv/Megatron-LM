@@ -39,14 +39,41 @@ What is recorded (all on the current, i.e. compute, stream of the rank)
 * ``step_end`` when the schedule returns. The optimizer step runs after this in the training
   loop and is not covered.
 
+Host enqueue times
+------------------
+Every row also stores ``h_ms``: the host ``time.perf_counter_ns()`` taken just before the
+event was recorded, relative to a ``perf_counter`` reading taken next to ``host_t0_ns``
+(right after the start sync, just before ``step_start`` is recorded). GPU time ``t_ms`` and
+host time ``h_ms`` therefore share an origin to within the few microseconds of one event
+record. A GPU event can never complete before it was enqueued, so ``t_ms >= h_ms``. When
+``t_ms`` is close to ``h_ms`` the GPU was waiting for the host to enqueue the next work, not
+for the transfer or the preceding kernels. The analyzer uses this to separate host/launch
+lag from P2P waits.
+
 Overhead
 --------
-During the step only ``Event.record()`` is called (no host syncs). A recorded step adds one
-``torch.cuda.synchronize()`` at its start and one at its end, where all
-``elapsed_time`` values are read and the file is written. Events are not recorded while
-the current stream is capturing a CUDA graph. The combined 1F1B path
+During the step only ``time.perf_counter_ns()``, ``Event.record()`` and a small row dict per
+row are added (no host syncs). Events come from a pool pre-allocated before the start sync
+(``num_microbatches * vp_size * 12 + 64`` events, about 3.1k for 64 microbatches and VP4), so
+no ``cudaEventCreate`` runs inside the timed window. If the pool runs out, new events are
+created and counted in the JSON (``event_pool_fallbacks``). A recorded step adds one
+``torch.cuda.synchronize()`` at its start and one at its end, where all ``elapsed_time``
+values are read and the file is written.
+
+The start sync drains the work the host had queued ahead, including the previous optimizer
+step, so a recorded step starts with an empty GPU queue. On a host-sensitive PP schedule this
+can lengthen the fill phase and its host-bound gaps. The end sync and the JSON write add to
+the logged iteration time (the ``forward-backward`` timer stops before them). Compare a
+recorded step's ``step_ms`` with the logged times of unrecorded neighbouring iterations.
+
+Events are not recorded while the current stream is capturing a CUDA graph, and nothing is
+recorded when the schedule itself runs under capture. The combined 1F1B path
 (``overlap_moe_expert_parallel_comm``) bypasses the forward/backward helpers and is not
-timed. Unrecorded steps pay one environment lookup.
+timed (the analyzer warns about stages without spans). Unrecorded steps pay one environment
+lookup.
+
+P2P time in this timeline is issue-to-wait on the compute stream, not wire time. Transfers to
+the same peer can share one NCCL stream, so a receive can queue behind a large send.
 
 Analysis: ``python -m megatron.core.pipeline_parallel.pp_timeline_analyze <dir> --iter 6``.
 """
@@ -64,6 +91,10 @@ DEFAULT_STEPS = "6-7"
 
 # Training calls of the interleaved schedule seen while recording was enabled.
 _train_calls = 0
+
+# Pre-allocated events per (microbatch, model chunk): 4 F/B marks plus up to 8 P2P events.
+_EVENTS_PER_MB_CHUNK = 12
+_EVENT_POOL_MARGIN = 64
 
 _P2P_PEER_OFFSET = {"send_next": 1, "recv_next": 1, "send_prev": -1, "recv_prev": -1}
 
@@ -226,26 +257,55 @@ class PPTimeline:
         self.info = info
         self._rows: List[Dict[str, Any]] = []
         self._events: List[Any] = []
+        self._hosts: List[Optional[int]] = []
         self._seq = {k: 0 for k in _P2P_PEER_OFFSET}
         self._ctx_chunk = None
         self._ctx_mb = None
         self.pp_rank = info.get("pp_rank") or 0
         self.pp_size = info.get("pp_size") or 1
 
+        # Pre-allocate the events of the step before the start sync so that recording does
+        # not call cudaEventCreate inside the timed window.
+        pool_size = (
+            int(info.get("num_microbatches") or 0)
+            * int(info.get("vp_size") or 1)
+            * _EVENTS_PER_MB_CHUNK
+            + _EVENT_POOL_MARGIN
+        )
+        self._pool = [_new_event() for _ in range(pool_size)]
+        self._pool_next = 0
+        self.pool_fallbacks = 0
+
         _synchronize()
         self.host_t0_ns = time.time_ns()
+        self._perf0_ns = time.perf_counter_ns()
         self._start = _new_event()
         self._start.record()
 
     # -- recording --------------------------------------------------------------------
-    def _record(self, row: Dict[str, Any], event=None) -> None:
+    def _take_event(self):
+        if self._pool_next < len(self._pool):
+            event = self._pool[self._pool_next]
+            self._pool_next += 1
+            return event
+        self.pool_fallbacks += 1
+        return _new_event()
+
+    def _new_record(self):
+        """Take an event, note the host enqueue time and record it on the current stream."""
+        event = self._take_event()
+        host_ns = time.perf_counter_ns()
+        event.record()
+        return event, host_ns
+
+    def _record(self, row: Dict[str, Any], event=None, host_ns=None) -> None:
         if event is None:
             if _is_capturing():
                 return
-            event = _new_event()
-            event.record()
+            event, host_ns = self._new_record()
         self._rows.append(row)
         self._events.append(event)
+        self._hosts.append(host_ns)
 
     def mark(self, name: str, kind: str, chunk=None, mb=None) -> None:
         """Record a schedule boundary (``F_start``, ``B_end``, ``finalize_start``, ...)."""
@@ -253,7 +313,7 @@ class PPTimeline:
             self._ctx_chunk, self._ctx_mb = chunk, mb
         self._record({"name": name, "kind": kind, "chunk": chunk, "mb": mb})
 
-    def _p2p_row(self, name, kind, seq, event=None):
+    def _p2p_row(self, name, kind, seq, event=None, host_ns=None):
         peer = (self.pp_rank + _P2P_PEER_OFFSET[kind]) % self.pp_size
         self._record(
             {
@@ -265,13 +325,13 @@ class PPTimeline:
                 "peer": peer,
             },
             event,
+            host_ns,
         )
 
     def _timed_call(self, fn, kinds, overlap, *args, **kwargs):
         if _is_capturing():
             return fn(*args, **kwargs)
-        issue = _new_event()
-        issue.record()
+        issue, issue_ns = self._new_record()
         result = fn(*args, **kwargs)
         if overlap:
             handles = result[1] if isinstance(result, tuple) and len(result) == 2 else None
@@ -282,16 +342,15 @@ class PPTimeline:
                         continue
                     seq = self._seq[kind]
                     self._seq[kind] += 1
-                    self._p2p_row("p2p_issue", kind, seq, issue)
+                    self._p2p_row("p2p_issue", kind, seq, issue, issue_ns)
                     handles[kind] = _TimedWork(handles[kind], self, kind, seq)
             return result
-        done = _new_event()
-        done.record()
+        done, done_ns = self._new_record()
         for kind in kinds:
             seq = self._seq[kind]
             self._seq[kind] += 1
-            self._p2p_row("p2p_issue", kind, seq, issue)
-            self._p2p_row("p2p_wait", kind, seq, done)
+            self._p2p_row("p2p_issue", kind, seq, issue, issue_ns)
+            self._p2p_row("p2p_wait", kind, seq, done, done_ns)
         return result
 
     def wrap_communicator(self, comm):
@@ -305,18 +364,30 @@ class PPTimeline:
         _synchronize()
         host_t1_ns = time.time_ns()
         times = {}
-        rows = [{"name": "step_start", "kind": "step", "chunk": None, "mb": None, "t_ms": 0.0}]
-        for row, event in zip(self._rows, self._events):
+        rows = [
+            {
+                "name": "step_start",
+                "kind": "step",
+                "chunk": None,
+                "mb": None,
+                "t_ms": 0.0,
+                "h_ms": 0.0,
+            }
+        ]
+        for row, event, host_ns in zip(self._rows, self._events, self._hosts):
             key = id(event)
             if key not in times:
                 times[key] = float(self._start.elapsed_time(event))
-            rows.append(dict(row, t_ms=times[key]))
+            h_ms = None if host_ns is None else (host_ns - self._perf0_ns) / 1e6
+            rows.append(dict(row, t_ms=times[key], h_ms=h_ms))
         payload = {
-            "version": 1,
+            "version": 2,
             "iteration": self.iteration,
             "host_t0_ns": self.host_t0_ns,
             "host_t1_ns": host_t1_ns,
             "rank_info": self.info,
+            "event_pool_size": len(self._pool),
+            "event_pool_fallbacks": self.pool_fallbacks,
             "events": rows,
         }
         os.makedirs(self.out_dir, exist_ok=True)
@@ -336,6 +407,10 @@ def maybe_begin_step(
     """Start recording this step if enabled and selected, else return ``None``."""
     out_dir = os.environ.get(ENV_DIR)
     if not out_dir or forward_only:
+        return None
+    if _is_capturing():
+        # The schedule itself is being captured (full-iteration CUDA graph): the start
+        # sync would fail, and capture-time events are meaningless.
         return None
     global _train_calls
     _train_calls += 1
