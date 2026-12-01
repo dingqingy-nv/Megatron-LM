@@ -265,13 +265,20 @@ class _AsyncSendQueue:
     behind the send, as the schedule does today.
 
     Sends of one direction go to one peer on one NCCL stream and complete in issue order,
-    so the FIFO only looks at its head.
+    so the FIFO only looks at its head. Without pipeline_p2p_split_direction_comm that
+    stream also carries the receives from the same peer (more than two stages), so a later
+    receive wait still orders the compute stream after the pending sends before it: only the
+    handle wait is removed, not that device dependency.
+
+    ``query=False`` (the schedule started under CUDA graph capture) never queries handles,
+    so every release waits, which captures the stream dependency.
     """
 
-    def __init__(self, max_pending: int, release_fn: Callable):
+    def __init__(self, max_pending: int, release_fn: Callable, query: bool = True):
         assert max_pending >= 1, max_pending
         self._max_pending = max_pending
         self._release_fn = release_fn
+        self._query = query
         self._pending = []  # [(handle, buffer)], oldest first
 
     def __len__(self):
@@ -287,8 +294,12 @@ class _AsyncSendQueue:
 
     def poll(self):
         """Release every leading entry whose send has completed. Never stalls the stream."""
-        while self._pending and _send_handle_completed(self._pending[0][0]):
-            self._release_oldest()
+        while self._query and self._pending and _send_handle_completed(self._pending[0][0]):
+            handle, buffer = self._pending.pop(0)
+            # A completed handle: the wait is a no-op. The pipeline timeline wrapper records
+            # no wait row for it, so it is not mistaken for a stall.
+            getattr(handle, "wait_completed", handle.wait)()
+            self._release_fn(buffer)
 
     def push(self, handle, buffer):
         """Track a send just issued. Without a handle the buffer is released right away."""
@@ -1884,8 +1895,11 @@ def forward_backward_pipelining_with_interleaving(
             if config.deallocate_pipeline_outputs:
                 _deallocate_sent_output_tensor(out)
 
-        fwd_sends = _AsyncSendQueue(max_pending, _release_sent_output)
-        bwd_sends = _AsyncSendQueue(max_pending, lambda grad: None)
+        # Under full-iteration CUDA graph capture, side streams may be current when a queue
+        # is polled; decide once, from the stream the schedule starts on, not to query.
+        query = not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+        fwd_sends = _AsyncSendQueue(max_pending, _release_sent_output, query)
+        bwd_sends = _AsyncSendQueue(max_pending, lambda grad: None, query)
 
     def async_push_send(handles, key, buffer):
         """Queue the send handle ``key`` (if issued) with its buffer; poll both directions."""

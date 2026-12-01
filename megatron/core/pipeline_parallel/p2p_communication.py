@@ -1,6 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-
+from functools import partial
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -69,7 +69,18 @@ def _p2p_ops(
     group: torch.distributed.ProcessGroup,
     prev_pipeline_rank: int,
     next_pipeline_rank: int,
+    split_directions: bool = False,
 ):
+    if split_directions and group.size() > 2 and torch.distributed.get_backend(group) != 'ucc':
+        return _p2p_ops_split_directions(
+            tensor_send_prev=tensor_send_prev,
+            tensor_recv_prev=tensor_recv_prev,
+            tensor_send_next=tensor_send_next,
+            tensor_recv_next=tensor_recv_next,
+            group=group,
+            prev_pipeline_rank=prev_pipeline_rank,
+            next_pipeline_rank=next_pipeline_rank,
+        )
     reqs = {}
     even_send_odd_recv_group = group
     if group.size() == 2 and torch.distributed.get_backend(group) != 'ucc':
@@ -133,6 +144,67 @@ def _p2p_ops(
                 tensor=tensor_send_prev, dst=prev_pipeline_rank, group=even_recv_odd_send_group
             )
             reqs["send_prev"] = send_prev_req
+    return reqs
+
+
+def _p2p_ops_split_directions(
+    *,
+    tensor_send_prev: Optional[torch.Tensor],
+    tensor_recv_prev: Optional[torch.Tensor],
+    tensor_send_next: Optional[torch.Tensor],
+    tensor_recv_next: Optional[torch.Tensor],
+    group: torch.distributed.ProcessGroup,
+    prev_pipeline_rank: int,
+    next_pipeline_rank: int,
+):
+    """Non-batched P2P with one communicator per direction (pipeline_p2p_split_direction_comm).
+
+    ProcessGroupNCCL runs the P2P operations of one process group with one peer on a single
+    communicator and NCCL stream, in issue order. On the pipeline group, a send to a
+    neighbour and the next receive from it therefore serialize: recv_next waits for an
+    earlier send_next, recv_prev for an earlier send_prev. Here the forward direction
+    (send_next / recv_prev, activations) stays on the pipeline group and the backward
+    direction (send_prev / recv_next, gradients) uses the default process group, which has
+    its own communicator per rank pair; source and destination are global ranks, so both
+    groups address the same peers. Both ends of every message agree on its group (it depends
+    only on the direction), and each communicator then carries one direction between a pair
+    in the same order on both ends, so no new ordering constraint arises. The issue order
+    is the same as in _p2p_ops.
+    """
+    reqs = {}
+    fwd_group = group
+    bwd_group = torch.distributed.group.WORLD
+
+    def send_next():
+        if tensor_send_next is not None:
+            reqs["send_next"] = torch.distributed.isend(
+                tensor=tensor_send_next, dst=next_pipeline_rank, group=fwd_group
+            )
+
+    def recv_prev():
+        if tensor_recv_prev is not None:
+            reqs["recv_prev"] = torch.distributed.irecv(
+                tensor=tensor_recv_prev, src=prev_pipeline_rank, group=fwd_group
+            )
+
+    def send_prev():
+        if tensor_send_prev is not None:
+            reqs["send_prev"] = torch.distributed.isend(
+                tensor=tensor_send_prev, dst=prev_pipeline_rank, group=bwd_group
+            )
+
+    def recv_next():
+        if tensor_recv_next is not None:
+            reqs["recv_next"] = torch.distributed.irecv(
+                tensor=tensor_recv_next, src=next_pipeline_rank, group=bwd_group
+            )
+
+    if group.rank() % 2 == 0:
+        order = (send_next, recv_prev, send_prev, recv_next)
+    else:
+        order = (recv_prev, send_next, recv_next, send_prev)
+    for op in order:
+        op()
     return reqs
 
 
@@ -367,6 +439,8 @@ class P2PCommunicator:
         elif config.batch_p2p_comm:
             assert wait_on_reqs
             p2p_func = _batched_p2p_ops
+        elif getattr(config, "pipeline_p2p_split_direction_comm", False):
+            p2p_func = partial(_p2p_ops, split_directions=True)
         else:
             p2p_func = _p2p_ops
 

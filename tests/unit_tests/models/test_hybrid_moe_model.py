@@ -100,6 +100,7 @@ GOLDEN_CONFIG: Dict[str, Any] = {
     "defer_pipeline_output_deallocation": False,
     "async_pipeline_send_completion": False,
     "async_pipeline_send_max_pending": 2,
+    "pipeline_p2p_split_direction_comm": False,
     "delay_wgrad_compute": False,
     "dense_grouped_gemm": False,
     "use_grouped_gemm_for_dense_mlp": False,

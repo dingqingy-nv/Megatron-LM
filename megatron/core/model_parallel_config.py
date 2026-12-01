@@ -591,19 +591,47 @@ class ModelParallelConfig:
        completed (Work.is_completed()); it waits on a handle only once it has completed (a
        no-op stream wait) and then releases its buffer: pseudo-frees a forward output when
        deallocate_pipeline_outputs=True, drops the reference to a backward gradient. The
-       compute stream waits on a send that is still in flight only when a FIFO already holds
-       async_pipeline_send_max_pending handles (it waits the oldest), when a forward output
-       must be pseudo-freed before its own backward pass, and at the end of the schedule,
-       after the remaining grad reductions are launched. Warmup and cooldown sends that are
-       otherwise blocking (overlap_p2p_comm_warmup_flush=False) are issued asynchronously
-       too; their receives are still waited right away. Subsumes
+       compute stream waits on a send HANDLE that is still in flight only when a FIFO already
+       holds async_pipeline_send_max_pending handles (it waits the oldest), when a forward
+       output must be pseudo-freed before its own backward pass, and at the end of the
+       schedule, after the remaining grad reductions are launched. Warmup and cooldown sends
+       that are otherwise blocking (overlap_p2p_comm_warmup_flush=False) are issued
+       asynchronously too; their receives are still waited right away. Subsumes
        defer_pipeline_output_deallocation, which is ignored when this is set.
+
+       This removes handle waits, not the device dependency on the send. With
+       batch_p2p_comm=False and more than two pipeline stages, ProcessGroupNCCL runs all
+       P2P operations with one peer on one communicator and one NCCL stream, in issue order.
+       In steady state the next receive from the same peer (recv_next after send_next,
+       recv_prev after send_prev) queues behind the send, so the send wait mostly moves into
+       that receive wait at the following pass boundary. The real gain is limited to fill
+       and drain, where only one direction is active per peer, unless
+       pipeline_p2p_split_direction_comm=True puts the two directions on different
+       communicators. Judge it by step time and the sum of all P2P wait rows (send and
+       receive) of the pipeline timeline, not by the send wait rows alone.
     """
 
     async_pipeline_send_max_pending: int = 2
     """Maximum number of in-flight send handles per direction kept by
        async_pipeline_send_completion. Each pending forward send keeps one pipeline output
-       allocated. When the FIFO is full, the compute stream waits on the oldest send.
+       allocated (and each pending backward send one input gradient). When the FIFO is full,
+       the compute stream waits on the oldest send. With 1, every send waits on the previous
+       one in its direction, the same timing as defer_pipeline_output_deallocation; values
+       of 2 or more are needed for any change in timing.
+    """
+
+    pipeline_p2p_split_direction_comm: bool = False
+    """Only affects non-batched P2P (batch_p2p_comm=False, no ring exchange) with more than
+       two pipeline stages. By default every isend/irecv goes to the pipeline group, where
+       ProcessGroupNCCL keeps one communicator and one NCCL stream per pair of neighbouring
+       ranks, so a send to a peer and the next receive from the same peer run one after the
+       other. When True, messages in the backward direction (send_prev / recv_next, the
+       gradients) use the default process group instead, which has its own communicator and
+       stream per rank pair, the same trick _p2p_ops already uses for two stages. The two
+       directions between neighbours then progress independently, which is what lets
+       async_pipeline_send_completion help in steady state. Costs one extra NCCL
+       communicator per neighbouring pair, created lazily by the first gradient message, and
+       that communicator does not get the pipeline group's NCCL options.
     """
 
     defer_embedding_wgrad_compute: bool = False
@@ -921,6 +949,14 @@ class ModelParallelConfig:
                     "pipeline schedule (virtual_pipeline_model_parallel_size set) with "
                     "overlap_p2p_comm=True; it is ignored with this configuration."
                 )
+
+        if self.pipeline_p2p_split_direction_comm and (
+            self.batch_p2p_comm or self.use_ring_exchange_p2p
+        ):
+            warnings.warn(
+                "pipeline_p2p_split_direction_comm only takes effect with batch_p2p_comm=False "
+                "and use_ring_exchange_p2p=False; it is ignored with this configuration."
+            )
 
         if self.overlap_p2p_comm_warmup_flush:
             if not self.overlap_p2p_comm or self.batch_p2p_comm:

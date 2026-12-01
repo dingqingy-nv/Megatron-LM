@@ -157,6 +157,11 @@ class _TimedWork:
             self._timeline._p2p_row("p2p_wait", self._kind, self._seq)
         return result
 
+    def wait_completed(self):
+        """Wait on a handle the caller already saw complete: a no-op, so no wait row."""
+        self._waited = True
+        return self._work.wait()
+
     def __getattr__(self, name):
         return getattr(self._work, name)
 
@@ -433,6 +438,9 @@ def maybe_begin_step(
             config, "defer_pipeline_output_deallocation", None
         ),
         "async_pipeline_send_completion": getattr(config, "async_pipeline_send_completion", None),
+        "pipeline_p2p_split_direction_comm": getattr(
+            config, "pipeline_p2p_split_direction_comm", None
+        ),
     }
     for name in ("tp", "cp", "dp", "dp_cp", "ep", "expt_dp"):
         group = getattr(pg_collection, name, None) if pg_collection is not None else None

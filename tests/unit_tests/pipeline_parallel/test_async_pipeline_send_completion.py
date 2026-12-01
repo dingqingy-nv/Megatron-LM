@@ -4,8 +4,11 @@
 
 With the flag, the interleaved schedule (overlap_p2p_comm=True) keeps every P2P send handle
 in a FIFO per direction and waits on it only once a non-blocking query says it completed.
-The compute stream waits on an in-flight send only when the FIFO is full, when a forward
-output must be pseudo-freed before its own backward pass, and at the end of the schedule.
+The compute stream waits on an in-flight send handle only when the FIFO is full, when a
+forward output must be pseudo-freed before its own backward pass, and at the end of the
+schedule. With more than two stages a send and the next receive from the same peer share one
+NCCL stream, so the receive wait still covers the send; the PP=4 tests record where those
+waits go, with and without pipeline_p2p_split_direction_comm.
 """
 
 from types import SimpleNamespace
@@ -40,8 +43,9 @@ class _FakeGroup:
 class _FakeWork:
     """A P2P handle whose completion the fake communicator controls."""
 
-    def __init__(self, log, name, issue_call):
+    def __init__(self, log, name, issue_call, stream=None, comm=None):
         self.log, self.name, self.issue_call = log, name, issue_call
+        self.stream, self.comm = stream, comm
         self.num_waits = 0
         self.completed = False
 
@@ -56,6 +60,8 @@ class _FakeWork:
     def wait(self):
         self.num_waits += 1
         self.log.append(("wait", self.name, self.completed))
+        if self.comm is not None:
+            self.comm.on_wait(self)
 
 
 class _FakeCommunicator:
@@ -64,14 +70,25 @@ class _FakeCommunicator:
     A send completes ``complete_after`` communicator calls after the one that issued it
     (the peer posts its receive at a later pass boundary); ``None`` means never on its own.
     Receives complete at once.
+
+    ``per_peer=True`` models ProcessGroupNCCL's one NCCL stream per peer pair: a wait on a
+    handle orders the compute stream after every earlier operation on the same stream, so
+    earlier sends on it complete too. A receive wait that does this is logged as
+    ``("absorb", recv, send)``: it absorbs the send wait the async schedule skipped. With
+    more than two stages and ``split=False`` the two directions to one peer share a stream
+    (send_next with recv_next, send_prev with recv_prev); ``split=True`` models
+    pipeline_p2p_split_direction_comm, where every kind has its own stream. With two stages
+    _p2p_ops already puts sends and receives on different groups.
     """
 
-    def __init__(self, config, rank, size, log, complete_after):
+    def __init__(self, config, rank, size, log, complete_after, per_peer=False, split=False):
         self.config = config
         self.pp_group = _FakeGroup(rank, size)
         self.virtual_pipeline_model_parallel_size = config.virtual_pipeline_model_parallel_size
         self.log = log
         self.complete_after = complete_after
+        self.per_peer = per_peer
+        self.split = split
         self.num_calls = 0
         self.works = []
         # tensor id -> (tensor, work or None for a blocking send)
@@ -86,20 +103,54 @@ class _FakeCommunicator:
             if work.is_send and self.num_calls >= work.issue_call + self.complete_after:
                 work.completed = True
 
+    def _stream(self, kind):
+        if self.split or self.pp_group.size() <= 2:
+            return kind
+        return "next" if kind.endswith("_next") else "prev"
+
+    def on_wait(self, work):
+        if not self.per_peer:
+            return
+        for earlier in self.works:
+            if earlier is work:
+                break
+            if earlier.is_send and not earlier.completed and earlier.stream == work.stream:
+                earlier.completed = True
+                if not work.is_send:
+                    self.log.append(("absorb", work.name, earlier.name))
+        work.completed = True
+
     def _work(self, kind):
-        work = _FakeWork(self.log, f"{kind}{len(self.works)}", self.num_calls)
+        work = _FakeWork(
+            self.log,
+            f"{kind}{len(self.works)}",
+            self.num_calls,
+            stream=self._stream(kind),
+            comm=self if self.per_peer else None,
+        )
         if not work.is_send or self.complete_after == 0:
             work.completed = True
         self.works.append(work)
         return work
 
+    def _blocking_recv(self, kind):
+        # A blocking receive also waits for earlier operations on its per-peer stream.
+        if self.per_peer:
+            self._work(kind).wait()
+
     def recv_forward(self, tensor_shape, is_first_stage):
         self._advance()
-        return None if is_first_stage else torch.ones(tensor_shape)
+        if is_first_stage:
+            return None
+        self._blocking_recv("recv_prev")
+        return torch.ones(tensor_shape)
 
     def recv_backward(self, tensor_shape, is_last_stage):
         self._advance()
-        return None if is_last_stage else torch.ones(tensor_shape)
+        if is_last_stage:
+            return None
+        self._blocking_recv("recv_next")
+        return torch.ones(tensor_shape)
 
     def send_forward_recv_forward(
         self, output_tensor, recv_prev, tensor_shape, overlap_p2p_comm=False
@@ -150,8 +201,13 @@ def _run_fake_interleaved_schedule(
     max_pending=2,
     deallocate=True,
     pass_flag=True,
+    pp_size=2,
+    per_peer=False,
+    split=False,
 ):
-    pp_size, vpp_size, num_microbatches = 2, 2, 4
+    vpp_size = 2
+    # Enough microbatches for a steady phase on every rank.
+    num_microbatches = 2 * pp_size
     log = []
     kwargs = {}
     if pass_flag:
@@ -169,7 +225,9 @@ def _run_fake_interleaved_schedule(
         **kwargs,
     )
     config.hidden_size = _HIDDEN
-    comm = _FakeCommunicator(config, pp_rank, pp_size, log, complete_after)
+    comm = _FakeCommunicator(
+        config, pp_rank, pp_size, log, complete_after, per_peer=per_peer, split=split
+    )
 
     # Keep every forward output alive so the ids in the log stay unique.
     forward_outputs = []
@@ -210,6 +268,18 @@ def _run_fake_interleaved_schedule(
     monkeypatch.setattr(schedule, "forward_step", fake_forward_step)
     monkeypatch.setattr(schedule, "backward_step", fake_backward_step)
     monkeypatch.setattr(schedule, "deallocate_output_tensor", spy_dealloc)
+
+    real_release_through = schedule._AsyncSendQueue.release_through
+
+    def spy_release_through(self, buffer):
+        # Marks the waits forced by the custom_backward requirement.
+        log.append(("release_through", True))
+        try:
+            return real_release_through(self, buffer)
+        finally:
+            log.append(("release_through", False))
+
+    monkeypatch.setattr(schedule._AsyncSendQueue, "release_through", spy_release_through)
     monkeypatch.setattr(schedule, "is_pp_first_stage", lambda group: group.rank() == 0)
     monkeypatch.setattr(
         schedule, "is_pp_last_stage", lambda group: group.rank() == group.size() - 1
@@ -302,6 +372,14 @@ def _check_async_invariants(log, comm, backward_numels, *, deallocate=True):
 _CASES = [
     (pp_rank, warmup_flush, forward_only)
     for pp_rank in (0, 1)
+    for warmup_flush in (False, True)
+    for forward_only in (False, True)
+]
+
+# Four stages: ranks 1 and 2 are middle stages with both neighbours active.
+_PP4_CASES = [
+    (pp_rank, warmup_flush, forward_only)
+    for pp_rank in range(4)
     for warmup_flush in (False, True)
     for forward_only in (False, True)
 ]
@@ -416,6 +494,200 @@ def test_async_flag_keeps_compute_order_and_off_is_default(
     assert _compute_order(logs["on"]) == _compute_order(logs["off"])
 
 
+@pytest.mark.parametrize("max_pending", [1, 2])
+@pytest.mark.parametrize("pp_rank,warmup_flush,forward_only", _PP4_CASES)
+def test_async_sends_pp4_invariants(monkeypatch, pp_rank, warmup_flush, forward_only, max_pending):
+    """PP=4: every stage, including the middle ones, keeps the send/release invariants."""
+    for complete_after in (0, 1, None):
+        with monkeypatch.context() as m:
+            log, comm, numels = _run_fake_interleaved_schedule(
+                m,
+                pp_rank=pp_rank,
+                warmup_flush=warmup_flush,
+                forward_only=forward_only,
+                async_send=True,
+                complete_after=complete_after,
+                max_pending=max_pending,
+                pp_size=4,
+                per_peer=True,
+            )
+        _check_async_invariants(log, comm, numels)
+        assert _max_pending_at_compute(log, "send_next") <= max_pending
+        assert _max_pending_at_compute(log, "send_prev") <= max_pending
+
+
+@pytest.mark.parametrize("pp_rank,warmup_flush,forward_only", _PP4_CASES)
+def test_async_flag_pp4_keeps_compute_order_and_off_is_default(
+    monkeypatch, pp_rank, warmup_flush, forward_only
+):
+    logs = {}
+    for name, async_send, pass_flag in (
+        ("default", False, False),
+        ("off", False, True),
+        ("on", True, True),
+    ):
+        with monkeypatch.context() as m:
+            logs[name], _, _ = _run_fake_interleaved_schedule(
+                m,
+                pp_rank=pp_rank,
+                warmup_flush=warmup_flush,
+                forward_only=forward_only,
+                async_send=async_send,
+                complete_after=1,
+                pass_flag=pass_flag,
+                pp_size=4,
+            )
+    assert _normalized(logs["off"]) == _normalized(logs["default"])
+    assert not [e for e in logs["off"] if e[0] == "query"]
+    assert _compute_order(logs["on"]) == _compute_order(logs["off"])
+
+
+def _stalls(log, comm, *, phase):
+    """Points where the compute stream waits for a send that is still in flight.
+
+    ``handle``: a send handle waited while in flight, or a blocking send.
+    ``forced``: a send handle waited while in flight so that its output can be pseudo-freed
+    before its own backward pass. In a real run the gradient that backward consumes was
+    produced from that output, so the send has completed by then; only the fake
+    communicator's fixed completion delay makes it look in flight.
+    ``absorbed``: a receive wait that also waits for an earlier send on its stream.
+    ``phase``: "fill" (before the first backward), "steady", "drain" (after the last
+    forward); the step-end drain after the last pass is excluded.
+    """
+    compute = [i for i, e in enumerate(log) if e[0] in ("forward", "backward")]
+    last = max(compute)
+    backwards = [i for i in compute if log[i][0] == "backward"]
+    first_b = min(backwards) if backwards else last + 1
+    last_f = max(i for i in compute if log[i][0] == "forward")
+    send_names = {w.name for w in comm.works if w.is_send}
+    out = {"handle": 0, "forced": 0, "absorbed": 0}
+    in_release_through = False
+    for i, e in enumerate(log):
+        if i > last:
+            break
+        if e[0] == "release_through":
+            in_release_through = e[1]
+            continue
+        p = "fill" if i < first_b else ("drain" if i > last_f else "steady")
+        if p != phase:
+            continue
+        if e[0] == "wait" and e[1] in send_names and not e[2]:
+            out["forced" if in_release_through else "handle"] += 1
+        elif e[0] in ("send", "gsend") and e[2] is None:
+            out["handle"] += 1  # blocking send
+        elif e[0] == "absorb":
+            out["absorbed"] += 1
+    return out
+
+
+@pytest.mark.parametrize("warmup_flush", [False, True])
+def test_async_sends_pp4_per_peer_stream_ordering(monkeypatch, warmup_flush):
+    """Where the skipped send waits go when sends and receives share a per-peer stream.
+
+    Sends complete three communicator calls after they were issued, so in steady state the
+    previous send to a peer is still in flight when the schedule reaches the receive wait
+    from that peer. Records the in-flight stalls per phase for the default schedule, the
+    async schedule and the async schedule with one communicator per direction.
+    """
+    stats = {}
+    for pp_rank in range(4):
+        for name, async_send, split in (
+            ("off", False, False),
+            ("on", True, False),
+            ("on_split", True, True),
+        ):
+            with monkeypatch.context() as m:
+                log, comm, numels = _run_fake_interleaved_schedule(
+                    m,
+                    pp_rank=pp_rank,
+                    warmup_flush=warmup_flush,
+                    forward_only=False,
+                    async_send=async_send,
+                    complete_after=3,
+                    max_pending=16,
+                    pp_size=4,
+                    per_peer=True,
+                    split=split,
+                )
+            if async_send:
+                _check_async_invariants(log, comm, numels)
+            stats[pp_rank, name] = {
+                phase: _stalls(log, comm, phase=phase) for phase in ("fill", "steady", "drain")
+            }
+
+    for pp_rank in range(4):
+        on, split, off = (stats[pp_rank, n] for n in ("on", "on_split", "off"))
+        # Fill: the async schedule never waits on a send handle; the default does.
+        assert on["fill"]["handle"] == 0 and split["fill"]["handle"] == 0, stats
+        assert off["fill"]["handle"] > 0, stats
+        # With one communicator per direction no receive wait absorbs a send.
+        for phase in ("fill", "steady", "drain"):
+            assert split[phase]["handle"] == 0, (pp_rank, phase, stats)
+            assert split[phase]["absorbed"] == 0, (pp_rank, phase, stats)
+            assert on[phase]["handle"] == 0, (pp_rank, phase, stats)
+    # On a shared per-peer stream, the steady-state send waits reappear as receive waits on
+    # the middle stages: the async flag alone hides them but does not remove them.
+    for pp_rank in (1, 2):
+        assert stats[pp_rank, "on"]["steady"]["absorbed"] > 0, stats
+
+
+def test_p2p_ops_split_directions_groups(monkeypatch):
+    """pipeline_p2p_split_direction_comm: gradients go on the default group for PP>2."""
+    from megatron.core.pipeline_parallel import p2p_communication as p2p
+
+    calls = []
+    monkeypatch.setattr(
+        torch.distributed,
+        "isend",
+        lambda tensor, dst, group: calls.append(("isend", dst, group)) or object(),
+    )
+    monkeypatch.setattr(
+        torch.distributed,
+        "irecv",
+        lambda tensor, src, group: calls.append(("irecv", src, group)) or object(),
+    )
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "nccl")
+    # The default group (None without init_process_group); distinct from the fake PP group.
+    world = torch.distributed.group.WORLD
+    t = torch.zeros(1)
+
+    def run(rank, size, split):
+        calls.clear()
+        group = _FakeGroup(rank, size)
+        reqs = p2p._p2p_ops(
+            tensor_send_prev=t,
+            tensor_recv_prev=t,
+            tensor_send_next=t,
+            tensor_recv_next=t,
+            group=group,
+            prev_pipeline_rank=100,
+            next_pipeline_rank=200,
+            split_directions=split,
+        )
+        assert set(reqs) == {"send_next", "recv_prev", "send_prev", "recv_next"}
+        by_op = {(op, peer): g for op, peer, g in calls}
+        return group, by_op, [c[:2] for c in calls]
+
+    for rank in (0, 1, 2, 3):
+        group, by_op, order = run(rank, 4, split=False)
+        assert all(g is group for g in by_op.values())
+        _, _, default_order = group, by_op, order
+        group, by_op, order = run(rank, 4, split=True)
+        # Same issue order; forward direction on the pipeline group, backward on WORLD.
+        assert order == default_order
+        assert by_op[("isend", 200)] is group and by_op[("irecv", 100)] is group
+        assert by_op[("isend", 100)] is world and by_op[("irecv", 200)] is world
+
+    # Two stages keep the existing parity scheme whatever the flag.
+    for rank in (0, 1):
+        _, by_op_default, order_default = run(rank, 2, split=False)
+        _, by_op_split, order_split = run(rank, 2, split=True)
+        assert order_split == order_default
+        assert {k: g is world for k, g in by_op_split.items()} == {
+            k: g is world for k, g in by_op_default.items()
+        }
+
+
 def test_async_send_queue_unit():
     log = []
 
@@ -497,11 +769,13 @@ class _TrackedWork:
         return self.work.wait()
 
 
-def _run_real_interleaved_schedule(monkeypatch, *, async_send, warmup_flush, max_pending):
+def _run_real_interleaved_schedule(
+    monkeypatch, *, async_send, warmup_flush, max_pending, pp_size=2, split=False
+):
     from megatron.core.pipeline_parallel import get_forward_backward_func
     from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 
-    pp_size, vpp_size, num_microbatches = 2, 2, 4
+    vpp_size, num_microbatches = 2, 2 * pp_size
     seq, mbs, hidden = 8, 2, 16
     config = ModelParallelConfig(
         pipeline_model_parallel_size=pp_size,
@@ -513,6 +787,7 @@ def _run_real_interleaved_schedule(monkeypatch, *, async_send, warmup_flush, max
         deallocate_pipeline_outputs=True,
         async_pipeline_send_completion=async_send,
         async_pipeline_send_max_pending=max_pending,
+        pipeline_p2p_split_direction_comm=split,
     )
     config.hidden_size = hidden
 
@@ -520,7 +795,10 @@ def _run_real_interleaved_schedule(monkeypatch, *, async_send, warmup_flush, max
     chunks = [_Chunk(config, hidden).cuda() for _ in range(vpp_size)]
     generator = torch.Generator(device="cuda").manual_seed(4321)
     batches = [
-        [torch.randn(seq, mbs, hidden, device="cuda", generator=generator) for _ in range(4)]
+        [
+            torch.randn(seq, mbs, hidden, device="cuda", generator=generator)
+            for _ in range(num_microbatches)
+        ]
         for _ in range(vpp_size)
     ]
 
@@ -604,5 +882,50 @@ def test_async_send_completion_matches_default(monkeypatch, warmup_flush, max_pe
         assert len(grads_off) == len(grads_on)
         for a, b in zip(grads_off, grads_on):
             assert torch.equal(a, b)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(
+    Utils.world_size < 4 or Utils.world_size % 4 != 0, reason="Needs a multiple of 4 GPUs for PP=4."
+)
+@pytest.mark.parametrize("max_pending", [1, 2])
+@pytest.mark.parametrize("warmup_flush", [False, True])
+def test_async_send_completion_pp4_matches_default(monkeypatch, warmup_flush, max_pending):
+    """PP=4/VPP=2: middle stages talk to two peers, each over one NCCL stream per pair.
+
+    Flag off vs flag on, and flag on with one communicator per direction
+    (pipeline_p2p_split_direction_comm): bitwise-equal losses and grads.
+    """
+    Utils.initialize_model_parallel(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=4,
+        virtual_pipeline_model_parallel_size=2,
+    )
+    try:
+        results = {}
+        for name, async_send, split in (
+            ("off", False, False),
+            ("on", True, False),
+            ("on_split", True, True),
+        ):
+            with monkeypatch.context() as m:
+                results[name] = _run_real_interleaved_schedule(
+                    m,
+                    async_send=async_send,
+                    warmup_flush=warmup_flush,
+                    max_pending=max_pending,
+                    pp_size=4,
+                    split=split,
+                )
+        losses_off, grads_off = results["off"]
+        for name in ("on", "on_split"):
+            losses, grads = results[name]
+            assert len(losses) == len(losses_off), name
+            for a, b in zip(losses_off, losses):
+                assert torch.equal(a, b), name
+            assert len(grads) == len(grads_off), name
+            for a, b in zip(grads_off, grads):
+                assert torch.equal(a, b), name
     finally:
         Utils.destroy_model_parallel()
