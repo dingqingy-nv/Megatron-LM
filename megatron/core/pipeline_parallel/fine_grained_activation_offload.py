@@ -293,6 +293,28 @@ def _offload_eager_d2h_after_graph_enabled() -> bool:
     return os.environ.get("DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH", "0") == "1"
 
 
+def _offload_graph_pinned_reserve_enabled() -> bool:
+    """Whether DSV4_OFFLOAD_GRAPH_PINNED_RESERVE=1 keeps captured pinned buffers out of eager use.
+
+    A copy captured into a CUDA graph writes (D2H) or reads (H2D) the pinned host buffer the
+    shared ``OffloadTensorPool`` handed it at capture time, on every replay. The pool's reset
+    after capture returns every buffer to the free lists, so an eager offload of the same pool
+    key (shape and dtype; with DSV4_ATTN_OFFLOAD_V2 the byte size of a storage span), e.g. an
+    eager cgg_moe group next to captured attention groups, can be handed a buffer a graph also
+    uses, and the two overwrite each other. With the switch, a buffer handed out during a
+    capture is owned by the graphs from then on: uncaptured allocations skip it (and create a
+    new buffer when no other is free). Captures still reuse buffers among themselves, as before.
+    """
+    return os.environ.get("DSV4_OFFLOAD_GRAPH_PINNED_RESERVE", "0") == "1"
+
+
+def _pool_allocation_is_captured() -> bool:
+    """Whether a pinned-pool allocation now belongs to a CUDA graph capture."""
+    if is_graph_capturing():
+        return True
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
 def _select_copy_stream(eager_stream, graph_stream):
     """The copy stream for work enqueued now (DSV4_OFFLOAD_SEPARATE_STREAMS).
 
@@ -450,7 +472,13 @@ class OffloadTensorPool:
             'free_requests': 0,  # Number of free requests
             'pool_hits': 0,  # Number of times a tensor was reused from pool
             'pool_misses': 0,  # Number of times a new tensor was created
+            # Uncaptured allocations that were (or, with the reserve off, would have been)
+            # handed a buffer a captured graph uses (DSV4_OFFLOAD_GRAPH_PINNED_RESERVE).
+            'graph_owned_conflicts': 0,
         }
+        # ids of buffers handed out during a CUDA graph capture (graph-owned).
+        self._graph_owned = set()
+        self._reserve_graph_owned = _offload_graph_pinned_reserve_enabled()
 
         if capacity_bytes:
             self.configure_fixed_buffer(capacity_bytes)
@@ -526,9 +554,38 @@ class OffloadTensorPool:
 
         pool = self._pools[pool_key]
 
+        captured = _pool_allocation_is_captured()
+        tensor = None
         # Try to reuse a tensor from the pool
-        if len(pool['free']) > 0:
+        if len(pool['free']) > 0 and (captured or not self._graph_owned):
             tensor = pool['free'].popleft()
+        elif len(pool['free']) > 0:
+            # Uncaptured: a graph-owned buffer is rewritten/read by every replay of its graph.
+            index = next(
+                (i for i, t in enumerate(pool['free']) if id(t) not in self._graph_owned), None
+            )
+            if index is None or index > 0:
+                self._stats['graph_owned_conflicts'] += 1
+                if self._stats['graph_owned_conflicts'] == 1:
+                    # Printed: this module's logger warnings do not reach the training log.
+                    print(
+                        f"[DSV4_OFFLOAD] rank {_rank_or_zero()}: an uncaptured pinned "
+                        f"allocation (shape={tuple(shape)}, dtype={dtype}) "
+                        + (
+                            "skipped a buffer a CUDA graph uses "
+                            if self._reserve_graph_owned
+                            else "was handed a buffer a CUDA graph also uses (copies can "
+                            "overwrite each other; set DSV4_OFFLOAD_GRAPH_PINNED_RESERVE=1) "
+                        )
+                        + "(DSV4_OFFLOAD_GRAPH_PINNED_RESERVE)",
+                        flush=True,
+                    )
+            if not self._reserve_graph_owned:
+                tensor = pool['free'].popleft()
+            elif index is not None:
+                tensor = pool['free'][index]
+                del pool['free'][index]
+        if tensor is not None:
             self._stats['pool_hits'] += 1
             debug_rank(
                 f"OffloadTensorPool.allocate: Reused tensor from pool, "
@@ -550,6 +607,8 @@ class OffloadTensorPool:
                 f"total_created={len(pool['all'])}"
             )
 
+        if captured:
+            self._graph_owned.add(id(tensor))
         pool['allocated_count'] += 1
         self._stats['current_in_use'] += 1
 
@@ -695,6 +754,7 @@ class OffloadTensorPool:
             pool['all'].clear()
 
         self._pools.clear()
+        self._graph_owned = set()
         self._stats['current_in_use'] = 0
 
         # Trigger GPU cache cleanup
@@ -1088,6 +1148,17 @@ class PipelineOffloadManager:
         ]
         if not any(offloaded_after_warmup(group) for _, _, group in records):
             return False
+        pool_stats = getattr(self._cpu_tensor_pool, "_stats", {})
+        if "graph_owned_conflicts" in pool_stats:
+            reserve = getattr(self._cpu_tensor_pool, "_reserve_graph_owned", False)
+            print(
+                f"[DSV4_OFFLOAD_DEBUG] rank {_rank_or_zero()}: pinned pool graph-owned buffers "
+                f"{len(getattr(self._cpu_tensor_pool, '_graph_owned', ()))}, uncaptured "
+                f"allocations that {'skipped' if reserve else 'took'} one: "
+                f"{pool_stats['graph_owned_conflicts']} (DSV4_OFFLOAD_GRAPH_PINNED_RESERVE="
+                f"{int(reserve)})",
+                flush=True,
+            )
         if self._cross_chunk_prefetch:
             # Every rank: the pipeline stages differ (the first backward chunk of a step and
             # the last stage's chunk order are not prefetched).

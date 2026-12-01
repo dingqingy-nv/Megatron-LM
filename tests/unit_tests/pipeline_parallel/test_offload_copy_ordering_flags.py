@@ -658,3 +658,35 @@ def test_held_eager_copies_never_issued_inside_a_capture(monkeypatch):
     manager.flush_held_eager_offloads()
     assert log == []
     assert manager._held_eager_offloads == []
+
+
+@pytest.mark.parametrize("reserve", [False, True])
+def test_pool_keeps_graph_owned_buffers_from_uncaptured_allocations(monkeypatch, reserve):
+    """A pinned buffer handed out during a capture is reused by later captures, but with
+    DSV4_OFFLOAD_GRAPH_PINNED_RESERVE never by an uncaptured (eager) allocation, which would
+    overwrite what the graph copies on every replay. Off: unchanged (counted as a conflict)."""
+    monkeypatch.setenv("DSV4_OFFLOAD_GRAPH_PINNED_RESERVE", "1" if reserve else "0")
+    captured = {"on": False}
+    monkeypatch.setattr(off_module, "_pool_allocation_is_captured", lambda: captured["on"])
+    pool = off_module.OffloadTensorPool(device="cpu", pin_memory=False)
+    shape = (8,)
+    eager = pool.allocate(shape, dtype=torch.float32)
+    pool.free(eager)
+    captured["on"] = True
+    graph = pool.allocate(shape, dtype=torch.float32)
+    assert graph is eager  # a capture may take any free buffer (unchanged)
+    pool.free(graph)
+    again = pool.allocate(shape, dtype=torch.float32)
+    assert again is graph  # captures still reuse among themselves
+    captured["on"] = False
+    pool.reset()
+    other = pool.allocate(shape, dtype=torch.float32)
+    assert pool._stats["graph_owned_conflicts"] == 1
+    if reserve:
+        assert other is not graph
+        pool.free(other)
+        pool.reset()
+        # Both are free: the uncaptured allocation picks the non-graph one even if second.
+        assert pool.allocate(shape, dtype=torch.float32) is other
+    else:
+        assert other is graph

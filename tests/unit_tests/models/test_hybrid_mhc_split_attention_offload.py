@@ -69,6 +69,7 @@ OFFLOAD_ORDERING_FLAGS = (
     "DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH",
     "DSV4_OFFLOAD_SEPARATE_STREAMS",
     "DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH",
+    "DSV4_OFFLOAD_GRAPH_PINNED_RESERVE",
 )
 
 
@@ -1009,9 +1010,15 @@ def test_toy_multi_microbatch_offload_is_bitwise(monkeypatch, flags, num_microba
         Utils.destroy_model_parallel()
 
 
+# The eager group's spans have the captured group's size, so without
+# DSV4_OFFLOAD_GRAPH_PINNED_RESERVE the eager copies are handed pinned buffers the graphs also
+# use (job 190780: wrong gradients from the first replay); every case here reserves them.
+RESERVE = {"DSV4_OFFLOAD_GRAPH_PINNED_RESERVE": "1"}
 EAGER_PRE_CASES = [
-    pytest.param({}, id="dsv4"),
-    pytest.param({"DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH": "1"}, id="eager-d2h-after-graph"),
+    pytest.param(RESERVE, id="dsv4-reserve"),
+    pytest.param(
+        {**RESERVE, "DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH": "1"}, id="eager-d2h-after-graph"
+    ),
     pytest.param({flag: "1" for flag in OFFLOAD_ORDERING_FLAGS}, id="all-ordering-flags"),
 ]
 
@@ -1034,6 +1041,9 @@ def test_toy_eager_group_before_graph_offload_is_bitwise(monkeypatch, flags, num
         torch.cuda.empty_cache()
         off_interface.reset_instance()
         off_results, off_events = _run_toy(True, num_microbatches, inputs, grads, eager_pre=True)
+        pool = PipelineOffloadManager.get_instance().cpu_tensor_pool
+        # The collision this test guards against happened (and was avoided).
+        assert pool._stats["graph_owned_conflicts"] > 0, pool._stats
         holding = flags.get("DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH") == "1"
         # Each replayed microbatch after the first replay holds its eager copy.
         assert (off_events["eager_holds"] > 0) == holding, off_events
