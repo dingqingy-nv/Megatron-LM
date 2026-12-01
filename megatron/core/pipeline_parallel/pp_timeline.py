@@ -432,6 +432,7 @@ def maybe_begin_step(
         "defer_pipeline_output_deallocation": getattr(
             config, "defer_pipeline_output_deallocation", None
         ),
+        "async_pipeline_send_completion": getattr(config, "async_pipeline_send_completion", None),
     }
     for name in ("tp", "cp", "dp", "dp_cp", "ep", "expt_dp"):
         group = getattr(pg_collection, name, None) if pg_collection is not None else None

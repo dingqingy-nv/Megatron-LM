@@ -234,6 +234,89 @@ def _deallocate_sent_output_tensor(out):
     deallocate_output_tensor(out, True)
 
 
+def _send_handle_completed(handle) -> bool:
+    """Non-blocking host query: has this P2P send finished on the device?
+
+    For ProcessGroupNCCL, Work.is_completed() queries the work's end event on the NCCL
+    stream (cudaEventQuery) and never blocks or adds a stream dependency. Handles without
+    is_completed() count as in flight. During CUDA graph capture nothing is queried (event
+    queries are illegal there and would only describe the capture, not the replay): every
+    handle counts as in flight, so it is waited on, which captures a stream dependency.
+    """
+    is_completed = getattr(handle, "is_completed", None)
+    if is_completed is None:
+        return False
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return False
+    return bool(is_completed())
+
+
+class _AsyncSendQueue:
+    """FIFO of in-flight P2P sends of one direction and the buffers they read.
+
+    Used by the interleaved schedule with async_pipeline_send_completion. A buffer is
+    released only after its send handle was waited on. poll() waits only on handles whose
+    send already completed on the device: torch.distributed Work.wait() makes the current
+    stream wait on the NCCL end event, which is a no-op once that event has completed, so
+    the compute stream never stalls on it. Because the host saw the send complete before
+    the release, any later reuse of the storage by the allocating stream is ordered after
+    NCCL finished reading it. The other release paths (overflow, release_through, drain)
+    wait on in-flight handles, which orders everything after them on the current stream
+    behind the send, as the schedule does today.
+
+    Sends of one direction go to one peer on one NCCL stream and complete in issue order,
+    so the FIFO only looks at its head.
+    """
+
+    def __init__(self, max_pending: int, release_fn: Callable):
+        assert max_pending >= 1, max_pending
+        self._max_pending = max_pending
+        self._release_fn = release_fn
+        self._pending = []  # [(handle, buffer)], oldest first
+
+    def __len__(self):
+        return len(self._pending)
+
+    def __contains__(self, buffer):
+        return buffer is not None and any(b is buffer for _, b in self._pending)
+
+    def _release_oldest(self):
+        handle, buffer = self._pending.pop(0)
+        handle.wait()
+        self._release_fn(buffer)
+
+    def poll(self):
+        """Release every leading entry whose send has completed. Never stalls the stream."""
+        while self._pending and _send_handle_completed(self._pending[0][0]):
+            self._release_oldest()
+
+    def push(self, handle, buffer):
+        """Track a send just issued. Without a handle the buffer is released right away."""
+        self.poll()
+        if handle is None:
+            self._release_fn(buffer)
+            return
+        if len(self._pending) >= self._max_pending:
+            # Bounded memory: wait on the oldest send even if it is still in flight.
+            self._release_oldest()
+        self._pending.append((handle, buffer))
+
+    def release_through(self, buffer):
+        """Wait on and release entries up to and including ``buffer`` if it is pending."""
+        if buffer not in self:
+            return
+        while True:
+            pending_buffer = self._pending[0][1]
+            self._release_oldest()
+            if pending_buffer is buffer:
+                return
+
+    def drain(self):
+        """Wait on and release every pending send (end of the schedule)."""
+        while self._pending:
+            self._release_oldest()
+
+
 def custom_backward(output, grad_output):
     '''Directly call C++ autograd engine.
 
@@ -1633,6 +1716,9 @@ def forward_backward_pipelining_with_interleaving(
         input_tensor = input_tensors[model_chunk_id].pop(0)
         output_tensor = output_tensors[model_chunk_id].pop(0)
         output_tensor_grad = output_tensor_grads[model_chunk_id].pop(0)
+        if fwd_sends is not None and config.deallocate_pipeline_outputs:
+            # custom_backward needs the output pseudo-freed; its send may still be pending.
+            fwd_sends.release_through(output_tensor)
 
         return input_tensor, output_tensor, output_tensor_grad
 
@@ -1778,10 +1864,35 @@ def forward_backward_pipelining_with_interleaving(
     # right after issuing it. It frees the sent output after the wait on that send, which
     # comes before the next forward send. There is only one send_next_wait_handle, so at
     # most one output is pending at a time.
-    defer_output_dealloc = config.deallocate_pipeline_outputs and getattr(
-        config, "defer_pipeline_output_deallocation", False
+    # With async_pipeline_send_completion, the compute stream does not wait on send handles
+    # at fixed points. Each send is queued with the buffer it reads and released once it has
+    # completed (see _AsyncSendQueue); it subsumes defer_pipeline_output_deallocation.
+    async_send = config.overlap_p2p_comm and getattr(
+        config, "async_pipeline_send_completion", False
+    )
+    defer_output_dealloc = (
+        config.deallocate_pipeline_outputs
+        and getattr(config, "defer_pipeline_output_deallocation", False)
+        and not async_send
     )
     pending_output_dealloc = None
+    fwd_sends = bwd_sends = None
+    if async_send:
+        max_pending = getattr(config, "async_pipeline_send_max_pending", 2)
+
+        def _release_sent_output(out):
+            if config.deallocate_pipeline_outputs:
+                _deallocate_sent_output_tensor(out)
+
+        fwd_sends = _AsyncSendQueue(max_pending, _release_sent_output)
+        bwd_sends = _AsyncSendQueue(max_pending, lambda grad: None)
+
+    def async_push_send(handles, key, buffer):
+        """Queue the send handle ``key`` (if issued) with its buffer; poll both directions."""
+        handle = handles.pop(key) if handles and key in handles else None
+        queue, other = (fwd_sends, bwd_sends) if key == "send_next" else (bwd_sends, fwd_sends)
+        other.poll()
+        queue.push(handle, buffer)
 
     for k in range(num_warmup_microbatches):
         cur_model_chunk_id = get_model_chunk_id(k, forward=True)
@@ -1864,13 +1975,26 @@ def forward_backward_pipelining_with_interleaving(
                     )
                 )
                 output_tensor_grads[num_model_chunks - 1].append(output_tensor_grad)
+            elif async_send:
+                # Issue the send without waiting on it; the receive is still waited here.
+                input_tensor, fwd_wait_handles = p2p_communicator.send_forward_recv_forward(
+                    output_tensor,
+                    recv_prev=recv_prev,
+                    tensor_shape=tensor_shape,
+                    overlap_p2p_comm=True,
+                )
+                if fwd_wait_handles and "recv_prev" in fwd_wait_handles:
+                    fwd_wait_handles.pop("recv_prev").wait()
             else:
                 input_tensor = p2p_communicator.send_forward_recv_forward(
                     output_tensor, recv_prev=recv_prev, tensor_shape=tensor_shape
                 )
             if recv_prev:
                 input_tensors[next_forward_model_chunk_id].append(input_tensor)
-            deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
+            if async_send:
+                async_push_send(fwd_wait_handles, "send_next", output_tensor)
+            else:
+                deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
         else:
             if not is_pp_first_stage(p2p_communicator.pp_group):
                 # Send only since recv prefetched.
@@ -1886,28 +2010,37 @@ def forward_backward_pipelining_with_interleaving(
                         overlap_p2p_comm=True,
                     )
                 )
-            if send_next_wait_handle is not None:
-                send_next_wait_handle.wait()
-            if defer_output_dealloc:
-                # The wait above covers the previous output's send.
-                _deallocate_sent_output_tensor(pending_output_dealloc)
-                pending_output_dealloc = None
-            if fwd_wait_handles is not None:
-                send_next_wait_handle = (
-                    fwd_wait_handles.pop("send_next") if "send_next" in fwd_wait_handles else None
-                )
-                if "recv_prev" in fwd_wait_handles:
+            if async_send:
+                # Queued with its output; released once the send completes.
+                async_push_send(fwd_wait_handles, "send_next", output_tensor)
+                if fwd_wait_handles and "recv_prev" in fwd_wait_handles:
                     recv_prev_wait_handles.append(fwd_wait_handles.pop("recv_prev"))
-            if defer_output_dealloc:
-                pending_output_dealloc = output_tensor
             else:
-                # isend() copies asynchronously; wait until the copy is done before
-                # freeing the source buffer, otherwise the next PP stage gets corrupted data.
-                if send_next_wait_handle is not None and config.deallocate_pipeline_outputs:
+                if send_next_wait_handle is not None:
                     send_next_wait_handle.wait()
-                    send_next_wait_handle = None
+                if defer_output_dealloc:
+                    # The wait above covers the previous output's send.
+                    _deallocate_sent_output_tensor(pending_output_dealloc)
+                    pending_output_dealloc = None
+                if fwd_wait_handles is not None:
+                    send_next_wait_handle = (
+                        fwd_wait_handles.pop("send_next")
+                        if "send_next" in fwd_wait_handles
+                        else None
+                    )
+                    if "recv_prev" in fwd_wait_handles:
+                        recv_prev_wait_handles.append(fwd_wait_handles.pop("recv_prev"))
+                if defer_output_dealloc:
+                    pending_output_dealloc = output_tensor
+                else:
+                    # isend() copies asynchronously; wait until the copy is done before
+                    # freeing the source buffer, otherwise the next PP stage gets corrupted
+                    # data.
+                    if send_next_wait_handle is not None and config.deallocate_pipeline_outputs:
+                        send_next_wait_handle.wait()
+                        send_next_wait_handle = None
 
-                deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
+                    deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
             if recv_prev:
                 input_tensors[next_forward_model_chunk_id].append(
                     fwd_recv_buffer[k % fwd_recv_buffer_size]
@@ -1933,14 +2066,17 @@ def forward_backward_pipelining_with_interleaving(
                         overlap_p2p_comm=True,
                     )
                 )
-                if send_prev_wait_handle is not None:
+                if async_send:
+                    async_push_send(bwd_wait_handles, "send_prev", input_tensor_grad)
+                elif send_prev_wait_handle is not None:
                     send_prev_wait_handle.wait()
                 if bwd_wait_handles is not None:
-                    send_prev_wait_handle = (
-                        bwd_wait_handles.pop("send_prev")
-                        if "send_prev" in bwd_wait_handles
-                        else None
-                    )
+                    if not async_send:
+                        send_prev_wait_handle = (
+                            bwd_wait_handles.pop("send_prev")
+                            if "send_prev" in bwd_wait_handles
+                            else None
+                        )
                     if "recv_next" in bwd_wait_handles:
                         recv_next_wait_handles.append(bwd_wait_handles.pop("recv_next"))
 
@@ -1986,7 +2122,10 @@ def forward_backward_pipelining_with_interleaving(
                             recv_prev_wait_handle = recv_prev_wait_handles.pop(0)
                             recv_prev_wait_handle.wait()
 
-                if defer_output_dealloc:
+                if async_send:
+                    # Already queued by pp_post_forward; freed once its send completes.
+                    pass
+                elif defer_output_dealloc:
                     # Its send may still be in flight. pp_post_forward frees it after the
                     # wait on that send.
                     assert pending_output_dealloc is None or pending_output_dealloc is output_tensor
@@ -2026,18 +2165,21 @@ def forward_backward_pipelining_with_interleaving(
                         overlap_p2p_comm=True,
                     )
                 )
-                if send_next_wait_handle is not None:
+                if async_send:
+                    async_push_send(fwd_wait_handles, "send_next", output_tensor)
+                elif send_next_wait_handle is not None:
                     send_next_wait_handle.wait()
                 if defer_output_dealloc:
                     # The wait above covers the previous output's send.
                     _deallocate_sent_output_tensor(pending_output_dealloc)
                     pending_output_dealloc = None
                 if fwd_wait_handles is not None:
-                    send_next_wait_handle = (
-                        fwd_wait_handles.pop("send_next")
-                        if "send_next" in fwd_wait_handles
-                        else None
-                    )
+                    if not async_send:
+                        send_next_wait_handle = (
+                            fwd_wait_handles.pop("send_next")
+                            if "send_next" in fwd_wait_handles
+                            else None
+                        )
                     if "recv_prev" in fwd_wait_handles:
                         recv_prev_wait_handles.append(fwd_wait_handles.pop("recv_prev"))
                 # isend() copies asynchronously; wait until the copy is done before
@@ -2103,14 +2245,17 @@ def forward_backward_pipelining_with_interleaving(
                         overlap_p2p_comm=True,
                     )
                 )
-                if send_prev_wait_handle is not None:
+                if async_send:
+                    async_push_send(bwd_wait_handles, "send_prev", input_tensor_grad)
+                elif send_prev_wait_handle is not None:
                     send_prev_wait_handle.wait()
                 if bwd_wait_handles is not None:
-                    send_prev_wait_handle = (
-                        bwd_wait_handles.pop("send_prev")
-                        if "send_prev" in bwd_wait_handles
-                        else None
-                    )
+                    if not async_send:
+                        send_prev_wait_handle = (
+                            bwd_wait_handles.pop("send_prev")
+                            if "send_prev" in bwd_wait_handles
+                            else None
+                        )
                     if "recv_next" in bwd_wait_handles:
                         recv_next_wait_handles.append(bwd_wait_handles.pop("recv_next"))
 
@@ -2194,7 +2339,9 @@ def forward_backward_pipelining_with_interleaving(
         if send_next_wait_handle is not None:
             send_next_wait_handle.wait()
             send_next_wait_handle = None
-    deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
+    if not async_send:
+        # With async_send, every sent output is already queued (or freed) by fwd_sends.
+        deallocate_output_tensor(output_tensor, config.deallocate_pipeline_outputs)
     nvtx_range_pop(suffix="steady")
 
     # Run cooldown backward passes (flush out pipeline) for the last model chunk.
@@ -2279,14 +2426,17 @@ def forward_backward_pipelining_with_interleaving(
                         )
                     )
 
-                if send_prev_wait_handle is not None:
+                if async_send:
+                    async_push_send(bwd_wait_handles, "send_prev", input_tensor_grad)
+                elif send_prev_wait_handle is not None:
                     send_prev_wait_handle.wait()
                 if bwd_wait_handles is not None:
-                    send_prev_wait_handle = (
-                        bwd_wait_handles.pop("send_prev")
-                        if "send_prev" in bwd_wait_handles
-                        else None
-                    )
+                    if not async_send:
+                        send_prev_wait_handle = (
+                            bwd_wait_handles.pop("send_prev")
+                            if "send_prev" in bwd_wait_handles
+                            else None
+                        )
                     if "recv_next" in bwd_wait_handles:
                         recv_next_wait_handles.append(bwd_wait_handles.pop("recv_next"))
                 if recv_next:
@@ -2294,6 +2444,21 @@ def forward_backward_pipelining_with_interleaving(
                         bwd_recv_buffer[k % bwd_recv_buffer_size]
                     )
                     bwd_recv_buffer[(k + 1) % bwd_recv_buffer_size] = None
+
+            elif async_send:
+                # Issue the send without waiting on it; the receive is still waited here.
+                output_tensor_grad, bwd_wait_handles = p2p_communicator.send_backward_recv_backward(
+                    input_tensor_grad,
+                    recv_next=recv_next,
+                    tensor_shape=tensor_shape,
+                    overlap_p2p_comm=True,
+                )
+                if bwd_wait_handles and "recv_next" in bwd_wait_handles:
+                    bwd_wait_handles.pop("recv_next").wait()
+                async_push_send(bwd_wait_handles, "send_prev", input_tensor_grad)
+
+                if recv_next:
+                    output_tensor_grads[next_backward_model_chunk_id].append(output_tensor_grad)
 
             else:
                 output_tensor_grad = p2p_communicator.send_backward_recv_backward(
@@ -2313,6 +2478,11 @@ def forward_backward_pipelining_with_interleaving(
                 if model_chunk_id not in synchronized_model_chunks:
                     config.grad_sync_func[model_chunk_id](model[model_chunk_id].parameters())
                     synchronized_model_chunks.add(model_chunk_id)
+    if async_send:
+        # Step end: wait on the sends still in flight, after the remaining grad reductions
+        # were launched, so those do not queue behind the sends.
+        fwd_sends.drain()
+        bwd_sends.drain()
     nvtx_range_pop(suffix="cooldown")
 
     nvtx_range_push(suffix="misc")

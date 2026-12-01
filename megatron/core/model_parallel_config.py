@@ -580,6 +580,32 @@ class ModelParallelConfig:
        extra sent output stays allocated per pipeline rank.
     """
 
+    async_pipeline_send_completion: bool = False
+    """Only affects the interleaved schedule with overlap_p2p_comm=True. By default the
+       compute stream waits on every P2P send handle (forward activations to the next stage,
+       backward gradients to the previous stage) at a fixed point: right after the send, or
+       before the next send in the same direction. A send completes only when the peer stage
+       posts its receive, so these waits tie the stages together, mostly in fill and drain.
+       When True, the schedule keeps each send handle in a FIFO per direction with the buffer
+       it sends. At every send it asks the earlier handles, without blocking, whether they
+       completed (Work.is_completed()); it waits on a handle only once it has completed (a
+       no-op stream wait) and then releases its buffer: pseudo-frees a forward output when
+       deallocate_pipeline_outputs=True, drops the reference to a backward gradient. The
+       compute stream waits on a send that is still in flight only when a FIFO already holds
+       async_pipeline_send_max_pending handles (it waits the oldest), when a forward output
+       must be pseudo-freed before its own backward pass, and at the end of the schedule,
+       after the remaining grad reductions are launched. Warmup and cooldown sends that are
+       otherwise blocking (overlap_p2p_comm_warmup_flush=False) are issued asynchronously
+       too; their receives are still waited right away. Subsumes
+       defer_pipeline_output_deallocation, which is ignored when this is set.
+    """
+
+    async_pipeline_send_max_pending: int = 2
+    """Maximum number of in-flight send handles per direction kept by
+       async_pipeline_send_completion. Each pending forward send keeps one pipeline output
+       allocated. When the FIFO is full, the compute stream waits on the oldest send.
+    """
+
     defer_embedding_wgrad_compute: bool = False
     """If true, defers the embedding WGRAD GEMMs while pipeline flush is
        taking place enabling us to hide pipeline flush latency. Defaults to False.
@@ -882,6 +908,19 @@ class ModelParallelConfig:
                 "overlap_p2p_comm=True and deallocate_pipeline_outputs=True; it is ignored "
                 "with this configuration."
             )
+
+        if self.async_pipeline_send_completion:
+            if self.async_pipeline_send_max_pending < 1:
+                raise ValueError(
+                    "async_pipeline_send_max_pending must be at least 1, got "
+                    f"{self.async_pipeline_send_max_pending}."
+                )
+            if not self.overlap_p2p_comm or self.virtual_pipeline_model_parallel_size is None:
+                warnings.warn(
+                    "async_pipeline_send_completion only takes effect in the interleaved "
+                    "pipeline schedule (virtual_pipeline_model_parallel_size set) with "
+                    "overlap_p2p_comm=True; it is ignored with this configuration."
+                )
 
         if self.overlap_p2p_comm_warmup_flush:
             if not self.overlap_p2p_comm or self.batch_p2p_comm:
