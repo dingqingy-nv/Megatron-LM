@@ -9,6 +9,7 @@ import torch
 from torch.autograd.variable import Variable
 
 from megatron.core import parallel_state
+from megatron.core.pipeline_parallel import pp_timeline
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
@@ -1256,6 +1257,13 @@ def forward_backward_pipelining_with_interleaving(
     if config.overlap_p2p_comm and config.batch_p2p_comm:
         raise ValueError("Can not use both overlap_p2p_comm and batch_p2p_comm")
 
+    # Optional CUDA-event timeline (DSV4_PP_TIMELINE); None unless enabled for this step.
+    pp_tl = pp_timeline.maybe_begin_step(
+        p2p_communicator, pg_collection, config, num_microbatches, len(model), forward_only
+    )
+    if pp_tl is not None:
+        p2p_communicator = pp_tl.wrap_communicator(p2p_communicator)
+
     # Needed only when gradients are finalized in M-Core
     if config.finalize_model_grads_func is not None and not forward_only:
         # vp is ignored for clear_embedding_activation_buffer
@@ -1580,6 +1588,8 @@ def forward_backward_pipelining_with_interleaving(
             virtual_microbatch_id, model_chunk_id, microbatch_id
         )
 
+        if pp_tl is not None:
+            pp_tl.mark("F_start", "F", model_chunk_id, microbatch_id)
         output_tensor, num_tokens = forward_step(
             forward_step_func,
             data_iterator[model_chunk_id],
@@ -1600,6 +1610,8 @@ def forward_backward_pipelining_with_interleaving(
             vp_stage=model_chunk_id,
             is_last_stage=_is_vp_last_stage(vp_stage=model_chunk_id) and is_pp_last_stage(pp_group),
         )
+        if pp_tl is not None:
+            pp_tl.mark("F_end", "F", model_chunk_id, microbatch_id)
 
         forward_step_helper_postprocess(model_chunk_id, output_tensor, num_tokens)
 
@@ -1653,7 +1665,11 @@ def forward_backward_pipelining_with_interleaving(
             virtual_microbatch_id, model_chunk_id
         )
 
+        if pp_tl is not None:
+            pp_tl.mark("B_start", "B", model_chunk_id, microbatch_id_table[virtual_microbatch_id])
         input_tensor_grad = backward_step(input_tensor, output_tensor, output_tensor_grad, config)
+        if pp_tl is not None:
+            pp_tl.mark("B_end", "B", model_chunk_id, microbatch_id_table[virtual_microbatch_id])
 
         backward_step_helper_postprocess(virtual_microbatch_id)
 
@@ -2308,6 +2324,8 @@ def forward_backward_pipelining_with_interleaving(
     ), 'recv_next_wait_handles should be cleared at the end of a step'
 
     if config.finalize_model_grads_func is not None and not forward_only:
+        if pp_tl is not None:
+            pp_tl.mark("finalize_start", "finalize")
 
         # If defer_embedding_wgrad_compute is enabled we need to do the
         # weight gradient GEMM's here.
@@ -2325,6 +2343,8 @@ def forward_backward_pipelining_with_interleaving(
             pg_collection=pg_collection,
             force_all_reduce=force_all_reduce,
         )
+        if pp_tl is not None:
+            pp_tl.mark("finalize_end", "finalize")
 
     if getattr(config, 'fine_grained_activation_offloading', False):
         _reset_activation_offload(pg_collection)
@@ -2337,6 +2357,8 @@ def forward_backward_pipelining_with_interleaving(
 
     if hasattr(config, 'cuda_graph_impl') and config.cuda_graph_impl == "local":
         create_cudagraphs()
+    if pp_tl is not None:
+        pp_tl.finish()
     nvtx_range_pop(suffix="misc")
 
     return forward_data_store
