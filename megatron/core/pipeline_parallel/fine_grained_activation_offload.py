@@ -289,6 +289,8 @@ def _offload_eager_d2h_after_graph_enabled() -> bool:
     orders after the graph's compute. The attention copy, which the graph's tail (and so the
     next offload-bearing graph) waits for, then no longer queues behind the eager copy on the
     single D2H copy queue; the eager copy overlaps the next eager compute instead.
+    Cost: the held group (and its force-released tensors) stays on GPU across that graph, so
+    peak memory can grow by one eager group.
     """
     return os.environ.get("DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH", "0") == "1"
 
@@ -1089,8 +1091,6 @@ class PipelineOffloadManager:
             # Unreachable in a normal pass (a backward hook settles them); keep them on GPU.
             self._cancel_held_eager_offloads(self._held_eager_offloads)
             self._held_eager_offloads = []
-        if getattr(self, "_cross_chunk_prefetch_baked", False):
-            self._check_cross_chunk_prefetch_schedule()
         self._inside_context = False
         self._cur_forward_chunk = None
         self._cur_backward_chunk = None
@@ -1399,7 +1399,7 @@ class PipelineOffloadManager:
         attention graph follows in the same pass; the last group of a chunk copies at once).
         """
         return (
-            self._eager_d2h_after_graph
+            getattr(self, "_eager_d2h_after_graph", False)
             and self._offload_graph_replay_seen
             and not chunk.is_warmup
             and not torch.cuda.is_current_stream_capturing()
@@ -1414,7 +1414,7 @@ class PipelineOffloadManager:
             _HeldEagerOffload(chunk, group, list(forced_released_tensors))
         )
 
-    def flush_held_eager_offloads(self) -> None:
+    def flush_held_eager_offloads(self, *, after_reloads: bool = False) -> None:
         """Issue the held eager copies, forked from the current stream.
 
         The current stream follows the copy sources' producers (they were committed on it
@@ -1422,7 +1422,7 @@ class PipelineOffloadManager:
         (``cuda_graph_event``), so the copy cannot start before the graph's own copies were
         launched. Never inside a capture (an eager copy must not be recorded into a graph).
         """
-        if not self._held_eager_offloads:
+        if not getattr(self, "_held_eager_offloads", None):
             return
         if torch.cuda.is_current_stream_capturing():
             # Unreachable (nothing is held across a capture); never record an eager copy.
@@ -1432,6 +1432,11 @@ class PipelineOffloadManager:
         entries, self._held_eager_offloads = self._held_eager_offloads, []
         for entry in entries:
             entry.chunk.d2h_stream.wait_stream(torch.cuda.current_stream())
+            if after_reloads:
+                # Issued from a backward hook: a reload returns its pinned buffer to the pool
+                # at issue time without a fence, so this copy may be handed a buffer an H2D
+                # copy still reads; order it after every reload issued so far.
+                entry.chunk.d2h_stream.wait_stream(entry.chunk.h2d_stream)
             entry.chunk.offload_and_release(entry.group, entry.forced_released_tensors)
 
     def on_offload_graph_replayed(self) -> None:
@@ -1442,14 +1447,14 @@ class PipelineOffloadManager:
     def settle_held_eager_offloads(self, backward_chunk) -> None:
         """Before backward offload work: issue held copies of other chunks, and keep the held
         groups of ``backward_chunk`` (whose backward is running and reads them next) on GPU."""
-        if not self._held_eager_offloads:
+        if not getattr(self, "_held_eager_offloads", None):
             return
         own = [entry for entry in self._held_eager_offloads if entry.chunk is backward_chunk]
         self._held_eager_offloads = [
             entry for entry in self._held_eager_offloads if entry.chunk is not backward_chunk
         ]
         self._cancel_held_eager_offloads(own)
-        self.flush_held_eager_offloads()
+        self.flush_held_eager_offloads(after_reloads=True)
 
     @staticmethod
     def _cancel_held_eager_offloads(entries) -> None:
@@ -1573,21 +1578,22 @@ class PipelineOffloadManager:
         self._cross_chunk_prefetch_count += 1
         next_chunk.reload_ahead(last_unit, 0)
 
-    def _check_cross_chunk_prefetch_schedule(self) -> None:
-        """Fail if the microbatch count changed after a capture baked a cross-chunk prefetch.
+    def check_graph_schedule(self, num_microbatches: int) -> None:
+        """Fail if a schedule is about to run another microbatch count than the capture that
+        baked a cross-chunk prefetch assumed.
 
         The captured cross-chunk dependencies pair graph slots by the capture's schedule; with
-        another microbatch count the replay order differs and a graph could read a reload
-        buffer its predecessor never filled.
+        another count the replay order differs and a graph could read a reload buffer its
+        predecessor never filled. ``num_microbatches`` is the count the schedule runs (with
+        sequence packing it can be below the source-batch count the capture helper saw), so the
+        check runs before any graph of that schedule replays. A no-op unless a prefetch was
+        baked.
         """
-        expected = type(self)._graph_schedule_num_microbatches
-        if expected is None:
+        if not getattr(self, "_cross_chunk_prefetch_baked", False):
             return
-        try:
-            from megatron.core.num_microbatches_calculator import get_num_microbatches
-
-            current = get_num_microbatches()
-        except Exception:  # pylint: disable=broad-except
+        expected = type(self)._graph_schedule_num_microbatches
+        current = num_microbatches
+        if expected is None or current is None:
             return
         if current != expected:
             raise RuntimeError(
@@ -3205,6 +3211,13 @@ class FineGrainedActivationOffloadingInterface:
     def reset(process_group: Optional[torch.distributed.ProcessGroup] = None):
         """Reset the chunk handler."""
         PipelineOffloadManager.get_instance().reset(process_group=process_group)
+
+    @staticmethod
+    def check_graph_schedule(num_microbatches: int) -> None:
+        """Before a pipeline schedule runs: fail if CUDA graphs that baked a cross-chunk
+        prefetch (DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH) were captured for another microbatch
+        count than ``num_microbatches`` (the count this schedule runs, e.g. after packing)."""
+        PipelineOffloadManager.get_instance().check_graph_schedule(num_microbatches)
 
     @staticmethod
     def reset_instance():

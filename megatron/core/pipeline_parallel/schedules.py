@@ -1215,6 +1215,10 @@ def forward_backward_pipelining_with_interleaving(
     # virtual_microbatch_id in [0, total_num_microbatches)
 
     config = get_model_config(model[0])
+    if getattr(config, 'fine_grained_activation_offloading', False) and not forward_only:
+        # DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: fail before replaying graphs captured for another
+        # microbatch count (no-op unless a capture baked a cross-chunk prefetch).
+        off_interface.check_graph_schedule(num_microbatches)
     if p2p_communicator is None and pg_collection is None:
         p2p_communicator = P2PCommunicator(
             pp_group=parallel_state.get_pipeline_model_parallel_group(), config=config
@@ -2499,6 +2503,10 @@ def forward_backward_pipelining_without_interleaving(
         ), "non-interleaved pipeline-parallel schedule does not support model chunking"
         data_iterator = data_iterator[0]
     config = get_model_config(model)
+    if getattr(config, 'fine_grained_activation_offloading', False) and not forward_only:
+        # DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH: fail before replaying graphs captured for another
+        # microbatch count (no-op unless a capture baked a cross-chunk prefetch).
+        off_interface.check_graph_schedule(num_microbatches)
     if config.overlap_p2p_comm:
         raise ValueError(
             "Non-interleaved pipeline parallelism does not support overlapping p2p communication"

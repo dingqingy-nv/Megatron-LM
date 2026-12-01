@@ -3627,8 +3627,9 @@ class TECudaGraphHelper:
             # captured microbatch per runtime microbatch (replay picks slot microbatch % count,
             # the identity then). Dynamic slots qualify when they capture the runtime count
             # (e.g. capture_mode thd_varlen_upper_bound with a fixed batch); modulo reuse of
-            # fewer slots does not. A later change of the runtime count fails the offload reset
-            # (PipelineOffloadManager._check_cross_chunk_prefetch_schedule).
+            # fewer slots does not. Any schedule that then runs another count (a step batch size
+            # change, or a sequence-packed step with fewer packs) fails before it replays
+            # (PipelineOffloadManager.check_graph_schedule, called by the PP schedules).
             runtime_num_microbatches = get_num_microbatches()
             PipelineOffloadManager.set_graph_schedule_info(
                 self.num_microbatches == runtime_num_microbatches, runtime_num_microbatches

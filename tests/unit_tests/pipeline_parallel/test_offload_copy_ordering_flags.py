@@ -462,19 +462,19 @@ def test_set_graph_schedule_info_is_class_level(monkeypatch):
     assert PipelineOffloadManager._graph_schedule_num_microbatches == 8
 
 
+@pytest.mark.parametrize("baked", [False, True])
 @pytest.mark.parametrize("current", [8, 4])
-def test_cross_chunk_prefetch_checks_microbatch_count(monkeypatch, current):
-    """A baked cross-chunk prefetch fails loudly if the microbatch count changes."""
-    import megatron.core.num_microbatches_calculator as calculator
-
+def test_cross_chunk_prefetch_checks_microbatch_count(monkeypatch, current, baked):
+    """A baked cross-chunk prefetch fails before a schedule runs another microbatch count (the
+    count the schedule runs, e.g. after sequence packing, not the source-batch count)."""
     monkeypatch.setattr(PipelineOffloadManager, "_graph_schedule_num_microbatches", 8)
-    monkeypatch.setattr(calculator, "get_num_microbatches", lambda: current)
     manager = _manager([], cross_chunk=True)
-    if current == 8:
-        manager._check_cross_chunk_prefetch_schedule()
+    manager._cross_chunk_prefetch_baked = baked
+    if current == 8 or not baked:
+        manager.check_graph_schedule(current)
     else:
         with pytest.raises(RuntimeError, match="captured for 8 microbatches"):
-            manager._check_cross_chunk_prefetch_schedule()
+            manager.check_graph_schedule(current)
 
 
 def test_captured_reload_ordering_after_precise_copy(monkeypatch, capture_task):
@@ -573,6 +573,7 @@ class _HoldChunk(_Chunk):
         self._offloaded_group_index = index
         self.is_warmup = warmup
         self.d2h_stream = _Stream(f"d2h-{name}", log)
+        self.h2d_stream = _Stream(f"h2d-{name}", log)
 
     def offload_and_release(self, group, forced_released_tensors):
         self.log.append(("issue", self.name, group._name))
@@ -644,6 +645,9 @@ def test_settle_held_eager_offloads_cancels_own_chunk(monkeypatch):
     ]
     manager.settle_held_eager_offloads(own)
     assert ("issue", "other", "moe_other") in log
+    # Issued from a backward hook: after every reload issued so far (pinned buffer reuse).
+    issue = log.index(("issue", "other", "moe_other"))
+    assert ("d2h-other", "wait_stream", "h2d-other") in log[:issue]
     assert all(entry[:2] != ("issue", "own") for entry in log)
     assert own_group.debug_stats is None
     assert manager._held_eager_offloads == []
@@ -690,3 +694,43 @@ def test_pool_keeps_graph_owned_buffers_from_uncaptured_allocations(monkeypatch,
         assert pool.allocate(shape, dtype=torch.float32) is other
     else:
         assert other is graph
+
+
+@pytest.mark.parametrize("offload_bearing", [False, True])
+def test_graph_replay_calls_after_offload_graph_replay(monkeypatch, offload_bearing):
+    """TECudaGraphMixin._te_cuda_graph_replay_graph tells the offload interface after an
+    offload-bearing forward replay (DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH flushes there), and only
+    then; a boundary-less replay orders itself after offload graphs instead."""
+    from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
+
+    calls = []
+
+    class _Interface:
+        _offload_graph_forward_recorded = False
+
+        def after_offload_graph_replay(self):
+            calls.append("after_replay")
+
+        def order_after_offload_graphs(self):
+            calls.append("order_after")
+
+    interface = _Interface()
+
+    def graph(*args, **kwargs):
+        calls.append("replay")
+        return torch.zeros(1)
+
+    kwargs = {"cuda_graph_stream": "s", "cuda_graph_event": "e"} if offload_bearing else {}
+    layer = SimpleNamespace(
+        _te_cuda_graph_replay_microbatch=lambda: 0,
+        _te_cuda_graph_index=lambda microbatch: 0,
+        _get_te_cuda_graph_replay_args=lambda *a, **k: ((torch.zeros(1),), dict(kwargs)),
+        te_cuda_graph_manual_hooks=[],
+        get_offload_interface=lambda: interface,
+        te_cuda_graphs=[graph],
+    )
+    TECudaGraphMixin._te_cuda_graph_replay_graph(layer, torch.zeros(1))
+    if offload_bearing:
+        assert calls == ["replay", "after_replay"]
+    else:
+        assert calls == ["order_after", "replay"]
