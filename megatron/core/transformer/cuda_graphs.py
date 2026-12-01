@@ -3490,7 +3490,6 @@ class TECudaGraphHelper:
                 parallel_state.get_pipeline_model_parallel_world_size()
             )
 
-        dynamic_slots = False
         # If PP is not enabled, we only need to capture one microbatch.
         if self.pp_group.size() == 1 and not self.config.overlap_moe_expert_parallel_comm:
             assert (
@@ -3498,7 +3497,6 @@ class TECudaGraphHelper:
             ), "If PP is not enabled, there should be only one model chunk."
             self.num_microbatches = 1
         elif self._should_use_dynamic_microbatch_slots():
-            dynamic_slots = True
             probe_num_microbatches = self._get_probe_num_microbatches_for_dynamic_slots()
             from megatron.core.pipeline_parallel.schedules import (
                 get_pp_rank_microbatches as _probe_get_pp,
@@ -3627,13 +3625,16 @@ class TECudaGraphHelper:
             )
 
             # DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH pairs graphs of consecutive backward chunks; that
-            # holds only when each slot replays once per iteration in this capture order (one
-            # slot per runtime microbatch, fixed count). Modulo slot reuse or dynamic slots
-            # disable it.
+            # holds only when each slot replays once per iteration in this capture order: one
+            # captured microbatch per runtime microbatch (replay picks slot microbatch % count,
+            # the identity then). Dynamic slots qualify when they capture the runtime count
+            # (e.g. capture_mode thd_varlen_upper_bound with a fixed batch); modulo reuse of
+            # fewer slots does not. Any schedule that then runs another count (a step batch size
+            # change, or a sequence-packed step with fewer packs) fails before it replays
+            # (PipelineOffloadManager.check_graph_schedule, called by the PP schedules).
             runtime_num_microbatches = get_num_microbatches()
             PipelineOffloadManager.set_graph_schedule_info(
-                not dynamic_slots and self.num_microbatches == runtime_num_microbatches,
-                runtime_num_microbatches,
+                self.num_microbatches == runtime_num_microbatches, runtime_num_microbatches
             )
 
         # Generate sample arguments and keyword arguments for capturing.
