@@ -8,6 +8,7 @@ stand-ins for streams and chunks (no GPU). The numerical (bitwise) check with sl
 is tests/unit_tests/models/test_hybrid_mhc_split_attention_offload.py.
 """
 
+from collections import defaultdict
 from types import SimpleNamespace
 
 import pytest
@@ -76,6 +77,9 @@ def _manager(log, *, precise=False, cross_chunk=False, reload_ahead=1):
     manager._deferral_cancel_warned = False
     manager._cross_chunk_prefetch_warned = False
     manager._cross_chunk_prefetch_baked = False
+    manager._cross_chunk_prefetch_count = 0
+    manager._cross_chunk_prefetch_skips = defaultdict(int)
+    manager._precise_tagged_groups = []
     manager.do_offload = True
     return manager
 
@@ -145,6 +149,60 @@ def test_flush_deferred_offloads_h2d_join(monkeypatch, capture_task, precise, cr
     assert manager.backward_d2h_join_pending == (precise or cross_chunk)
     expected_tag = 7 if precise else None
     assert all(group._offload_graph_task_id == expected_tag for group in groups)
+    assert manager._precise_tagged_groups == (groups if precise else [])
+
+
+def test_precise_tags_cleared_at_tail_join(monkeypatch, capture_task):
+    """A copy joined at its capture's tail no longer orders a later capture's reloads.
+
+    Regression (profile 189585): the tag was cleared only at the group's next offload, so a
+    later backward capture that also flushed deferred copies (join pending) reloading a group
+    tagged by an earlier capture waited for its whole D2H stream.
+    """
+    log = []
+    manager = _manager(log, precise=True)
+    current = _Stream("compute", log)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    monkeypatch.setattr(PipelineOffloadManager, "get_instance", staticmethod(lambda: manager))
+    early = _group("core_attn", 3)
+    manager._flush_deferred_offloads(
+        [_DeferredGroupOffload(_Chunk("other", log), early, [], 0)], join_h2d=True
+    )
+    assert early._offload_graph_task_id == 7
+    # Before its tail join, a reload of it in another GraphTask still waits for the D2H stream.
+    chunk = ChunkOffloadHandler.__new__(ChunkOffloadHandler)
+    chunk.d2h_stream = manager._d2h_stream
+    chunk.h2d_stream = manager._h2d_stream
+    chunk._graph_d2h_stream = None
+    chunk._graph_h2d_stream = None
+    capture_task["id"] = 8
+    log.clear()
+    chunk._order_captured_reload_after_offload(early, manager._h2d_stream)
+    assert log == [("h2d", "wait_stream", "d2h")]
+    # Capture 7's tail joins its copies; then capture 8 flushes its own deferred copies.
+    capture_task["id"] = 7
+    assert manager.join_backward_d2h(_Stream("tail", log))
+    assert early._offload_graph_task_id is None and manager._precise_tagged_groups == []
+    capture_task["id"] = 8
+    late = _group("attn_proj", 4)
+    manager._flush_deferred_offloads(
+        [_DeferredGroupOffload(_Chunk("other", log), late, [], 0)], join_h2d=True
+    )
+    assert manager.backward_d2h_join_pending
+    log.clear()
+    chunk._order_captured_reload_after_offload(early, manager._h2d_stream)
+    assert log == []
+    chunk._order_captured_reload_after_offload(late, manager._h2d_stream)
+    assert log == [("h2d", "wait_event", "offload-event-attn_proj")]
+
+
+def test_reset_clears_precise_tags():
+    manager = _manager([], precise=True)
+    group = _group("core_attn", 3)
+    group._offload_graph_task_id = 7
+    manager._precise_tagged_groups = [group]
+    manager._clear_precise_tags()
+    assert group._offload_graph_task_id is None and manager._precise_tagged_groups == []
 
 
 def test_flush_in_forward_capture_is_unchanged_by_precise(monkeypatch, capture_task):
@@ -348,6 +406,7 @@ def test_cross_chunk_prefetch_reloads_next_chunks_last_unit(capture_task, schedu
     assert [group.capture_unit for group in chunk_b._groups_to_reload] == [1, 1]
     assert chunk_b._cross_chunk_prefetched
     assert manager._cross_chunk_prefetch_baked
+    assert manager._cross_chunk_prefetch_count == 1
 
     # B's own first backward graph (unit 2) with depth 1 then reloads unit 1 only.
     chunk_b.reload_ahead(2, 1)
@@ -369,13 +428,16 @@ def test_cross_chunk_prefetch_skips(capture_task, schedule_ok, case):
     if chunk_b is not None:
         assert chunk_b.reloaded == []
         assert not chunk_b._cross_chunk_prefetched
+    assert manager._cross_chunk_prefetch_count == 0
+    assert sum(manager._cross_chunk_prefetch_skips.values()) == 1
 
 
 @pytest.mark.parametrize("replays_capture_order", [None, False])
 def test_cross_chunk_prefetch_needs_one_slot_per_microbatch(
-    monkeypatch, capture_task, caplog, replays_capture_order
+    monkeypatch, capture_task, capsys, replays_capture_order
 ):
-    """Unknown schedule or modulo slot reuse: no cross-chunk prefetch (warned once)."""
+    """Unknown schedule or modulo slot reuse: no cross-chunk prefetch (printed once: this
+    module's logger warnings did not reach the training log in job 189585)."""
     monkeypatch.setattr(
         PipelineOffloadManager, "_graph_schedule_replays_capture_order", replays_capture_order
     )
@@ -383,13 +445,13 @@ def test_cross_chunk_prefetch_needs_one_slot_per_microbatch(
     chunk_a = _reload_chunk([3], [])
     chunk_b = _reload_chunk([1], [1])
     manager._cached_chunks_backward = [chunk_a, chunk_b]
-    with caplog.at_level("WARNING"):
-        manager._prefetch_next_backward_chunk(chunk_a, 3)
-        manager._prefetch_next_backward_chunk(chunk_a, 3)
+    manager._prefetch_next_backward_chunk(chunk_a, 3)
+    manager._prefetch_next_backward_chunk(chunk_a, 3)
     assert chunk_b.reloaded == []
     assert not chunk_b._cross_chunk_prefetched
     assert not manager._cross_chunk_prefetch_baked
-    assert sum("CROSS_CHUNK_PREFETCH" in record.message for record in caplog.records) == 1
+    assert capsys.readouterr().out.count("CROSS_CHUNK_PREFETCH") == 1
+    assert manager._cross_chunk_prefetch_skips["schedule"] == 2
 
 
 def test_set_graph_schedule_info_is_class_level(monkeypatch):
@@ -500,3 +562,99 @@ def test_pre_reload_skips_cross_chunk_prefetched_chunk(monkeypatch):
     chunk_b._cross_chunk_prefetched = True
     chunk_a.bulk_reload()
     assert calls == ["pre_reload"]
+
+
+class _HoldChunk(_Chunk):
+    """Chunk stand-in recording issued eager copies (DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH)."""
+
+    def __init__(self, name, log, num_groups=2, index=1, warmup=False):
+        super().__init__(name, log)
+        self.offload_groups = [object()] * num_groups
+        self._offloaded_group_index = index
+        self.is_warmup = warmup
+        self.d2h_stream = _Stream(f"d2h-{name}", log)
+
+    def offload_and_release(self, group, forced_released_tensors):
+        self.log.append(("issue", self.name, group._name))
+
+
+def _hold_manager(log, monkeypatch, *, enabled=True, replay_seen=True, capturing=False):
+    manager = _manager(log)
+    manager._eager_d2h_after_graph = enabled
+    manager._held_eager_offloads = []
+    manager._offload_graph_replay_seen = replay_seen
+    current = _Stream("compute", log)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    return manager
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("held", True),
+        ("off", False),
+        ("no-replay-yet", False),
+        ("warmup", False),
+        ("capturing", False),
+        ("last-group-of-chunk", False),
+    ],
+)
+def test_holds_eager_offload_conditions(monkeypatch, case, expected):
+    log = []
+    manager = _hold_manager(
+        log,
+        monkeypatch,
+        enabled=case != "off",
+        replay_seen=case != "no-replay-yet",
+        capturing=case == "capturing",
+    )
+    chunk = _HoldChunk(
+        "a", log, index=2 if case == "last-group-of-chunk" else 1, warmup=case == "warmup"
+    )
+    assert manager.holds_eager_offload(chunk, _group("cgg_moe")) == expected
+
+
+def test_held_eager_copy_issued_after_graph_replay_in_order(monkeypatch):
+    """Held copies are issued in commit order, each forked from the current stream at issue
+    time (after the replay), and a new hold first issues the previous one."""
+    log = []
+    manager = _hold_manager(log, monkeypatch)
+    chunk = _HoldChunk("a", log)
+    manager.hold_eager_offload(chunk, _group("moe0"), [])
+    assert log == []
+    manager.hold_eager_offload(chunk, _group("moe1"), [])
+    assert log == [("d2h-a", "wait_stream", "compute"), ("issue", "a", "moe0")]
+    log.clear()
+    manager.on_offload_graph_replayed()
+    assert log == [("d2h-a", "wait_stream", "compute"), ("issue", "a", "moe1")]
+    assert manager._held_eager_offloads == []
+
+
+def test_settle_held_eager_offloads_cancels_own_chunk(monkeypatch):
+    """A backward hook keeps its own chunk's held group on GPU and issues the others."""
+    log = []
+    manager = _hold_manager(log, monkeypatch)
+    own, other = _HoldChunk("own", log), _HoldChunk("other", log)
+    own_group, other_group = _group("moe_own"), _group("moe_other")
+    own_group.debug_stats = {"x": 1}
+    manager._held_eager_offloads = [
+        off_module._HeldEagerOffload(own, own_group, []),
+        off_module._HeldEagerOffload(other, other_group, []),
+    ]
+    manager.settle_held_eager_offloads(own)
+    assert ("issue", "other", "moe_other") in log
+    assert all(entry[:2] != ("issue", "own") for entry in log)
+    assert own_group.debug_stats is None
+    assert manager._held_eager_offloads == []
+
+
+def test_held_eager_copies_never_issued_inside_a_capture(monkeypatch):
+    log = []
+    manager = _hold_manager(log, monkeypatch, capturing=True)
+    manager._held_eager_offloads = [
+        off_module._HeldEagerOffload(_HoldChunk("a", log), _group("moe0"), [])
+    ]
+    manager.flush_held_eager_offloads()
+    assert log == []
+    assert manager._held_eager_offloads == []

@@ -200,6 +200,11 @@ class TECudaGraphOffloadingInterface:
         """Flush the delayed groups."""
         self._manager.flush_delayed_groups()
 
+    def after_offload_graph_replay(self):
+        """An offload-bearing graph's forward replay was launched (the caller stream now
+        follows its compute): issue eager copies DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH held."""
+        self._manager.on_offload_graph_replayed()
+
     def enter_replay(self):
         """Enter CUDA graph replay mode to enable delayed offloading."""
         self._manager.defer_group_commits = True
@@ -882,6 +887,10 @@ class TECudaGraphMixin:
         if boundaryless_off_interface is not None:
             boundaryless_off_interface.order_after_offload_graphs()
         outputs = self.te_cuda_graphs[cg_index](*cudagraph_args, **cudagraph_kwargs)
+        if boundaryless_off_interface is None and 'cuda_graph_stream' in cudagraph_kwargs:
+            # DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH: eager copies held for this replay go now,
+            # behind the graph's own copies (no-op without held copies).
+            self.get_offload_interface().after_offload_graph_replay()
         gtp_plan = getattr(self, "_te_cuda_graph_gtp_finalize_plan", ())
         if gtp_plan and torch.is_grad_enabled():
             _register_gtp_grad_ready_after_replay(outputs, gtp_plan)
