@@ -432,7 +432,12 @@ def _setup(monkeypatch, env):
 
     for name in ("NVTE_FUSED_ATTN", "NVTE_FLASH_ATTN", "NVTE_UNFUSED_ATTN"):
         monkeypatch.delenv(name, raising=False)
-    for name in (*DSV4_OFFLOAD_ENV, *OFFLOAD_ORDERING_FLAGS):
+    for name in (
+        *DSV4_OFFLOAD_ENV,
+        *OFFLOAD_ORDERING_FLAGS,
+        "DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD",
+        "DSV4_ATTN_OFFLOAD_BWD_FLUSH",
+    ):
         monkeypatch.delenv(name, raising=False)
     # Class-level graph schedule info (TECudaGraphHelper sets it); restored after the test.
     monkeypatch.setattr(PipelineOffloadManager, "_graph_schedule_replays_capture_order", None)
@@ -958,6 +963,16 @@ TOY_CASES = [
     pytest.param({"DSV4_OFFLOAD_PRECISE_RELOAD": "1"}, id="precise-reload"),
     pytest.param({"DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH": "1"}, id="cross-chunk-prefetch"),
     pytest.param({"DSV4_OFFLOAD_SEPARATE_STREAMS": "1"}, id="separate-streams"),
+    pytest.param({"DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD": "2"}, id="defer-to-backward"),
+    pytest.param(
+        {
+            "DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD": "2",
+            "DSV4_OFFLOAD_PRECISE_RELOAD": "1",
+            "DSV4_OFFLOAD_CROSS_CHUNK_PREFETCH": "1",
+            "DSV4_OFFLOAD_GRAPH_PINNED_RESERVE": "1",
+        },
+        id="defer-to-backward-f12",
+    ),
     pytest.param({flag: "1" for flag in OFFLOAD_ORDERING_FLAGS}, id="all-ordering-flags"),
 ]
 

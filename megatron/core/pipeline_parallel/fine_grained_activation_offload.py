@@ -244,6 +244,39 @@ def _attn_reload_ahead_depth() -> int:
     return depth
 
 
+def _nonnegative_int_env(name: str) -> int:
+    value = os.environ.get(name, "0").strip() or "0"
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a non-negative integer: {value!r}") from error
+    if number < 0:
+        raise ValueError(f"{name} must be a non-negative integer: {value!r}")
+    return number
+
+
+def _attn_offload_defer_to_backward() -> int:
+    """DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD=<k> (with DSV4_ATTN_OFFLOAD_DEFER): keep up to k
+    deferred captured copies pending across forward captures for the next backward captures.
+
+    Without it, the next offload-bearing forward capture issues the previous one's deferred
+    copies at its start and joins them at its tail. A forward attention graph computes for
+    ~0.9 ms but copies ~0.7 GB (~1.9 ms, queued behind the eager cgg_moe copy), so its tail
+    holds the in-order graph stream and the next attention graph waits (profile 191377). With
+    k >= 1, a copy whose chunk's backward is not the next one stays pending (at most k, the
+    oldest are issued by forward captures as before), and each backward capture issues up to
+    DSV4_ATTN_OFFLOAD_BWD_FLUSH (default 1) of them, oldest first, under its longer compute
+    (~2.4 ms). Pending activations stay on GPU until issued (at most k groups).
+    """
+    return _nonnegative_int_env("DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD")
+
+
+def _attn_offload_backward_flush_budget() -> int:
+    """DSV4_ATTN_OFFLOAD_BWD_FLUSH=<m>: backward-deferred copies one backward capture issues."""
+    value = os.environ.get("DSV4_ATTN_OFFLOAD_BWD_FLUSH", "").strip()
+    return _nonnegative_int_env("DSV4_ATTN_OFFLOAD_BWD_FLUSH") if value else 1
+
+
 def _offload_precise_reload_enabled() -> bool:
     """Whether DSV4_OFFLOAD_PRECISE_RELOAD=1 orders captured reloads per group.
 
@@ -420,13 +453,15 @@ class _DeferredGroupOffload:
     A plain slotted class: comparing it never compares the tensors it holds.
     """
 
-    __slots__ = ("chunk", "group", "forced_released_tensors", "released_bytes")
+    __slots__ = ("chunk", "group", "forced_released_tensors", "released_bytes", "to_backward")
 
-    def __init__(self, chunk, group, forced_released_tensors, released_bytes):
+    def __init__(self, chunk, group, forced_released_tensors, released_bytes, to_backward=False):
         self.chunk = chunk
         self.group = group
         self.forced_released_tensors = forced_released_tensors
         self.released_bytes = released_bytes
+        # DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD: may stay pending for a backward capture.
+        self.to_backward = to_backward
 
 
 class OffloadTensorPool:
@@ -979,6 +1014,13 @@ class PipelineOffloadManager:
         # DSV4_OFFLOAD_PRECISE_RELOAD: groups tagged by the backward capture underway; their
         # tags are cleared when its tail joins the D2H stream (join_backward_d2h).
         self._precise_tagged_groups = []
+        # DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD / DSV4_ATTN_OFFLOAD_BWD_FLUSH, and how many
+        # backward-deferred copies each backward GraphTask issued.
+        self._defer_to_backward = (
+            _attn_offload_defer_to_backward() if self._defer_captured_offloads else 0
+        )
+        self._backward_flush_budget = _attn_offload_backward_flush_budget()
+        self._backward_flush_count = {}
         # DSV4_OFFLOAD_EAGER_D2H_AFTER_GRAPH: held eager group copies (_HeldEagerOffload), and
         # whether an offload-bearing TE graph forward replay was launched yet.
         self._eager_d2h_after_graph = _offload_eager_d2h_after_graph_enabled()
@@ -1268,7 +1310,16 @@ class PipelineOffloadManager:
         self._graph_capture_unit = self._graph_capture_unit_count
         if self._deferred_offloads:
             entries, self._deferred_offloads = self._deferred_offloads, []
-            self._flush_deferred_offloads(entries, join_h2d=False)
+            keep = []
+            if getattr(self, "_defer_to_backward", 0):
+                # DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD: the newest k backward-deferrable copies
+                # stay pending for the next backward captures; all others are issued here.
+                deferrable = [entry for entry in entries if entry.to_backward]
+                keep = deferrable[-self._defer_to_backward :]
+                entries = [entry for entry in entries if not any(entry is k for k in keep)]
+            self._deferred_offloads = keep
+            if entries:
+                self._flush_deferred_offloads(entries, join_h2d=False)
         return self._graph_capture_unit
 
     def end_graph_forward_capture(self) -> None:
@@ -1317,8 +1368,13 @@ class PipelineOffloadManager:
             if chunk._debug_level:
                 released_bytes = allocated_before - torch.cuda.memory_allocated()
         group.debug_deferral_cancelled = False
+        # DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD: not when this chunk's backward is the next one
+        # (last pipeline stage): that backward would only cancel the copy.
+        to_backward = bool(getattr(self, "_defer_to_backward", 0)) and (
+            self.front_backward_chunk(group._name) is not chunk
+        )
         self._deferred_offloads.append(
-            _DeferredGroupOffload(chunk, group, release_later, released_bytes)
+            _DeferredGroupOffload(chunk, group, release_later, released_bytes, to_backward)
         )
         debug_rank(f"deferring offload of group {group._name} (unit {group.capture_unit})")
 
@@ -1481,6 +1537,25 @@ class PipelineOffloadManager:
             return
         cancelled = [entry for entry in entries if entry.chunk is backward_chunk]
         issued = [entry for entry in entries if entry.chunk is not backward_chunk]
+        if getattr(self, "_defer_to_backward", 0):
+            # DSV4_ATTN_OFFLOAD_DEFER_TO_BACKWARD: this backward capture issues at most the
+            # budget of backward-deferred copies (oldest first); the rest stay pending. Other
+            # entries (from the last forward capture) are issued as before.
+            task_id = _capturing_graph_task_id()
+            done = self._backward_flush_count.get(task_id, 0)
+            room = max(0, self._backward_flush_budget - done)
+            kept, now = [], []
+            for entry in issued:
+                if entry.to_backward and room == 0:
+                    kept.append(entry)
+                    continue
+                if entry.to_backward:
+                    room -= 1
+                    done += 1
+                now.append(entry)
+            self._backward_flush_count = {task_id: done}
+            self._deferred_offloads = kept + self._deferred_offloads
+            issued = now
         self._cancel_deferred_offloads(cancelled, "backward")
         if issued:
             self._flush_deferred_offloads(issued, join_h2d=True)

@@ -80,6 +80,11 @@ def _manager(log, *, precise=False, cross_chunk=False, reload_ahead=1):
     manager._cross_chunk_prefetch_count = 0
     manager._cross_chunk_prefetch_skips = defaultdict(int)
     manager._precise_tagged_groups = []
+    manager._defer_to_backward = 0
+    manager._backward_flush_budget = 1
+    manager._backward_flush_count = {}
+    manager._defer_captured_offloads = True
+    manager._graph_capture_unit_count = 0
     manager.do_offload = True
     return manager
 
@@ -734,3 +739,66 @@ def test_graph_replay_calls_after_offload_graph_replay(monkeypatch, offload_bear
         assert calls == ["replay", "after_replay"]
     else:
         assert calls == ["order_after", "replay"]
+
+
+def _entry(chunk, name, to_backward):
+    return _DeferredGroupOffload(chunk, _group(name, 1), [], 0, to_backward)
+
+
+def test_defer_to_backward_forward_capture_keeps_newest(monkeypatch):
+    """A forward capture issues every deferred copy except the newest k backward-deferrable."""
+    log = []
+    manager = _manager(log)
+    manager._defer_to_backward = 2
+    current = _Stream("compute", log)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    chunk = _Chunk("x", log)
+    a, b, c, d = (
+        _entry(chunk, "a", True),
+        _entry(chunk, "b", False),
+        _entry(chunk, "c", True),
+        _entry(chunk, "d", True),
+    )
+    manager._deferred_offloads = [a, b, c, d]
+    manager.begin_graph_forward_capture()
+    assert [e for e in log if e[0] == "copy"] == [("copy", "a"), ("copy", "b")]
+    assert manager._deferred_offloads == [c, d]
+
+
+def test_defer_to_backward_off_issues_all(monkeypatch):
+    log = []
+    manager = _manager(log)
+    current = _Stream("compute", log)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    chunk = _Chunk("x", log)
+    manager._deferred_offloads = [_entry(chunk, "a", False), _entry(chunk, "b", False)]
+    manager.begin_graph_forward_capture()
+    assert [e for e in log if e[0] == "copy"] == [("copy", "a"), ("copy", "b")]
+    assert manager._deferred_offloads == []
+
+
+def test_defer_to_backward_backward_budget(monkeypatch, capture_task):
+    """Each backward GraphTask issues at most the budget (oldest first), across every resolve
+    call in that capture; own-chunk copies are cancelled; non-deferrable ones are issued."""
+    log = []
+    manager = _manager(log)
+    manager._defer_to_backward = 4
+    current = _Stream("compute", log)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: current)
+    own, other = _Chunk("own", log), _Chunk("other", log)
+    e1, e2, e3 = _entry(other, "o1", True), _entry(other, "o2", True), _entry(other, "o3", True)
+    mine, last = _entry(own, "mine", True), _entry(other, "last", False)
+    manager._deferred_offloads = [e1, e2, mine, e3, last]
+    manager.resolve_deferred_offloads(own)
+    assert [e for e in log if e[0] == "copy"] == [("copy", "o1"), ("copy", "last")]
+    assert mine.group.debug_deferral_cancelled
+    assert manager._deferred_offloads == [e2, e3]
+    log.clear()
+    manager.resolve_deferred_offloads(own)  # same capture: budget used up
+    assert [e for e in log if e[0] == "copy"] == []
+    capture_task["id"] = 8  # next backward capture
+    manager.resolve_deferred_offloads(own)
+    assert [e for e in log if e[0] == "copy"] == [("copy", "o2")]
+    assert manager._deferred_offloads == [e3]
