@@ -838,7 +838,7 @@ def initialize_model_parallel(
             carries the backward direction of non-batched P2P when
             pipeline_p2p_split_direction_comm=True, so the two directions between neighbouring
             stages use different communicators and NCCL streams. Ignored with the UCC
-            pipeline backend.
+            pipeline backend. MCORE_PP_BWD_P2P_GROUP=1 in the environment also enables it.
 
     Let's say we have a total of 16 GPUs denoted by g0 ... g15 and we
     use 2 GPUs to parallelize the model tensor, and 4 GPUs to parallelize
@@ -883,6 +883,11 @@ def initialize_model_parallel(
 
     if get_position_embedding_ranks is None:
         get_position_embedding_ranks = default_position_embedding_ranks
+
+    # Launchers that call this without the argument (e.g. Megatron-Bridge) can request the
+    # backward-direction P2P group through the environment.
+    if os.environ.get("MCORE_PP_BWD_P2P_GROUP") == "1":
+        create_pipeline_bwd_p2p_group = True
 
     # Get world size and rank. Ensure some consistencies.
     assert torch.distributed.is_initialized()
