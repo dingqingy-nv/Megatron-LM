@@ -25,6 +25,7 @@ from ..fp8_utils import (
     is_float8tensor,
     post_all_gather_processing,
 )
+from . import opt_timeline
 from .clip_grads import count_zeros_fp32, get_grad_norm_fp32
 from .optimizer import (
     ChainedOptimizer,
@@ -1631,12 +1632,25 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             for idx, optimizer in enumerate(self.chained_optimizers):
                 self._before_child_step(idx)
                 success &= self._dsv4_muonr_child_step_subset(optimizer, expert=False)
+            opt_timeline.mark("muonr_dense_done")
             n_dispatched = 0
             for model_chunk in self.model_chunks:
                 if getattr(model_chunk, 'dsv4_muonr_groups', None):
                     n_dispatched += model_chunk.dsv4_muonr_start_dense_param_sync()
+            opt_timeline.mark("muonr_gathers_dispatched", n=n_dispatched)
+            if opt_timeline.active():
+                # Completion of the last dispatched gather, on a side stream (NCCL completes in
+                # order per communicator, and all dense LayerWise gathers share the dp_cp group).
+                last = None
+                for model_chunk in self.model_chunks:
+                    for bucket_group in getattr(model_chunk, 'dsv4_muonr_groups', None) or []:
+                        handle = bucket_group.param_gather_handle
+                        if handle is not None and getattr(handle, 'handles', None):
+                            last = handle.handles[-1]
+                opt_timeline.mark_after_work("muonr_gathers_done", last)
             for optimizer in self.chained_optimizers:
                 success &= self._dsv4_muonr_child_step_subset(optimizer, expert=True)
+            opt_timeline.mark("muonr_expert_done")
         if not getattr(self, '_dsv4_muonr_logged', False):
             self._dsv4_muonr_logged = True
             print(

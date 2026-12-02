@@ -51,6 +51,7 @@ from ..fp8_utils import copy_back_gathered_bf16_into_fp8_param, is_float8tensor
 from ..optimizer_param_scheduler import ParamGroupOverride as _ParamGroupOverride
 from ..transformer.module import param_is_not_shared
 from ..utils import log_single_rank
+from . import opt_timeline
 from .clip_grads import clip_grad_by_total_norm_fp32, count_zeros_fp32, get_grad_norm_fp32
 from .cpu_offloading.chunked_optimizer_state_offload import ChunkedOptimizerStateOffloader
 from .grad_scaler import MegatronGradScaler
@@ -2405,6 +2406,7 @@ class ChainedOptimizer(MegatronOptimizer):
         found_inf_flag = False
         for optimizer in self.chained_optimizers:
             found_inf_flag |= optimizer.prepare_grads()
+            opt_timeline.mark("prepare_child_done", child=type(optimizer).__name__)
 
         return found_inf_flag
 
@@ -2418,6 +2420,7 @@ class ChainedOptimizer(MegatronOptimizer):
             for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
                 self._before_child_step(optimizer_idx)
                 success &= optimizer.step_with_ready_grads()
+                opt_timeline.mark("child_step_done", child=type(optimizer).__name__)
                 if self.config.overlap_param_gather_with_optimizer_step and optimizer_idx == 0:
                     assert success
                     assert len(optimizer.model_chunks) == 1
@@ -2685,7 +2688,9 @@ class ChainedOptimizer(MegatronOptimizer):
         norm and clipped independently using their group norm.
         """
         self.grad_norms_by_group = {}
+        opt_timeline.begin_step()  # DSV4_OPT_TIMELINE diagnostic; no-op unless enabled
         found_inf_flag = self.prepare_grads()
+        opt_timeline.mark("prepare_grads_done")
         if found_inf_flag:
             return False, None, None
 
@@ -2697,7 +2702,9 @@ class ChainedOptimizer(MegatronOptimizer):
         else:
             if any(param_group.get('is_dsa_indexer', False) for param_group in self.param_groups):
                 self._last_dsa_split_grad_norms = self.get_dsa_split_grad_norms()
+                opt_timeline.mark("dsa_norms_done")
             grad_norm = self.get_grad_norm()
+            opt_timeline.mark("grad_norm_done")
         should_skip_update = False
 
         should_clip = any(
@@ -2707,6 +2714,7 @@ class ChainedOptimizer(MegatronOptimizer):
         )
         if should_clip:
             self._compute_grad_norms_by_group()
+            opt_timeline.mark("group_norms_done")
 
         # Clip gradients.
         for optimizer in self.chained_optimizers:
@@ -2784,7 +2792,9 @@ class ChainedOptimizer(MegatronOptimizer):
 
         # Count the zeros in the grads.
         num_zeros_in_grad = self.count_zeros() if self.config.log_num_zeros_in_grad else None
+        opt_timeline.mark("clip_done")
         update_successful = False if should_skip_update else self.step_with_ready_grads()
+        opt_timeline.mark("opt_end")
 
         return update_successful, grad_norm, num_zeros_in_grad
 

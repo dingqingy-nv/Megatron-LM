@@ -9,6 +9,7 @@ from typing import Optional
 import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
+from ..optimizer import opt_timeline
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
 from ..transformer.cuda_graphs import is_graph_capturing
@@ -908,9 +909,11 @@ class DistributedDataParallel(_BaseDataParallel):
         Zeros out all grad buffers. Needs to be called at the beginning of each
         training iteration.
         """
+        opt_timeline.mark("zgb_start")
         if getattr(self, 'dsv4_muonr_groups', None):
             # The dense gathers write into grad_data; finish them before it is zeroed.
             self._dsv4_muonr_finish_early_param_sync()
+            opt_timeline.mark("zgb_muonr_copyback_done")
         if getattr(self.config, 'cuda_graph_impl', 'none') != 'transformer_engine':
             # Don't reset grad_added_to_main_grad when CUDA Graph is used.
             # Because in CUDA Graph it no longer has the opportunity to set it back
@@ -921,6 +924,7 @@ class DistributedDataParallel(_BaseDataParallel):
             buffer.reset()
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
             bucket_group.reset()
+        opt_timeline.mark("zgb_end")
 
     def broadcast_params(self):
         """

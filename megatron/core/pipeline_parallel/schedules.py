@@ -9,6 +9,7 @@ import torch
 from torch.autograd.variable import Variable
 
 from megatron.core import parallel_state
+from megatron.core.optimizer import opt_timeline as _opt_timeline
 from megatron.core.pipeline_parallel import pp_timeline
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
@@ -1356,6 +1357,9 @@ def forward_backward_pipelining_with_interleaving(
     if config.overlap_p2p_comm and config.batch_p2p_comm:
         raise ValueError("Can not use both overlap_p2p_comm and batch_p2p_comm")
 
+    # DSV4_OPT_TIMELINE: closes a recorded optimizer window (no-op unless one is open).
+    if not forward_only:
+        _opt_timeline.on_schedule_start(pp_timeline._group_rank_size(p2p_communicator.pp_group)[0])
     # Optional CUDA-event timeline (DSV4_PP_TIMELINE); None unless enabled for this step.
     pp_tl = pp_timeline.maybe_begin_step(
         p2p_communicator, pg_collection, config, num_microbatches, len(model), forward_only
