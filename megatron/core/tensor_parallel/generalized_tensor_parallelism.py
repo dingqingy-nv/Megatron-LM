@@ -694,8 +694,12 @@ class GTPRematConfig:
     # writer per graph. A graph containing multiple same-key writers may need more slots to keep
     # all in-flight RS inputs distinct.
     # TODO: Infer each domain's ring size automatically.
-    graph_wgrad_ring_size: int = 2
-    eager_wgrad_ring_size: int = 2
+    graph_wgrad_ring_size: int = field(
+        default_factory=lambda: int(os.environ.get("DSV4_GTP_GRAPH_WGRAD_RING", "2"))
+    )
+    eager_wgrad_ring_size: int = field(
+        default_factory=lambda: int(os.environ.get("DSV4_GTP_EAGER_WGRAD_RING", "2"))
+    )
     # Cascade step (_drain_next_w_reduce_scatter): False (default) makes the compute stream wait
     # for the successor's reduce-scatter and adds its result into main_grad there, so at most one
     # wgrad RS overlaps backward compute. True waits and accumulates on the RS stream instead
@@ -708,6 +712,25 @@ class GTPRematConfig:
 
 
 GTP_CONFIG = GTPRematConfig()
+
+# Diagnostic (DSV4_GTP_RS_STATS=N): count wgrad reduce-scatters by (weight, sync/async, chain) over
+# the first N calls on rank 0, then log the totals once.
+_RS_STATS = {} if int(os.environ.get("DSV4_GTP_RS_STATS", "0")) > 0 else None
+_RS_STATS_LIMIT = int(os.environ.get("DSV4_GTP_RS_STATS", "0"))
+_RS_STATS_CALLS = [0]
+
+
+def _record_rs_stat(param, async_op) -> None:
+    if _RS_STATS_CALLS[0] > _RS_STATS_LIMIT:
+        return
+    _RS_STATS_CALLS[0] += 1
+    key = (getattr(param, "_debug_name", "?"), "async" if async_op else "SYNC", getattr(param, "chain_id", "?"))
+    _RS_STATS[key] = _RS_STATS.get(key, 0) + 1
+    if _RS_STATS_CALLS[0] == _RS_STATS_LIMIT and torch.distributed.get_rank() == 0:
+        n_sync = sum(v for k, v in _RS_STATS.items() if k[1] == "SYNC")
+        lines = [f"[DSV4_GTP_RS_STATS] {_RS_STATS_LIMIT} calls: sync {n_sync}, async {_RS_STATS_LIMIT - n_sync}"]
+        lines += [f"[DSV4_GTP_RS_STATS] {v:6d} {k[1]:5s} chain={k[2]} {k[0]}" for k, v in sorted(_RS_STATS.items())]
+        print("\n".join(lines), flush=True)
 
 
 def update_gtp_config(**kwargs):
@@ -2729,6 +2752,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
         if async_op is None:
             async_op = GTP_CONFIG.async_reduction and self.prev_w is not None
+        if _RS_STATS is not None:
+            _record_rs_stat(self, async_op)
         if async_op:
             # Async RS (not last weight — deferred finish). Pre-RS work on caller; NCCL wrap
             # lives at the collective site inside _reduce_scatter (mirrors the AG prefetch sites).
