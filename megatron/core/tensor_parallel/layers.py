@@ -441,6 +441,12 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.gtp_remat_size = 1
         gtp_remat_group = resolve_gtp_remat_group(pg_collection, is_expert=False)
+        # DSV4_GTP_EMBED_REPLICATED=1 (diagnostic): keep the embedding replicated under GTP. A
+        # GTP-sharded embedding is gathered on demand at every lookup (twice per microbatch with
+        # MTP) and its full vocab x hidden wgrad is reduce-scattered synchronously per lookup;
+        # replicated, DDP reduces its gradient once per step like any non-GTP weight.
+        if os.environ.get("DSV4_GTP_EMBED_REPLICATED", "0") == "1":
+            gtp_remat_group = None
         if gtp_remat_group is not None and gtp_remat_group.size() > 1:
             from megatron.core.tensor_parallel.gtp_api import wrap_module_params_gtp
 
