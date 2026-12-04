@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -695,6 +696,15 @@ class GTPRematConfig:
     # TODO: Infer each domain's ring size automatically.
     graph_wgrad_ring_size: int = 2
     eager_wgrad_ring_size: int = 2
+    # Cascade step (_drain_next_w_reduce_scatter): False (default) makes the compute stream wait
+    # for the successor's reduce-scatter and adds its result into main_grad there, so at most one
+    # wgrad RS overlaps backward compute. True waits and accumulates on the RS stream instead
+    # (the _wait_reduce_scatter(finalize_grad=True) path the final drain already uses), so the
+    # compute stream does not wait; RS inputs are still protected by the ring-slot / pool reuse
+    # waits. Default from DSV4_GTP_RS_FINALIZE_ON_RS_STREAM=1 (diagnostic).
+    finalize_cascade_on_rs_stream: bool = field(
+        default_factory=lambda: os.environ.get("DSV4_GTP_RS_FINALIZE_ON_RS_STREAM", "0") == "1"
+    )
 
 
 GTP_CONFIG = GTPRematConfig()
@@ -2760,7 +2770,9 @@ class GTPShardedParam(torch.nn.Parameter):
             # reduce-scatter by now. That only holds while each weight is used once per forward.
             # MTP's second embedding lookup sits late in the forward, so the embedding's backward
             # runs before decoder layer 0 has reduce-scattered anything -- check first.
-            waited = self.next_w._wait_reduce_scatter()
+            waited = self.next_w._wait_reduce_scatter(
+                finalize_grad=GTP_CONFIG.finalize_cascade_on_rs_stream
+            )
 
             if not waited:
                 pass  # next_w has not reduce-scattered yet, or something already finalized it
