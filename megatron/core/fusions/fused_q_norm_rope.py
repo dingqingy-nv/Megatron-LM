@@ -423,7 +423,8 @@ def mxfp8_grad_output_quantizer(linear, num_heads: int, emb_dim: int) -> Optiona
     ):
         mx.log_once("fallback_recipe", f"no MXFP8 grad: recipe/linear not eligible ({recipe})")
         return None
-    out_features = linear.weight.shape[0]
+    # A GTP-sharded weight stores 1/gtp of its rows; the GEMM output (q) has the full width.
+    out_features = getattr(linear.weight, "_unsharded_shape", linear.weight.shape)[0]
     if out_features % num_heads != 0 or not mx.mxfp8_grad_supported(
         128, num_heads, out_features // num_heads, emb_dim
     ):
